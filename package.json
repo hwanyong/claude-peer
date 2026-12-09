@@ -1,0 +1,37 @@
+{
+  "name": "claude-peer",
+  "version": "0.1.0",
+  "description": "Zero-dependency minimal Anthropic Messages API agent integrated natively with peer-bridge",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "bin": {
+    "claude-peer": "./bin/claude-peer.mjs"
+  },
+  "exports": {
+    ".": "./src/index.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "start": "node ./bin/claude-peer.mjs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hwanyong/claude-peer.git"
+  },
+  "keywords": [
+    "anthropic",
+    "claude",
+    "agent",
+    "peer-bridge",
+    "cli"
+  ],
+  "files": [
+    "bin",
+    "src",
+    "README.md",
+    "LICENSE"
+  ]
+}
