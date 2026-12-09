@@ -1,7 +1,7 @@
 {
   "name": "claude-peer",
   "version": "0.1.0",
-  "description": "Zero-dependency minimal Anthropic Messages API agent integrated natively with peer-bridge",
+  "description": "Zero-dependency AI coding agent for the Anthropic Claude API with real-time streaming TUI, peer-bridge integration, and kanban card profiles",
   "type": "module",
   "license": "MIT",
   "engines": {
@@ -22,11 +22,17 @@
     "url": "git+https://github.com/hwanyong/claude-peer.git"
   },
   "keywords": [
-    "anthropic",
     "claude",
-    "agent",
+    "anthropic",
+    "ai-agent",
+    "coding-agent",
+    "cli",
+    "tui",
+    "zero-dependency",
+    "llm",
+    "messages-api",
     "peer-bridge",
-    "cli"
+    "nodejs"
   ],
   "files": [
     "bin",
