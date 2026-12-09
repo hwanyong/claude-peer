@@ -8,7 +8,7 @@
     "node": ">=22.13.0"
   },
   "bin": {
-    "claude-peer": "./bin/claude-peer.mjs"
+    "claude-peer": "bin/claude-peer.mjs"
   },
   "exports": {
     ".": "./src/index.mjs"
