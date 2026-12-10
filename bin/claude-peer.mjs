@@ -16,7 +16,7 @@ import {
   runInteractiveTui,
 } from '../src/index.mjs';
 
-const BOOLEAN_FLAGS = new Set(['help', 'read-only', 'json', 'probe-api', 'no-bridge', 'probe']);
+const BOOLEAN_FLAGS = new Set(['help', 'read-only', 'allow-write', 'json', 'probe-api', 'no-bridge', 'probe']);
 const SELF_PATH = fileURLToPath(import.meta.url);
 
 function parseArgs(argv) {
@@ -75,7 +75,10 @@ Options:
   --model <alias|id>       Model alias (haiku | sonnet | opus | fable) or exact model ID
   --effort <level>         Reasoning effort level (e.g. low | medium | high)
   --cwd <dir>              Workspace root directory (default: current directory)
-  --read-only              Disable write_file, edit_file, and run_command tools
+  --read-only              Disable write_file, edit_file, and run_command tools (serve: already the default)
+  --allow-write            (serve) Enable write_file, edit_file, and run_command; requires --accept-from
+  --accept-from <handles>  (serve, tui) Accept peer messages only from these <runtime>:<name> handles,
+                           comma-separated (e.g. cc:lead,custom:planner); empty accepts every peer
   --max-budget-usd <usd>   Per-task USD budget cap (default: 0.50; 0 disables cap)
   --max-turns <n>          Max ReAct tool turns per task (default: 12)
   --max-tokens <n>         Max output tokens per API call
@@ -119,6 +122,11 @@ function buildConfigOverrides(flags) {
   if (typeof flags['api-key'] === 'string') overrides.apiKey = flags['api-key'];
   if (typeof flags.sock === 'string') overrides.sockPath = flags.sock;
   if (flags['read-only']) overrides.readOnly = true;
+  if (flags['allow-write']) overrides.allowWrite = true;
+  if (flags['accept-from'] === true) {
+    throw new CliUsageError('Flag "--accept-from" requires a comma-separated list of handles.');
+  }
+  if (typeof flags['accept-from'] === 'string') overrides.acceptFrom = flags['accept-from'];
   if (flags['max-budget-usd'] !== undefined) {
     overrides.maxBudgetUsd = parseStrictNumberFlag('max-budget-usd', flags['max-budget-usd'], { min: 0 });
   }
@@ -131,9 +139,9 @@ function buildConfigOverrides(flags) {
   return overrides;
 }
 
-function buildAgent(cfg, { stream = false } = {}) {
+function buildAgent(cfg, { stream = false, readOnly = cfg.readOnly } = {}) {
   const client = new AnthropicClient({ apiKey: cfg.apiKey || '', baseUrl: cfg.baseUrl });
-  const toolset = createToolset({ cwd: cfg.cwd, readOnly: cfg.readOnly });
+  const toolset = createToolset({ cwd: cfg.cwd, readOnly });
   return new ClaudePeerAgent({
     client,
     model: cfg.model,
@@ -198,6 +206,8 @@ async function runDoctor(flags) {
     max_budget_usd: cfg.maxBudgetUsd,
     max_turns: cfg.maxTurns,
     read_only: cfg.readOnly,
+    allow_write: cfg.allowWrite,
+    accept_from: cfg.acceptFrom,
     api_probe: apiProbe,
   };
 
@@ -212,7 +222,8 @@ async function runDoctor(flags) {
         `Base URL:     ${report.base_url}`,
         `API Key:      ${report.api_key_configured ? `OK (${report.key_source}, isolated=${report.key_isolated})` : 'MISSING (set CLAUDE_PEER_API_KEY)'}`,
         `peer-bridge:  ${report.daemon_reachable ? `OK (${report.sock_path})` : `UNREACHABLE (${report.daemon_error})`}`,
-        `Guardrails:   budget=$${report.max_budget_usd}/task, max_turns=${report.max_turns}, read_only=${report.read_only}`,
+        `Guardrails:   budget=$${report.max_budget_usd}/task, max_turns=${report.max_turns}, read_only=${report.read_only} (tui/ask), allow_write=${report.allow_write} (serve)`,
+        `Accept from:  ${formatAcceptFrom(report.accept_from)}`,
         ...(apiProbe ? [`API Probe:    ${apiProbe.ok ? `OK ($${apiProbe.cost_usd.toFixed(6)})` : `FAILED (${apiProbe.error})`}`] : []),
       ].join('\n') + '\n',
     );
@@ -258,18 +269,32 @@ async function runAsk(positionals, flags) {
   return res.isError ? 1 : 0;
 }
 
+function formatAcceptFrom(handles) {
+  return handles.length > 0 ? handles.join(',') : '(any peer)';
+}
+
 async function runServe(flags) {
   const name = typeof flags.name === 'string' ? flags.name.trim() : '';
   if (!name) {
     process.stderr.write('Error: "serve" requires --name <role>.\n');
     return 2;
   }
+  if (flags['read-only'] && flags['allow-write']) {
+    throw new CliUsageError('"serve" accepts only one of --read-only and --allow-write.');
+  }
   const cfg = loadConfig(buildConfigOverrides(flags));
+  // serve is read-only unless allowWrite is set (flag, CLAUDE_PEER_ALLOW_WRITE, or config.json allowWrite).
+  const readOnly = cfg.readOnly || !cfg.allowWrite;
+  if (!readOnly && cfg.acceptFrom.length === 0) {
+    throw new CliUsageError(
+      '"serve" with write tools enabled requires --accept-from <handles> (or CLAUDE_PEER_ACCEPT_FROM / config.json acceptFrom): write access is given only to named peers.',
+    );
+  }
   if (!cfg.apiKey) {
     process.stderr.write('Error: Missing API key. Set CLAUDE_PEER_API_KEY in .env or environment.\n');
     return 1;
   }
-  const agent = buildAgent(cfg);
+  const agent = buildAgent(cfg, { readOnly });
 
   let resolveExit;
   const exitPromise = new Promise((resolve) => {
@@ -306,6 +331,7 @@ async function runServe(flags) {
     origin: flags.origin === 'attached' ? 'attached' : 'spawned',
     sessionHost,
     openCommand,
+    acceptFrom: cfg.acceptFrom,
     onShutdown: (reason) => {
       process.stderr.write(`[claude-peer] shutdown (${reason})\n`);
       stopAll(0);
@@ -321,11 +347,11 @@ async function runServe(flags) {
   }
   if (flags.json) {
     process.stdout.write(
-      `${JSON.stringify({ ok: true, peer_id: reg.peer_id, handle: reg.handle, session_id: sessionHost.sessionId, model: cfg.model, effort: cfg.effort, cwd: cfg.cwd, read_only: cfg.readOnly, open_command: openCommand })}\n`,
+      `${JSON.stringify({ ok: true, peer_id: reg.peer_id, handle: reg.handle, session_id: sessionHost.sessionId, model: cfg.model, effort: cfg.effort, cwd: cfg.cwd, read_only: readOnly, allow_write: cfg.allowWrite, accept_from: cfg.acceptFrom, open_command: openCommand })}\n`,
     );
   } else {
     process.stdout.write(
-      `[claude-peer] online as ${reg.handle} (peer_id=${reg.peer_id}, session=${sessionHost.sessionId}, model=${cfg.model}, effort=${cfg.effort ?? 'default'}, cwd=${cfg.cwd}, read_only=${cfg.readOnly})\n` +
+      `[claude-peer] online as ${reg.handle} (peer_id=${reg.peer_id}, session=${sessionHost.sessionId}, model=${cfg.model}, effort=${cfg.effort ?? 'default'}, cwd=${cfg.cwd}, read_only=${readOnly}, allow_write=${cfg.allowWrite}, accept_from=${formatAcceptFrom(cfg.acceptFrom)})\n` +
         `[claude-peer] attach with: ${openCommand}\n`,
     );
   }
@@ -364,6 +390,7 @@ async function runTui(flags) {
       origin: flags.origin === 'attached' ? 'attached' : 'spawned',
       sessionHost,
       openCommand: `node '${SELF_PATH}' attach ${sessionHost.sessionId}`,
+      acceptFrom: cfg.acceptFrom,
     });
     try {
       await candidate.start();

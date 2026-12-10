@@ -27,7 +27,7 @@ claude-peer is a minimal, self-contained **AI coding agent runtime** built direc
 | **Models** | All 14 Claude models: fable/top, opus/deep, sonnet/standard, haiku/fast + full `/v1/models` list |
 | **Effort levels** | `low` \| `medium` \| `high` \| `xhigh` \| `max` (with legacy-model auto-fallback) |
 | **Tools** | `read_file`, `list_files`, `write_file`, `edit_file`, `run_command`, `peer_send` |
-| **Safety** | Read-only mode, per-run budget/turn/token limits, API-key isolation, env stripping in spawned commands |
+| **Safety** | `serve` read-only by default, sender allow list (`--accept-from`), per-run budget/turn/token limits, API-key isolation, env stripping in spawned commands |
 | **Config** | `.env` or `~/.config/claude-peer/config.json`, both written with `0600` permissions |
 | **License** | MIT |
 
@@ -70,8 +70,8 @@ claude-peer tui        # streaming chat + tool timeline + live settings
 claude-peer serve --name cp-deep --card k11
 
 # Or specify the tier directly
-claude-peer serve --name coder --model opus --effort medium --max-budget-usd 1.50
-claude-peer serve --name reviewer --model sonnet --effort high --read-only
+claude-peer serve --name coder --model opus --effort medium --max-budget-usd 1.50 --allow-write --accept-from cc:lead
+claude-peer serve --name reviewer --model sonnet --effort high   # read-only by default
 
 # Inspect and join running sessions in real time
 claude-peer sessions
@@ -102,6 +102,28 @@ CLI flag → CLAUDE_PEER_API_KEY → local .env → ~/.config/claude-peer/config
 
 `run_command` strips all API-key environment variables from child processes automatically, and key input in the TUI is masked.
 
+### Peer access control (`serve`)
+
+`serve` runs tasks sent by other peers, so it starts read-only: the model is offered only `read_file`, `list_files`, and `peer_send`. The write tools (`write_file`, `edit_file`, `run_command`) are enabled only with `--allow-write`, and `--allow-write` requires a sender allow list.
+
+| Option | Env / `.env` | `config.json` key | Default | Commands |
+|---|---|---|---|---|
+| `--read-only` | - | `readOnly` | `false` for `tui` and `ask`; `serve` is read-only unless write is allowed | `serve`, `tui`, `ask` |
+| `--allow-write` | `CLAUDE_PEER_ALLOW_WRITE` (`1`, `true`, `yes`, `on`) | `allowWrite` | `false` | `serve` |
+| `--accept-from <handles>` | `CLAUDE_PEER_ACCEPT_FROM` (comma-separated) | `acceptFrom` (array) | empty: every peer is accepted | `serve`, `tui` |
+
+Precedence: CLI flag, then environment variable, then `.env`, then `~/.config/claude-peer/config.json`.
+
+- A handle is `<runtime>:<name>`, built from the `from` field of the message envelope (e.g. `cc:lead`, `custom:planner`). `peer_id` is not compared because it changes per session.
+- A message from a peer not in the list is not passed to the model. A contract task ends with `task.complete` and `status: "failed"`; a message with `reply_expected` gets the rejection reason as a `reply`. The session log records a `peer.rejected` event.
+- `serve --allow-write` with an empty list exits with code 2. `serve --read-only --allow-write` exits with code 2.
+- The broker takes `from` from the sending client, so the list filters local peers. It is not authentication.
+
+```bash
+claude-peer serve --name coder --allow-write --accept-from cc:lead,custom:planner
+claude-peer doctor --json   # read_only, allow_write, accept_from
+```
+
 ### Real-time streaming TUI
 
 SSE token streaming, a tool-execution timeline, and incoming peer-bridge tasks render on one screen. Background `serve` workers open a session socket automatically, so `claude-peer attach` (or `[Enter]` in `pbridge tui`) reconnects you at any time.
@@ -122,7 +144,7 @@ All models exposed by the Anthropic `/v1/models` endpoint (14 as of 2026), inclu
 Yes. Running `claude-peer tui` without a key opens the settings modal, where you can enter the key, pick a model, and save to `.env` or the user config.
 
 **How do I keep claude-peer from modifying files?**
-Start it with `--read-only` (or toggle `/readonly on` in the TUI). Only `read_file` and `list_files` remain available.
+`serve` is read-only unless started with `--allow-write`. For `tui` and `ask`, start with `--read-only` (or toggle `/readonly on` in the TUI). Only `read_file`, `list_files`, and (when registered on peer-bridge) `peer_send` remain available.
 
 **How are costs controlled?**
 Set per-run limits with `--max-budget-usd`, turn and token caps, and the `effort` level (`low` … `max`). Official 2026 pricing is shown by `claude-peer models`.
@@ -188,6 +210,28 @@ claude-peer attach coder
 ### API 키 격리
 
 `CLI 옵션 → 환경변수 CLAUDE_PEER_API_KEY → 로컬 .env → ~/.config/claude-peer/config.json → ANTHROPIC_API_KEY(fallback)` 순으로 격리 로드. `run_command`는 자식 프로세스에서 API 키 환경변수를 자동 제거하며, 설정 파일은 `0600` 권한으로 저장된다.
+
+### peer 접근 제어(`serve`)
+
+`serve` 는 다른 peer 가 보낸 작업을 실행하므로 read-only 로 시작한다. 모델에 주는 도구는 `read_file` · `list_files` · `peer_send` 뿐이다. 쓰기 도구(`write_file` · `edit_file` · `run_command`)는 `--allow-write` 를 줄 때만 켜지고, `--allow-write` 는 보낸 쪽 허용 목록을 함께 요구한다.
+
+| 옵션 | 환경 변수 · `.env` | `config.json` 키 | 기본값 | 명령 |
+|---|---|---|---|---|
+| `--read-only` | - | `readOnly` | `tui` · `ask` 는 `false`. `serve` 는 쓰기를 허용하지 않으면 read-only | `serve` · `tui` · `ask` |
+| `--allow-write` | `CLAUDE_PEER_ALLOW_WRITE`(`1` · `true` · `yes` · `on`) | `allowWrite` | `false` | `serve` |
+| `--accept-from <handles>` | `CLAUDE_PEER_ACCEPT_FROM`(쉼표 구분) | `acceptFrom`(배열) | 비어 있음: 모든 peer 를 받는다 | `serve` · `tui` |
+
+우선순위: CLI 옵션 → 환경 변수 → `.env` → `~/.config/claude-peer/config.json`.
+
+- handle 은 메시지 envelope 의 `from` 으로 만든 `<runtime>:<name>` 이다(예: `cc:lead`, `custom:planner`). `peer_id` 는 세션마다 바뀌므로 비교하지 않는다.
+- 목록에 없는 peer 의 메시지는 모델에 전달하지 않는다. contract 작업은 `task.complete` 를 `status: "failed"` 로 보내 끝내고, `reply_expected` 메시지에는 거부 이유를 `reply` 로 보낸다. 세션 로그에 `peer.rejected` 이벤트를 남긴다.
+- 허용 목록이 비어 있는 `serve --allow-write` 는 종료 코드 2 로 끝난다. `serve --read-only --allow-write` 도 종료 코드 2 로 끝난다.
+- broker 는 `from` 을 보내는 클라이언트가 적은 값으로 받는다. 그래서 이 목록은 로컬 peer 를 고르는 필터이고 인증이 아니다.
+
+```bash
+claude-peer serve --name coder --allow-write --accept-from cc:lead,custom:planner
+claude-peer doctor --json   # read_only, allow_write, accept_from
+```
 
 ### 문서 및 테스트
 

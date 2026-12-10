@@ -27,47 +27,43 @@ function isToolResultUserMessage(msg) {
   );
 }
 
-function compactOldToolResults(messages, keepRecentCount = 4, maxLen = 400) {
-  const cutoff = Math.max(0, messages.length - keepRecentCount);
-  return messages.map((msg, idx) => {
-    if (idx >= cutoff || !isToolResultUserMessage(msg)) return msg;
-    return {
-      ...msg,
-      content: msg.content.map((block) => {
-        if (block?.type === 'tool_result' && typeof block.content === 'string' && block.content.length > maxLen) {
-          return {
-            ...block,
-            content: `${block.content.slice(0, maxLen)}...[compacted]`,
-          };
-        }
-        return block;
-      }),
-    };
+// Pairs each unexecuted tool_use with an error tool_result and closes the turn, so the next task's request stays valid.
+function closeSkippedToolUses(messages, toolUses, reason, closingText) {
+  messages.push({
+    role: 'user',
+    content: toolUses.map((tu) => ({
+      type: 'tool_result',
+      tool_use_id: tu.id,
+      content: reason,
+      is_error: true,
+    })),
   });
+  messages.push({ role: 'assistant', content: closingText });
 }
 
+// History is left byte-identical up to the cap so the next task hits the prompt cache.
+// Over the cap it is cut to about half, so the cache breaks once per cap, not on every task.
 export function pruneThreadHistory(messages, maxMessages = 24) {
   if (!Array.isArray(messages) || messages.length === 0) return [];
-  const compacted = compactOldToolResults(messages);
-  if (compacted.length <= maxMessages) return compacted;
+  if (messages.length <= maxMessages) return messages;
 
-  let start = compacted.length - maxMessages;
+  let start = messages.length - Math.ceil(maxMessages / 2);
   // Advance start until we begin cleanly on a non-tool_result user message
-  while (start < compacted.length) {
-    const msg = compacted[start];
+  while (start < messages.length) {
+    const msg = messages[start];
     if (msg?.role === 'user' && !isToolResultUserMessage(msg)) {
       break;
     }
     start += 1;
   }
-  if (start < compacted.length) {
-    return compacted.slice(start);
+  if (start < messages.length) {
+    return messages.slice(start);
   }
   // Fallback: search backwards for the most recent clean user turn start
-  for (let i = compacted.length - 1; i >= 0; i--) {
-    const msg = compacted[i];
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
     if (msg?.role === 'user' && !isToolResultUserMessage(msg)) {
-      return compacted.slice(i);
+      return messages.slice(i);
     }
   }
   return [];
@@ -239,128 +235,135 @@ export class ClaudePeerAgent {
       return result;
     };
 
-    for (let turn = 1; turn <= this.maxTurns; turn++) {
-      if (this.maxBudgetUsd > 0 && turnTracker.totalCostUsd >= this.maxBudgetUsd) {
-        const msg = `Stopped: task budget limit ($${this.maxBudgetUsd.toFixed(4)}) exceeded (spent $${turnTracker.totalCostUsd.toFixed(4)}).`;
-        workingMessages.push({ role: 'assistant', content: msg });
-        this.threads.set(threadId, pruneThreadHistory(workingMessages, this.maxHistoryMessages));
-        return endTurn({
-          text: finalText ? `${finalText}\n\n${msg}` : msg,
-          turns: turn - 1,
-          stopReason: 'budget_exceeded',
-          isError: true,
-          usage: turnTracker.snapshot(),
-          costUsd: turnTracker.totalCostUsd,
-          totalCostUsd: this.totalCostUsd,
-        });
-      }
-
-      const activeModel = model ? resolveModel(model) : this.model;
-      const activeEffort = effort !== undefined ? normalizeEffort(effort) : this.effort;
-      const tools = this.toolset.getDefinitions ? this.toolset.getDefinitions() : this.toolset.definitions;
-      const reqOpts = {
-        model: activeModel,
-        effort: activeEffort,
-        system: effectiveSystem,
-        messages: workingMessages,
-        tools,
-        maxTokens: this.maxTokens,
-      };
-      if (this.stream || this._listeners.size > 0) {
-        reqOpts.stream = true;
-        reqOpts.onTextDelta = (text) => this._emit('text.delta', { threadId, turn, text });
-      }
-      const res = await this.client.createMessage(reqOpts);
-
-      const assistantMsg = res.message;
-      const content = Array.isArray(assistantMsg?.content) ? assistantMsg.content : [];
-      lastStopReason = assistantMsg?.stop_reason || 'end_turn';
-
-      turnTracker.record(activeModel, res.usage);
-      this.costTracker.record(activeModel, res.usage);
-
-      workingMessages.push({ role: 'assistant', content });
-      const textChunk = extractTextFromContent(content);
-      if (textChunk) finalText = textChunk;
-
-      const toolUses = content.filter((b) => b && b.type === 'tool_use');
-      if (lastStopReason !== 'tool_use' || toolUses.length === 0) {
-        this.threads.set(threadId, pruneThreadHistory(workingMessages, this.maxHistoryMessages));
-        let isError = false;
-        let outText = finalText;
-        if (lastStopReason === 'max_tokens') {
-          const warn = `[Warning: response truncated at max_tokens=${this.maxTokens}]`;
-          outText = finalText ? `${finalText}\n\n${warn}` : warn;
-          isError = !finalText || toolUses.length > 0;
+    try {
+      for (let turn = 1; turn <= this.maxTurns; turn++) {
+        if (this.maxBudgetUsd > 0 && turnTracker.totalCostUsd >= this.maxBudgetUsd) {
+          const msg = `Stopped: task budget limit ($${this.maxBudgetUsd.toFixed(4)}) exceeded (spent $${turnTracker.totalCostUsd.toFixed(4)}).`;
+          workingMessages.push({ role: 'assistant', content: msg });
+          this.threads.set(threadId, pruneThreadHistory(workingMessages, this.maxHistoryMessages));
+          return endTurn({
+            text: finalText ? `${finalText}\n\n${msg}` : msg,
+            turns: turn - 1,
+            stopReason: 'budget_exceeded',
+            isError: true,
+            usage: turnTracker.snapshot(),
+            costUsd: turnTracker.totalCostUsd,
+            totalCostUsd: this.totalCostUsd,
+          });
         }
-        return endTurn({
-          text: outText,
-          turns: turn,
-          stopReason: lastStopReason,
-          isError,
-          usage: turnTracker.snapshot(),
-          costUsd: turnTracker.totalCostUsd,
-          totalCostUsd: this.totalCostUsd,
-        });
+
+        const activeModel = model ? resolveModel(model) : this.model;
+        const activeEffort = effort !== undefined ? normalizeEffort(effort) : this.effort;
+        const tools = this.toolset.getDefinitions ? this.toolset.getDefinitions() : this.toolset.definitions;
+        const reqOpts = {
+          model: activeModel,
+          effort: activeEffort,
+          system: effectiveSystem,
+          messages: workingMessages,
+          tools,
+          maxTokens: this.maxTokens,
+        };
+        if (this.stream || this._listeners.size > 0) {
+          reqOpts.stream = true;
+          reqOpts.onTextDelta = (text) => this._emit('text.delta', { threadId, turn, text });
+        }
+        const res = await this.client.createMessage(reqOpts);
+
+        const assistantMsg = res.message;
+        const content = Array.isArray(assistantMsg?.content) ? assistantMsg.content : [];
+        lastStopReason = assistantMsg?.stop_reason || 'end_turn';
+
+        turnTracker.record(activeModel, res.usage);
+        this.costTracker.record(activeModel, res.usage);
+
+        workingMessages.push({ role: 'assistant', content });
+        const textChunk = extractTextFromContent(content);
+        if (textChunk) finalText = textChunk;
+
+        const toolUses = content.filter((b) => b && b.type === 'tool_use');
+        if (lastStopReason !== 'tool_use' || toolUses.length === 0) {
+          let isError = false;
+          let outText = finalText;
+          if (lastStopReason === 'max_tokens') {
+            const warn = `[Warning: response truncated at max_tokens=${this.maxTokens}]`;
+            outText = finalText ? `${finalText}\n\n${warn}` : warn;
+            isError = !finalText || toolUses.length > 0;
+            if (toolUses.length > 0) {
+              closeSkippedToolUses(workingMessages, toolUses, 'Skipped: response truncated at max_tokens.', warn);
+            }
+          }
+          this.threads.set(threadId, pruneThreadHistory(workingMessages, this.maxHistoryMessages));
+          return endTurn({
+            text: outText,
+            turns: turn,
+            stopReason: lastStopReason,
+            isError,
+            usage: turnTracker.snapshot(),
+            costUsd: turnTracker.totalCostUsd,
+            totalCostUsd: this.totalCostUsd,
+          });
+        }
+
+        // Check budget again before executing tools if we already hit cap on this response
+        if (this.maxBudgetUsd > 0 && turnTracker.totalCostUsd >= this.maxBudgetUsd) {
+          const msg = `Stopped: task budget limit ($${this.maxBudgetUsd.toFixed(4)}) exceeded (spent $${turnTracker.totalCostUsd.toFixed(4)}).`;
+          closeSkippedToolUses(workingMessages, toolUses, 'Skipped: task budget limit reached.', msg);
+          this.threads.set(threadId, pruneThreadHistory(workingMessages, this.maxHistoryMessages));
+          return endTurn({
+            text: finalText ? `${finalText}\n\n${msg}` : msg,
+            turns: turn,
+            stopReason: 'budget_exceeded',
+            isError: true,
+            usage: turnTracker.snapshot(),
+            costUsd: turnTracker.totalCostUsd,
+            totalCostUsd: this.totalCostUsd,
+          });
+        }
+
+        const toolResults = [];
+        for (const tu of toolUses) {
+          this._emit('tool.start', { threadId, turn, id: tu.id, name: tu.name, input: tu.input });
+          const result = await this.toolset.execute(tu.name, tu.input);
+          this._emit('tool.end', {
+            threadId,
+            turn,
+            id: tu.id,
+            name: tu.name,
+            isError: Boolean(result?.is_error),
+            content: String(result?.content ?? ''),
+          });
+          toolResults.push({
+            type: 'tool_result',
+            tool_use_id: tu.id,
+            content: String(result?.content ?? ''),
+            is_error: Boolean(result?.is_error),
+          });
+        }
+        workingMessages.push({ role: 'user', content: toolResults });
       }
 
-      // Check budget again before executing tools if we already hit cap on this response
-      if (this.maxBudgetUsd > 0 && turnTracker.totalCostUsd >= this.maxBudgetUsd) {
-        // Ensure valid message history by pairing tool_use with aborted tool_result + assistant closure
-        const abortedResults = toolUses.map((tu) => ({
-          type: 'tool_result',
-          tool_use_id: tu.id,
-          content: 'Skipped: task budget limit reached.',
-          is_error: true,
-        }));
-        const msg = `Stopped: task budget limit ($${this.maxBudgetUsd.toFixed(4)}) exceeded (spent $${turnTracker.totalCostUsd.toFixed(4)}).`;
-        workingMessages.push({ role: 'user', content: abortedResults });
-        workingMessages.push({ role: 'assistant', content: msg });
-        this.threads.set(threadId, pruneThreadHistory(workingMessages, this.maxHistoryMessages));
-        return endTurn({
-          text: finalText ? `${finalText}\n\n${msg}` : msg,
-          turns: turn,
-          stopReason: 'budget_exceeded',
-          isError: true,
-          usage: turnTracker.snapshot(),
-          costUsd: turnTracker.totalCostUsd,
-          totalCostUsd: this.totalCostUsd,
-        });
-      }
-
-      const toolResults = [];
-      for (const tu of toolUses) {
-        this._emit('tool.start', { threadId, turn, id: tu.id, name: tu.name, input: tu.input });
-        const result = await this.toolset.execute(tu.name, tu.input);
-        this._emit('tool.end', {
-          threadId,
-          turn,
-          id: tu.id,
-          name: tu.name,
-          isError: Boolean(result?.is_error),
-          content: String(result?.content ?? ''),
-        });
-        toolResults.push({
-          type: 'tool_result',
-          tool_use_id: tu.id,
-          content: String(result?.content ?? ''),
-          is_error: Boolean(result?.is_error),
-        });
-      }
-      workingMessages.push({ role: 'user', content: toolResults });
+      const maxTurnMsg = `Stopped: reached max_turns limit (${this.maxTurns}).`;
+      workingMessages.push({ role: 'assistant', content: maxTurnMsg });
+      this.threads.set(threadId, pruneThreadHistory(workingMessages, this.maxHistoryMessages));
+      return endTurn({
+        text: finalText ? `${finalText}\n\n${maxTurnMsg}` : maxTurnMsg,
+        turns: this.maxTurns,
+        stopReason: 'max_turns',
+        isError: true,
+        usage: turnTracker.snapshot(),
+        costUsd: turnTracker.totalCostUsd,
+        totalCostUsd: this.totalCostUsd,
+      });
+    } catch (err) {
+      endTurn({
+        error: err?.message || String(err),
+        isError: true,
+        stopReason: 'error',
+        usage: turnTracker.snapshot(),
+        costUsd: turnTracker.totalCostUsd,
+        totalCostUsd: this.totalCostUsd,
+      });
+      throw err;
     }
-
-    const maxTurnMsg = `Stopped: reached max_turns limit (${this.maxTurns}).`;
-    workingMessages.push({ role: 'assistant', content: maxTurnMsg });
-    this.threads.set(threadId, pruneThreadHistory(workingMessages, this.maxHistoryMessages));
-    return endTurn({
-      text: finalText ? `${finalText}\n\n${maxTurnMsg}` : maxTurnMsg,
-      turns: this.maxTurns,
-      stopReason: 'max_turns',
-      isError: true,
-      usage: turnTracker.snapshot(),
-      costUsd: turnTracker.totalCostUsd,
-      totalCostUsd: this.totalCostUsd,
-    });
   }
 }

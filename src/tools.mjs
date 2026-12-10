@@ -163,13 +163,15 @@ const WRITE_FILE_DEF = Object.freeze({
 
 const EDIT_FILE_DEF = Object.freeze({
   name: 'edit_file',
-  description: 'Replace exact matching target text in an existing file.',
+  description:
+    'Replace exact matching target text in an existing file. The target must match exactly one place unless replace_all is true.',
   input_schema: {
     type: 'object',
     properties: {
       path: { type: 'string', description: 'Target file path within workspace.' },
       target: { type: 'string', description: 'Exact existing text to replace.' },
       replacement: { type: 'string', description: 'Replacement text.' },
+      replace_all: { type: 'boolean', description: 'Replace every match of target (default false).' },
     },
     required: ['path', 'target', 'replacement'],
   },
@@ -331,13 +333,20 @@ export function createToolset({
         }
         const filePath = resolveSafePath(workspaceCwd, args.path, { allowOutsideCwd });
         const existing = fs.readFileSync(filePath, 'utf8');
-        if (!existing.includes(target)) {
+        const matches = existing.split(target).length - 1;
+        if (matches === 0) {
           return { content: `Error: target text not found in ${args.path}`, is_error: true };
+        }
+        if (matches > 1 && args.replace_all !== true) {
+          return {
+            content: `Error: target text matches ${matches} places in ${args.path}. Use a longer target that matches exactly one place, or set replace_all to true.`,
+            is_error: true,
+          };
         }
         const updated = existing.replaceAll(target, () => replacement);
         fs.writeFileSync(filePath, updated, 'utf8');
         return {
-          content: `Edited ${path.relative(workspaceCwd, filePath) || args.path}`,
+          content: `Edited ${path.relative(workspaceCwd, filePath) || args.path} (replaced ${matches} ${matches === 1 ? 'match' : 'matches'})`,
           is_error: false,
         };
       }

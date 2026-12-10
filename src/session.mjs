@@ -13,6 +13,9 @@ export function makeSessionId() {
   return `cp_${Date.now().toString(36)}${crypto.randomBytes(3).toString('hex')}`;
 }
 
+// A log without metadata cannot be attributed to a pid, so only its age tells it is stale.
+const ORPHAN_LOG_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
 function rpcError(code, message) {
   return { code, message };
 }
@@ -46,6 +49,7 @@ export class SessionHost {
     this.recentEvents = [];
     this.clients = new Set();
     this.server = null;
+    this.logStream = null;
     this.unsubscribe = null;
   }
 
@@ -84,6 +88,7 @@ export class SessionHost {
         throw new Error(`Unsafe session directory "${this.sessionDir}"`);
       }
     }
+    removeDeadSessions(this.sessionDir);
     try {
       fs.rmSync(this.sockPath, { force: true });
     } catch {
@@ -106,6 +111,8 @@ export class SessionHost {
     }
 
     this._writeMetadata();
+    this.logStream = fs.createWriteStream(this.logPath, { flags: 'a', mode: 0o600 });
+    this.logStream.on('error', () => {}); // logging is best effort
     this.unsubscribe = this.agent.onEvent((evt) => this.recordEvent(evt));
     return this._metadata();
   }
@@ -133,7 +140,7 @@ export class SessionHost {
       this.recentEvents.splice(0, this.recentEvents.length - this.maxRecentEvents);
     }
     try {
-      fs.appendFileSync(this.logPath, `${JSON.stringify(evt)}\n`, { mode: 0o600 });
+      this.logStream?.write(`${JSON.stringify(evt)}\n`);
     } catch {
       // best effort
     }
@@ -238,8 +245,19 @@ export class SessionHost {
       this.server = null;
       await new Promise((resolve) => server.close(() => resolve()));
     }
+    if (this.logStream) {
+      const stream = this.logStream;
+      this.logStream = null;
+      if (!stream.closed) {
+        await new Promise((resolve) => {
+          stream.once('close', resolve);
+          stream.end();
+        });
+      }
+    }
     fs.rmSync(this.sockPath, { force: true });
     fs.rmSync(this.metaPath, { force: true });
+    fs.rmSync(this.logPath, { force: true });
   }
 }
 
@@ -250,6 +268,35 @@ function pidAlive(pid) {
     return true;
   } catch (err) {
     return err?.code === 'EPERM';
+  }
+}
+
+// Removes the files left behind by sessions that exited without stop().
+function removeDeadSessions(sessionDir) {
+  let files;
+  try {
+    files = fs.readdirSync(sessionDir);
+  } catch {
+    return;
+  }
+  const present = new Set(files);
+  for (const file of files) {
+    const ext = path.extname(file);
+    if (ext !== '.json' && ext !== '.jsonl') continue;
+    const id = file.slice(0, -ext.length);
+    try {
+      if (ext === '.json') {
+        const meta = JSON.parse(fs.readFileSync(path.join(sessionDir, file), 'utf8'));
+        if (meta?.sessionId !== id || pidAlive(meta.pid)) continue;
+        // metadata goes last: while it exists, a failed removal is retried by the next start()
+        for (const e of ['.sock', '.jsonl', '.json']) fs.rmSync(path.join(sessionDir, id + e), { force: true });
+      } else if (!present.has(`${id}.json`)) {
+        const logPath = path.join(sessionDir, file);
+        if (Date.now() - fs.statSync(logPath).mtimeMs > ORPHAN_LOG_MAX_AGE_MS) fs.rmSync(logPath, { force: true });
+      }
+    } catch {
+      // unreadable or already removed by another session
+    }
   }
 }
 

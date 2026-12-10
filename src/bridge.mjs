@@ -1,5 +1,5 @@
 import net from 'node:net';
-import { resolveBrokerSockPath, resolveKanbanCardProfile } from './config.mjs';
+import { parseHandleList, resolveBrokerSockPath, resolveKanbanCardProfile } from './config.mjs';
 
 export function encodeFrame(obj) {
   return `${JSON.stringify(obj)}\n`;
@@ -199,6 +199,14 @@ function buildInboundPrompt(envelope, cwd) {
   return `${lines.join('\n')}\n\n${body}`;
 }
 
+// Handle "<runtime>:<name>" of the sender, as written in envelope.from by the broker.
+// peer_id is not used because it changes per session.
+function resolveSenderHandle(envelope) {
+  const from = envelope?.from;
+  if (!from || typeof from !== 'object' || !from.runtime || !from.name) return null;
+  return `${from.runtime}:${from.name}`;
+}
+
 function resolveReplyTarget(envelope) {
   const from = envelope?.from;
   if (!from || typeof from !== 'object') return null;
@@ -223,6 +231,7 @@ export class PeerBridgeWorker {
     logger = console,
     sessionHost = null,
     openCommand = null,
+    acceptFrom = [],
   } = {}) {
     if (!name) throw new Error('PeerBridgeWorker requires a "name"');
     if (!agent) throw new Error('PeerBridgeWorker requires an "agent"');
@@ -237,6 +246,8 @@ export class PeerBridgeWorker {
     this.logger = logger;
     this.sessionHost = sessionHost;
     this.openCommand = openCommand;
+    // Empty list accepts every peer.
+    this.acceptFrom = parseHandleList(acceptFrom);
 
     this.peerId = null;
     this.handle = null;
@@ -354,8 +365,68 @@ export class PeerBridgeWorker {
     }
   }
 
+  _isAccepted(senderHandle) {
+    if (this.acceptFrom.length === 0) return true;
+    return senderHandle !== null && this.acceptFrom.includes(senderHandle);
+  }
+
+  async _rejectEnvelope(envelope, senderHandle) {
+    const contract = envelope.contract || null;
+    const reason = `Rejected by ${this.handle}: sender "${senderHandle ?? '(unknown)'}" is not in accept-from (${this.acceptFrom.join(', ')}).`;
+    this.logger?.warn?.(`[claude-peer] ${reason}`);
+    this.sessionHost?.recordEvent({
+      type: 'peer.rejected',
+      ts: new Date().toISOString(),
+      from: envelope.from,
+      senderHandle,
+      threadId: envelope.thread_id,
+      requestId: contract?.request_id || null,
+      reason,
+    });
+    await this._reportOutcome(envelope, { text: reason, isError: true });
+  }
+
+  // Reports the outcome to the sender: task.complete for contract tasks, otherwise a reply when expected.
+  async _reportOutcome(envelope, { text, isError }) {
+    const contract = envelope.contract || null;
+    if (contract?.request_id) {
+      try {
+        await this._rpc('task.complete', {
+          request_id: contract.request_id,
+          status: isError ? 'failed' : 'completed',
+          summary: text || (isError ? 'Task failed' : 'Completed'),
+          error: isError ? text : undefined,
+        });
+      } catch (err) {
+        this.logger?.error?.(`[claude-peer] task.complete failed: ${err?.message || err}`);
+      }
+      return;
+    }
+    if (!envelope.reply_expected) return;
+    const replyTarget = resolveReplyTarget(envelope);
+    if (!replyTarget) return;
+    try {
+      await this._rpc('message.send', {
+        to: replyTarget,
+        from: this.peerId,
+        cwd: this.cwd,
+        thread_id: envelope.thread_id,
+        kind: 'reply',
+        reply_expected: false,
+        body: text || '(empty response)',
+      });
+    } catch (err) {
+      this.logger?.error?.(`[claude-peer] reply send failed: ${err?.message || err}`);
+    }
+  }
+
   async _processEnvelope(envelope) {
     if (this.stopped) return;
+    const senderHandle = resolveSenderHandle(envelope);
+    if (!this._isAccepted(senderHandle)) {
+      await this._rejectEnvelope(envelope, senderHandle);
+      return;
+    }
     const contract = envelope.contract || null;
     const promptText = buildInboundPrompt(envelope, this.cwd);
     const workSnippet = shortSnippet(contract?.title || envelope.body, 70);
@@ -401,35 +472,7 @@ export class PeerBridgeWorker {
     const prefix = res.isError ? '[failed] ' : '';
     const finalSummary = `${prefix}${shortSnippet(res.text, 78)} ${costTag}`;
 
-    if (contract?.request_id) {
-      try {
-        await this._rpc('task.complete', {
-          request_id: contract.request_id,
-          status: res.isError ? 'failed' : 'completed',
-          summary: res.text || (res.isError ? 'Task failed' : 'Completed'),
-          error: res.isError ? res.text : undefined,
-        });
-      } catch (err) {
-        this.logger?.error?.(`[claude-peer] task.complete failed: ${err?.message || err}`);
-      }
-    } else if (envelope.reply_expected) {
-      const replyTarget = resolveReplyTarget(envelope);
-      if (replyTarget) {
-        try {
-          await this._rpc('message.send', {
-            to: replyTarget,
-            from: this.peerId,
-            cwd: this.cwd,
-            thread_id: envelope.thread_id,
-            kind: 'reply',
-            reply_expected: false,
-            body: res.text || '(empty response)',
-          });
-        } catch (err) {
-          this.logger?.error?.(`[claude-peer] reply send failed: ${err?.message || err}`);
-        }
-      }
-    }
+    await this._reportOutcome(envelope, res);
 
     // Keep worker online (idle) after non-fatal task errors so subsequent tasks can still route to it
     const nextState = fatalAuthError ? 'error' : 'idle';

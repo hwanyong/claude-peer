@@ -197,7 +197,9 @@ export function resolveKanbanCardProfile(cwd, cardId) {
 
   let model = null;
   if (profile) {
-    const mapped = profiles?.models?.[profile]?.agent || profiles?.models?.[profile]?.cli || profile;
+    const entry = profiles?.models?.[profile];
+    // A listed profile with neither agent nor cli (e.g. "user") picks no model.
+    const mapped = entry ? entry.agent || entry.cli : profile;
     if (mapped) model = resolveModel(mapped);
   }
 
@@ -261,20 +263,19 @@ export function readUserConfigFile(configPath = null, env = process.env) {
   }
 }
 
+// Same rule as peer-bridge getConfig(): PBRIDGE_HOME is the only environment variable.
 export function resolveBrokerSockPath({
   sockPath = null,
   homeDir = null,
   env = process.env,
   platform = process.platform,
 } = {}) {
-  const explicitSock = sockPath || env.PEER_BRIDGE_SOCK || env.PBRIDGE_SOCK || null;
-  if (explicitSock) return String(explicitSock);
-  const resolvedHome = path.resolve(
-    homeDir ||
-      env.PEER_BRIDGE_HOME ||
-      env.PBRIDGE_HOME ||
-      path.join(os.homedir(), '.peer-bridge'),
-  );
+  if (sockPath) return String(sockPath);
+  // peer-bridge hashes an explicit win32 home as given, without path.resolve.
+  const resolvedHome =
+    platform === 'win32' && homeDir
+      ? String(homeDir)
+      : path.resolve(homeDir || env.PBRIDGE_HOME || path.join(os.homedir(), '.peer-bridge'));
   if (platform === 'win32') {
     const hash = crypto
       .createHash('sha1')
@@ -290,6 +291,22 @@ function parsePositiveNumber(val, fallback) {
   if (val === undefined || val === null || val === '') return fallback;
   const num = Number(val);
   return Number.isFinite(num) && num >= 0 ? num : fallback;
+}
+
+function parseBooleanSetting(val, fallback = false) {
+  if (val === undefined || val === null || val === '') return fallback;
+  if (typeof val === 'boolean') return val;
+  const lower = String(val).trim().toLowerCase();
+  if (['1', 'true', 'yes', 'on'].includes(lower)) return true;
+  if (['0', 'false', 'no', 'off'].includes(lower)) return false;
+  return fallback;
+}
+
+// Peer handles are "<runtime>:<name>" (e.g. "cc:lead"): a comma-separated string or an array.
+export function parseHandleList(val) {
+  if (val === undefined || val === null || val === '') return [];
+  const items = Array.isArray(val) ? val : String(val).split(',');
+  return [...new Set(items.map((h) => String(h).trim()).filter(Boolean))];
 }
 
 export function loadConfig(overrides = {}) {
@@ -391,12 +408,7 @@ export function loadConfig(overrides = {}) {
 
   const sockPath = resolveBrokerSockPath({
     sockPath: overrides.sockPath || userCfg.sockPath || null,
-    homeDir:
-      overrides.peerBridgeHome ||
-      env.PEER_BRIDGE_HOME ||
-      env.PBRIDGE_HOME ||
-      dotEnv.PEER_BRIDGE_HOME ||
-      null,
+    homeDir: overrides.peerBridgeHome || null,
     env,
     platform: overrides.platform || process.platform,
   });
@@ -415,6 +427,20 @@ export function loadConfig(overrides = {}) {
     cwd,
     sockPath,
     readOnly: Boolean(overrides.readOnly ?? userCfg.readOnly ?? false),
+    // serve only: write tools stay off unless allowWrite is set (tui/ask use readOnly).
+    allowWrite: parseBooleanSetting(
+      overrides.allowWrite ??
+        env.CLAUDE_PEER_ALLOW_WRITE ??
+        dotEnv.CLAUDE_PEER_ALLOW_WRITE ??
+        userCfg.allowWrite,
+      false,
+    ),
+    acceptFrom: parseHandleList(
+      overrides.acceptFrom ??
+        env.CLAUDE_PEER_ACCEPT_FROM ??
+        dotEnv.CLAUDE_PEER_ACCEPT_FROM ??
+        userCfg.acceptFrom,
+    ),
   };
 }
 

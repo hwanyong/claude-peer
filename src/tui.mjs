@@ -176,8 +176,14 @@ export async function runInteractiveTui({ clientConn, mode = 'tui', stdin = proc
   const info = (text, kind = 'info') => { st.entries.push({ kind, text }); draw(); };
   const status = (s) => { st.statusLine = s; draw(); };
   const call = async (method, params, label) => {
+    const earlier = new Set(st.entries);
     try { return await clientConn.request(method, params, method === 'session.prompt' ? 0 : 60_000); }
-    catch (err) { info(`[error] ${label || method}: ${err.message}`, 'error'); return null; }
+    catch (err) {
+      // a failed turn is already on screen through its turn.end event, which arrives before this reply
+      const shown = method === 'session.prompt' && st.entries.some((e) => !earlier.has(e) && e.kind === 'error' && e.text === `[error] ${err.message}`);
+      if (!shown) info(`[error] ${label || method}: ${err.message}`, 'error');
+      return null;
+    }
   };
   const configure = async (patch, persist = 'none') => {
     const res = await call('session.configure', { patch, persist });

@@ -292,7 +292,9 @@ async function parseAnthropicSse(res, { status = 200, onTextDelta = null } = {})
   if (!message) {
     throw new AnthropicApiError(status, 'invalid_stream_response', 'Stream ended without message_start');
   }
-  if (toolJson.size > 0) {
+  // At max_tokens the API sends no content_block_stop for the cut tool_use, so its input stays {}
+  // and the agent's max_tokens branch closes it. Without that stop_reason the stream was cut off.
+  if (toolJson.size > 0 && message.stop_reason !== 'max_tokens') {
     throw new AnthropicApiError(
       status,
       'truncated_tool_use',
