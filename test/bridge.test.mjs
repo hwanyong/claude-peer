@@ -113,7 +113,7 @@ describe('bridge.mjs — real pbridged integration (register, send, task delegat
           responsePayload = {
             id: 'm_done',
             stop_reason: 'end_turn',
-            content: [{ type: 'text', text: hasToolResult ? 'Created out.txt successfully.' : `Echo: ${lastText.slice(0, 60)}` }],
+            content: [{ type: 'text', text: hasToolResult ? 'Created out.txt successfully.' : `Echo: ${lastText.slice(0, 400)}` }],
             usage: { input_tokens: 80, output_tokens: 25 },
           };
         }
@@ -229,7 +229,10 @@ describe('bridge.mjs — real pbridged integration (register, send, task delegat
       const polled = await callBrokerRpc('message.poll', { peer_id: lead.peer.peer_id }, { sockPath });
       assert.equal(polled.count, 1);
       assert.equal(polled.messages[0].envelope.kind, 'reply');
-      assert.match(polled.messages[0].envelope.body, /Echo: Hello from lead/);
+      assert.match(
+        polled.messages[0].envelope.body,
+        /Echo: \[peer-bridge message from="agy:lead" thread_id="thr_[^"]+" hop=1\/\d+ received_at=[^\]]+\]\nYour final answer is sent back to agy:lead as a reply on this thread\.\n\nHello from lead/,
+      );
 
       // 4. Structured task.create with expected_artifacts + wait=true
       const taskRes = await callBrokerRpc(

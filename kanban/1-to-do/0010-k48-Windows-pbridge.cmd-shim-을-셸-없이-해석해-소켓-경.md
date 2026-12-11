@@ -5,9 +5,8 @@ title: "Windows: pbridge.cmd shim 을 셸 없이 해석해 소켓 경로 정하�
 priority: low
 tags: [model:standard, effort:medium]
 depends_on: [47]
-collection: [27]
 created_at: 2026-12-11T04:32:34Z
-updated_at: 2026-12-11T04:32:34Z
+updated_at: 2026-12-11T11:29:17Z
 status_history: [2026-12-11T04:32:34Z to-do]
 ---
 
@@ -49,3 +48,9 @@ k47 카드(`kanban/4-done/`).
 - 확인에 쓴 출력이 실패도 보이는지 한 번 일부러 깨 보고 되돌린다. `npm test` 종료 코드 0.
 - 이 저장소는 전역 code-style 규칙과 단위 시험 금지의 예외다(2026-12-09 사용자 결정). 지금 파일의 스타일을 따른다. zero-dependency 를 지킨다(npm 패키지를 더하지 않는다).
 - 근거 자료: `kanban/4-done/` 의 k28 카드 c3(규약 문맥 명세 · 토큰 수)와 k29 카드 c3(실행기 인터페이스), `kanban/9-active/` 의 k27 카드 c1 · c2(메인 세션 결정). 파일 이름은 `python3 -c` 의 `os.listdir` 로 찾는다(SMB 의 NFD 이름이라 셸 glob 이 실패할 때가 있다).
+
+## Comments
+
+### c1 [user-decision] from=decide-repo-policy-issues to=k48 at=2026-12-11T11:29:16Z
+
+보류(2026-12-11 사용자 선택: Windows 가 필요할 때까지). Windows 에서 실행해 확인할 수 없어 지금은 돌리지 않는다. milestone k27 에서 뺀다.

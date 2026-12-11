@@ -181,6 +181,9 @@ export function subscribeBrokerChannel({ peerId, sockPath, onPush, onDisconnect 
   };
 }
 
+// peer_send threads that still await a reply (PeerBridgeWorker.replyThreads).
+const REPLY_THREADS_LIMIT = 256;
+
 function shortSnippet(text, maxLen = 90) {
   const clean = String(text || '')
     .replace(/\s+/g, ' ')
@@ -189,13 +192,55 @@ function shortSnippet(text, maxLen = 90) {
   return clean.length > maxLen ? `${clean.slice(0, maxLen - 3)}...` : clean;
 }
 
-function buildInboundPrompt(envelope, cwd) {
+// The sender chooses its name and thread_id. A line break in them would add a line of its own to the header.
+const oneLine = (text) => String(text).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ');
+
+// The first lines of every peer task: who sent it, on which thread, when, and where the final answer goes.
+// The model sees nothing else of the envelope; without them it cannot answer on the same thread, does not
+// know the time, and cannot tell that its final answer of a message without reply_expected reaches no one.
+function buildMessageHeader(envelope, senderHandle, receivedAt) {
+  const sender = senderHandle ? oneLine(senderHandle) : null;
+  const threadId = oneLine(envelope?.thread_id || '');
+  const hop =
+    Number.isFinite(envelope?.hop_count) && Number.isFinite(envelope?.max_hops)
+      ? ` hop=${envelope.hop_count}/${envelope.max_hops}`
+      : '';
+  const fields = `from=${JSON.stringify(sender ?? 'unknown')} thread_id=${JSON.stringify(threadId)}${hop}`;
+  return `[peer-bridge message ${fields} received_at=${receivedAt}]\n${describeOutcomeRoute(
+    resolveOutcomeRoute(envelope),
+    sender,
+    envelope?.kind,
+  )}`;
+}
+
+// The sentences follow two rules of the broker (peer-bridge src/daemon/broker.mjs sendMessage): a message
+// without reply_expected lets only its own sender send next on that thread (LOOP_GUARD_NO_REPLY), and a reply
+// is always sent without reply_expected.
+function describeOutcomeRoute(route, senderHandle, kind) {
+  if (route?.kind === 'task') {
+    return 'Your final answer is reported to the sender with task.complete when you finish; reply concisely.';
+  }
+  if (route?.kind === 'reply') return `Your final answer is sent back to ${senderHandle} as a reply on this thread.`;
+  if (kind === 'reply') {
+    return `This is ${senderHandle}'s reply to a message you sent. Your final answer is not sent to anyone; no answer is expected.`;
+  }
+  if (senderHandle && !senderHandle.startsWith('cli:')) {
+    return (
+      `Your final answer is not sent to anyone. ${senderHandle} did not ask for a reply, and peer-bridge blocks ` +
+      `your messages on this thread; to reach ${senderHandle}, call peer_send without thread_id.`
+    );
+  }
+  return 'Your final answer is not sent to anyone, and the sender is a command-line client that cannot receive messages.';
+}
+
+function buildInboundPrompt(envelope, cwd, senderHandle, receivedAt) {
   const contract = envelope?.contract;
   const body = String(envelope?.body ?? '').trim();
+  const header = buildMessageHeader(envelope, senderHandle, receivedAt);
   if (!contract?.request_id) {
-    return body;
+    return `${header}\n\n${body}`;
   }
-  const lines = [`[peer-bridge task request_id=${contract.request_id}]`];
+  const lines = [header, `[peer-bridge task request_id=${contract.request_id}]`];
   if (contract.title) lines.push(`Title: ${contract.title}`);
   if (contract.cwd || cwd) lines.push(`Workspace: ${contract.cwd || cwd}`);
   if (Array.isArray(contract.expected_artifacts) && contract.expected_artifacts.length > 0) {
@@ -208,9 +253,6 @@ function buildInboundPrompt(envelope, cwd) {
       `Acceptance Criteria:\n${contract.acceptance_criteria.map((c) => `- ${c}`).join('\n')}`,
     );
   }
-  lines.push(
-    'Note: Your runtime will automatically report task.complete when you finish. Focus on completing the work and replying concisely.',
-  );
   return `${lines.join('\n')}\n\n${body}`;
 }
 
@@ -239,6 +281,16 @@ function resolveReplyTarget(envelope) {
     return `${from.runtime}:${from.name}`;
   }
   return null;
+}
+
+// Where the final answer of a peer task goes: task.complete for a contract task, a reply when the sender
+// expects one and can receive it, otherwise nowhere. _reportOutcome sends by it and the message header
+// tells the model the same, so the two cannot disagree.
+function resolveOutcomeRoute(envelope) {
+  if (envelope?.contract?.request_id) return { kind: 'task', requestId: envelope.contract.request_id };
+  if (!envelope?.reply_expected) return null;
+  const target = resolveReplyTarget(envelope);
+  return target ? { kind: 'reply', target } : null;
 }
 
 // metadata.provider names where model requests are served: 'anthropic-api' for Anthropic itself, otherwise
@@ -301,6 +353,9 @@ export class PeerBridgeWorker {
     this._lastSummary = 'Ready ($0.0000)';
     this._workQueue = Promise.resolve();
     this._configQueue = Promise.resolve();
+    // [peer handle, thread_id] -> thread keys that asked with expect_reply, one entry per reply still awaited.
+    // Only peer: threads are kept: a peer never writes into a local thread ('tui', 'default').
+    this.replyThreads = new Map();
     this.unsubscribeConfig = null;
   }
 
@@ -378,19 +433,30 @@ export class PeerBridgeWorker {
     });
 
     if (typeof this.agent.toolset?.setPeerSendHandler === 'function') {
-      this.agent.toolset.setPeerSendHandler(async ({ to, message }) => {
+      // threadId continues a thread: the receiver keeps one history per sender and thread_id.
+      // expectReply makes the receiver's final answer come back as a reply on that thread.
+      // localThread is the thread of the task that called peer_send (see _awaitReply).
+      this.agent.toolset.setPeerSendHandler(async ({ to, message, threadId, expectReply, localThread }) => {
         const res = await this._rpc('message.send', {
           to,
           from: this.peerId,
           cwd: this.cwd,
           body: message,
-          reply_expected: false,
+          ...(threadId ? { thread_id: threadId } : {}),
+          reply_expected: expectReply === true,
         });
+        if (res.ok && expectReply === true && localThread?.startsWith('peer:')) {
+          this._awaitReply(res.resolved_to, res.thread_id, localThread);
+        }
         return {
           ok: res.ok,
           msg_id: res.msg_id,
+          thread_id: res.thread_id,
           resolved_to: res.resolved_to,
           delivery_status: res.delivery_status,
+          hop_count: res.hop_count,
+          max_hops: res.max_hops,
+          ...(res.message ? { message: res.message } : {}),
         };
       });
     }
@@ -437,6 +503,30 @@ export class PeerBridgeWorker {
     }
   }
 
+  _awaitReply(peerHandle, threadId, localThread) {
+    if (!peerHandle || !threadId) return;
+    const key = JSON.stringify([peerHandle, threadId]);
+    const asked = this.replyThreads.get(key) ?? [];
+    this.replyThreads.delete(key);
+    this.replyThreads.set(key, [...asked, localThread]);
+    while (this.replyThreads.size > REPLY_THREADS_LIMIT) {
+      this.replyThreads.delete(this.replyThreads.keys().next().value);
+    }
+  }
+
+  // The thread a peer task runs in: the sender's own thread (resolveThreadKey), except for a reply this worker
+  // asked for, which runs once in the thread that asked. A message whose final answer would be sent back is not
+  // such a reply: the answer would carry the history of the asking thread to the sender.
+  _taskThread(senderHandle, envelope) {
+    const own = resolveThreadKey(senderHandle, envelope);
+    if (envelope.kind !== 'reply' || resolveOutcomeRoute(envelope)) return own;
+    const key = JSON.stringify([senderHandle, envelope.thread_id]);
+    const [asking, ...rest] = this.replyThreads.get(key) ?? [];
+    if (rest.length) this.replyThreads.set(key, rest);
+    else this.replyThreads.delete(key);
+    return asking ?? own;
+  }
+
   _isAccepted(senderHandle) {
     if (this.acceptFrom.length === 0) return true;
     return senderHandle !== null && this.acceptFrom.includes(senderHandle);
@@ -465,11 +555,12 @@ export class PeerBridgeWorker {
 
   // Reports the outcome to the sender: task.complete for contract tasks, otherwise a reply when expected.
   async _reportOutcome(envelope, { text, isError }) {
-    const contract = envelope.contract || null;
-    if (contract?.request_id) {
+    const route = resolveOutcomeRoute(envelope);
+    if (!route) return;
+    if (route.kind === 'task') {
       try {
         await this._rpc('task.complete', {
-          request_id: contract.request_id,
+          request_id: route.requestId,
           status: isError ? 'failed' : 'completed',
           summary: text || (isError ? 'Task failed' : 'Completed'),
           error: isError ? text : undefined,
@@ -479,12 +570,9 @@ export class PeerBridgeWorker {
       }
       return;
     }
-    if (!envelope.reply_expected) return;
-    const replyTarget = resolveReplyTarget(envelope);
-    if (!replyTarget) return;
     try {
       await this._rpc('message.send', {
-        to: replyTarget,
+        to: route.target,
         from: this.peerId,
         cwd: this.cwd,
         thread_id: envelope.thread_id,
@@ -505,13 +593,15 @@ export class PeerBridgeWorker {
       return;
     }
     const contract = envelope.contract || null;
-    const promptText = buildInboundPrompt(envelope, this.cwd);
+    const receivedAt = new Date().toISOString();
+    const promptText = buildInboundPrompt(envelope, this.cwd, senderHandle, receivedAt);
     const workSnippet = shortSnippet(contract?.title || envelope.body, 70);
-    const threadId = resolveThreadKey(senderHandle, envelope);
+    const threadId = this._taskThread(senderHandle, envelope);
     this.sessionHost?.recordEvent({
       type: 'peer.inbound',
-      ts: new Date().toISOString(),
+      ts: receivedAt,
       from: envelope.from,
+      senderHandle,
       threadId,
       hasContract: Boolean(contract?.request_id),
       preview: workSnippet,

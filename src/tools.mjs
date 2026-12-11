@@ -212,12 +212,27 @@ const SKILL_DEF = Object.freeze({
 
 const PEER_SEND_DEF = Object.freeze({
   name: 'peer_send',
-  description: 'Send a message to another peer-bridge agent (e.g. agy:lead, cc:reviewer).',
+  description:
+    'Send a message to another peer-bridge agent (e.g. agy:lead, cc:reviewer). Set expect_reply to true when you need ' +
+    "an answer: the receiver's final answer comes back as a reply. In a task from a peer, that reply continues the " +
+    'conversation you are in now; otherwise this conversation does not receive it. Without expect_reply the receiver ' +
+    'answers only if it calls peer_send itself, and your final answer to such a message reaches no one. To send one long ' +
+    'message in parts, pass the thread_id this tool returned for the first part, so the receiver reads them in one ' +
+    'history. peer-bridge blocks a send on a thread whose last message came from another peer without reply_expected, ' +
+    'and any send past max_hops (hop_count/max_hops in the result); send again without thread_id then.',
   input_schema: {
     type: 'object',
     properties: {
       to: { type: 'string', description: 'Target peer handle or name.' },
       message: { type: 'string', description: 'Message content to send.' },
+      thread_id: {
+        type: 'string',
+        description: 'Thread to add to, such as the one returned for the first part of a message. Omit to start a new thread.',
+      },
+      expect_reply: {
+        type: 'boolean',
+        description: "Send the receiver's final answer back to you as a reply (default false).",
+      },
     },
     required: ['to', 'message'],
   },
@@ -289,7 +304,11 @@ export function createToolset({
     return extra ? { ...result, content: `${result.content}\n\n${extra}` } : result;
   }
 
-  async function execute(name, input = {}, { readOnly: taskReadOnly = false, conventions = null, toolUseId = '' } = {}) {
+  async function execute(
+    name,
+    input = {},
+    { readOnly: taskReadOnly = false, conventions = null, toolUseId = '', threadId: localThread = null } = {},
+  ) {
     try {
       const args = input && typeof input === 'object' ? input : {};
       const writeDisabled = isReadOnlyFor(taskReadOnly);
@@ -454,7 +473,14 @@ export function createToolset({
         if (!to || !message) {
           return { content: 'Error: peer_send requires non-empty "to" and "message".', is_error: true };
         }
-        const out = await peerSendHandler({ to, message });
+        const threadId = String(args.thread_id || '').trim() || null;
+        const out = await peerSendHandler({
+          to,
+          message,
+          threadId,
+          expectReply: args.expect_reply === true,
+          localThread,
+        });
         return {
           content: typeof out === 'string' ? out : JSON.stringify(out),
           is_error: false,

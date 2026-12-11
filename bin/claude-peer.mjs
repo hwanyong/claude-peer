@@ -16,6 +16,7 @@ import {
   getModelPricing,
   listActiveSessions,
   loadConfig,
+  makeSessionId,
   resolveBrokerSockPath,
   runInteractiveTui,
 } from '../src/index.mjs';
@@ -244,7 +245,8 @@ function buildConfigOverrides(flags) {
   return overrides;
 }
 
-function buildAgent(cfg, { stream = false, readOnly = cfg.readOnly } = {}) {
+// sessionId: the SessionHost's id for serve and tui, so hooks get the id `sessions` and `attach` show.
+function buildAgent(cfg, { stream = false, readOnly = cfg.readOnly, sessionId = null } = {}) {
   const client = new AnthropicClient({ apiKey: cfg.apiKey || '', baseUrl: cfg.baseUrl });
   const toolset = createToolset({ cwd: cfg.cwd, readOnly });
   return new ClaudePeerAgent({
@@ -258,6 +260,7 @@ function buildAgent(cfg, { stream = false, readOnly = cfg.readOnly } = {}) {
     maxThreads: cfg.maxThreads,
     stream,
     contextCwd: cfg.context ? cfg.cwd : null,
+    sessionId,
   });
 }
 
@@ -584,14 +587,15 @@ async function runServe(flags) {
     return 1;
   }
   const sockPath = resolveBrokerSockPath({ sockPath: cfg.sockPath });
-  const agent = buildAgent(cfg, { readOnly });
+  const sessionId = makeSessionId();
+  const agent = buildAgent(cfg, { readOnly, sessionId });
 
   let resolveExit;
   const exitPromise = new Promise((resolve) => {
     resolveExit = resolve;
   });
 
-  const sessionHost = new SessionHost({ name, agent, cwd: cfg.cwd });
+  const sessionHost = new SessionHost({ sessionId, name, agent, cwd: cfg.cwd });
   await sessionHost.start();
   const openCommand = buildOpenCommand(sessionHost.sessionId);
 
@@ -666,9 +670,10 @@ async function runServe(flags) {
 async function runTui(flags) {
   const cfg = loadConfig(buildConfigOverrides(flags));
   // Empty API key is allowed: the TUI opens the Settings modal so the user can enter one.
-  const agent = buildAgent(cfg, { stream: true });
+  const sessionId = makeSessionId();
+  const agent = buildAgent(cfg, { stream: true, sessionId });
   const name = typeof flags.name === 'string' && flags.name.trim() ? flags.name.trim() : 'tui';
-  const sessionHost = new SessionHost({ name, agent, cwd: cfg.cwd });
+  const sessionHost = new SessionHost({ sessionId, name, agent, cwd: cfg.cwd });
   await sessionHost.start();
 
   let worker = null;

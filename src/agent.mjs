@@ -11,6 +11,9 @@ export const DEFAULT_SYSTEM_PROMPT = [
   'When asked to review code in a cross-review workflow, finish with a final line: VERDICT: APPROVED or VERDICT: CHANGES_REQUESTED.',
 ].join('\n');
 
+// How many responses in a row may be cut at max_tokens inside a tool call before the task ends (runTurn).
+const TRUNCATED_RETRY_LIMIT = 2;
+
 function extractTextFromContent(content) {
   if (typeof content === 'string') return content.trim();
   if (!Array.isArray(content)) return '';
@@ -148,8 +151,10 @@ export class ClaudePeerAgent {
     this.stream = Boolean(stream);
     // When set, each thread starts with the convention context read from this folder (src/context.mjs).
     this.contextCwd = contextCwd || null;
-    // The session id given to SessionStart hooks and Skill (${CLAUDE_SESSION_ID}); a new UUID per thread when unset.
-    this.sessionId = sessionId || null;
+    // The session id given to hooks (session_id) and Skill (${CLAUDE_SESSION_ID}): one for every thread of this
+    // agent, as Claude Code gives one per session. A hook that keeps state per session_id (Doghoodie opens one
+    // terminal tab per session_id) then keeps one per process. A new UUID when unset.
+    this.sessionId = sessionId || randomUUID();
     // Called with { threadId, message, stopReason } for each message a task adds to a thread, in order
     // (card mode writes them to the transcript). stopReason is the API stop_reason of an assistant
     // message the API returned, null for other messages. Not an event: SessionHost relays and logs
@@ -300,7 +305,7 @@ export class ClaudePeerAgent {
   async _threadContext(threadId, model) {
     if (!this.contextCwd) return null;
     if (this.threadContexts.has(threadId)) return this.threadContexts.get(threadId);
-    const built = await buildContext({ cwd: this.contextCwd, sessionId: this.sessionId || randomUUID(), model });
+    const built = await buildContext({ cwd: this.contextCwd, sessionId: this.sessionId, model });
     const ctx = {
       prompt: built.stable ? { stable: built.stable, dynamic: built.dynamic } : null,
       tools: built.tools,
@@ -348,6 +353,7 @@ export class ClaudePeerAgent {
     const turnTracker = new CostTracker();
     let finalText = '';
     let lastStopReason = 'end_turn';
+    let truncatedInRow = 0;
     const stopReasons = new WeakMap();
     let appended = baseHistory.length;
     const flushAppended = () => {
@@ -418,6 +424,26 @@ export class ClaudePeerAgent {
         if (textChunk) finalText = textChunk;
 
         const toolUses = content.filter((b) => b && b.type === 'tool_use');
+        // A tool call cut at max_tokens has incomplete input. None of the calls of that response run, and the
+        // model gets them back as errors and goes on, at most TRUNCATED_RETRY_LIMIT times in a row; past that
+        // the task ends as before.
+        if (lastStopReason !== 'max_tokens') truncatedInRow = 0;
+        if (lastStopReason === 'max_tokens' && toolUses.length > 0 && truncatedInRow < TRUNCATED_RETRY_LIMIT) {
+          truncatedInRow += 1;
+          const reason =
+            `Not run: your response was cut at max_tokens=${this.maxTokens} before its tool calls were complete, ` +
+            'so none of them ran. Make the calls again with less content per response: for write_file, write the ' +
+            'first part and add the rest with edit_file.';
+          for (const tu of toolUses) {
+            this._emit('tool.start', { threadId, turn, id: tu.id, name: tu.name, input: tu.input });
+            this._emit('tool.end', { threadId, turn, id: tu.id, name: tu.name, isError: true, content: reason });
+          }
+          workingMessages.push({
+            role: 'user',
+            content: toolUses.map((tu) => ({ type: 'tool_result', tool_use_id: tu.id, content: reason, is_error: true })),
+          });
+          continue;
+        }
         if (lastStopReason !== 'tool_use' || toolUses.length === 0) {
           let isError = false;
           let outText = finalText;
@@ -464,6 +490,7 @@ export class ClaudePeerAgent {
             readOnly: taskReadOnly,
             conventions,
             toolUseId: tu.id,
+            threadId,
           });
           this._emit('tool.end', {
             threadId,

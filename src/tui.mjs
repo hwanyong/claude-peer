@@ -37,12 +37,21 @@ export function createTuiState(snapshot = {}) {
 
 const closeStreaming = (state) => state.entries.forEach((e) => { e.streaming = false; });
 
+// Sender of a peer.inbound event. The bridge records senderHandle; events from an older serve carry only the
+// broker envelope's from object ({ id, runtime, name }), which printed as [object Object].
+const inboundSender = (evt) => {
+  if (evt.senderHandle) return evt.senderHandle;
+  if (typeof evt.from === 'string') return evt.from;
+  if (evt.from?.runtime && evt.from?.name) return `${evt.from.runtime}:${evt.from.name}`;
+  return '?';
+};
+
 export function applySessionEventToState(state, evt, { replay = false } = {}) {
   if (!evt || typeof evt !== 'object') return state;
   const push = (e) => state.entries.push(e);
   switch (evt.type) {
     case 'turn.start': closeStreaming(state); push({ kind: 'user', text: `You > ${evt.prompt ?? ''}` }); state.state = 'busy'; break;
-    case 'peer.inbound': push({ kind: 'peer', text: `[peer <- ${evt.from || '?'}] ${evt.preview || ''}` }); break;
+    case 'peer.inbound': push({ kind: 'peer', text: `[peer <- ${inboundSender(evt)}] ${evt.preview || ''}` }); break;
     case 'text.delta': {
       const last = state.entries[state.entries.length - 1];
       if (last && last.kind === 'claude' && last.streaming) last.text += evt.text || '';

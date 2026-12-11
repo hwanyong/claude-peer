@@ -149,6 +149,40 @@ Each thread keeps its history in memory; a peer thread is one sender and one `th
 |---|---|---|---|---|
 | `--max-threads <n>` (at least 1) | `CLAUDE_PEER_MAX_THREADS` | `maxThreads` | `32` | `serve`, `tui` |
 
+### Peer messages and `peer_send`
+
+Every peer task starts with two lines that tell the model what the envelope says (`src/bridge.mjs` `buildMessageHeader`):
+
+```text
+[peer-bridge message from="custom:review" thread_id="thr_…" hop=1/6 received_at=2026-12-11T10:03:33.680Z]
+Your final answer is sent back to custom:review as a reply on this thread.
+```
+
+The second line follows the rule that sends the answer (`resolveOutcomeRoute`, used by both), and the two broker rules of `pbridge` `sendMessage` that decide who may send next on the thread:
+
+| Message | Second line |
+|---|---|
+| Contract task | The final answer is reported with `task.complete` |
+| `reply_expected`, sender not a `cli` client | The final answer goes back to the sender as a `reply` on the same thread |
+| `kind: "reply"` | It is the sender's reply to a message this peer sent; no answer is expected |
+| No `reply_expected`, sender not a `cli` client | The final answer goes nowhere; peer-bridge blocks this peer's messages on the thread (`LOOP_GUARD_NO_REPLY`), so reach the sender with `peer_send` without `thread_id` |
+| Sender is a `cli` client | The final answer goes nowhere, and the sender cannot receive messages |
+
+A contract task keeps its `[peer-bridge task …]` lines after these two.
+
+`peer_send` takes `to` and `message`, and optionally:
+
+| Input | What it does |
+|---|---|
+| `expect_reply` | Sends with `reply_expected: true`. The receiver's final answer comes back as a `reply` without the receiver calling `peer_send`. When a peer task asked, that `reply` (message kind `reply`, one per send) runs in the thread of that task, so it sees the answer with its own history. Any other message from that peer, including an answer it sends as a new message, runs in that peer's own thread. When the local user of `tui` or `attach` asked, the answer does not continue that conversation: it runs in that peer's own thread. claude-peer remembers up to 256 threads that await a reply, in memory |
+| `thread_id` | Adds to that thread, such as the second part of a long message (pass the `thread_id` returned for the first part). The receiver keeps one history per sender and `thread_id`. Leave it out to start a new thread |
+
+The result carries `thread_id`, `hop_count` and `max_hops`. peer-bridge blocks a send on a thread whose last message came from another peer without `reply_expected` (code `LOOP_GUARD_NO_REPLY`), and counts every message of a thread toward `max_hops` (default 6) and blocks a send past it (code `LOOP_GUARD_MAX_HOPS`). A blocked send has `delivery_status: "blocked"`; send again without `thread_id` to start a new thread.
+
+### Responses cut at `max_tokens`
+
+When a response is cut at `max_tokens` (`--max-tokens`, `CLAUDE_PEER_MAX_TOKENS`, `maxTokens`, default 16384) inside a tool call, none of the tool calls of that response run. The model gets each of them back as an error result that says so and asks for less content per response, and the task goes on. At the third such response in a row the task ends as before, with `[Warning: response truncated at max_tokens=<n>]`.
+
 ### Convention context (`--context`)
 
 With the context on, claude-peer reads the instructions Claude Code reads at session start, by the same rules, and puts them in front of the first user message of each thread (`src/context.mjs`).
@@ -186,6 +220,8 @@ With the context on, the tools also follow Claude Code's rules (`createConventio
 | `run_command` | Before the command runs, the `PreToolUse` command hooks whose matcher accepts `Bash` (from the same settings files as SessionStart hooks) run in parallel with `{"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command", "timeout"}, ...}` on stdin. Exit code 2 (reason: stderr), `permissionDecision: "deny"` or `"ask"`, `decision: "block"` or `continue: false` blocks the command, and the reason comes back as an error tool result. `updatedInput.command` replaces the command. Other exit codes and timeouts do not block |
 
 `write_file`, `edit_file` and `run_command` still work inside the workspace only.
+
+Hooks get one `session_id` for every thread of a process: the session id of `serve` and `tui` (`cp_…`, the one `sessions` and `attach` show), the card session id for `card`, and a new UUID for each `ask`. Claude Code also gives one per session, so a hook that keeps state per `session_id` (Doghoodie opens one terminal tab per `session_id`) keeps one per process.
 
 Differences from Claude Code:
 - Rules with `paths` load on `read_file`, `write_file` and `edit_file` only. Claude Code also loads them when a shell command reads one file (`cat`); claude-peer does not parse `run_command` commands.
@@ -411,6 +447,40 @@ claude-peer doctor --json   # read_only, allow_write, accept_from
 |---|---|---|---|---|
 | `--max-threads <n>`(1 이상) | `CLAUDE_PEER_MAX_THREADS` | `maxThreads` | `32` | `serve` · `tui` |
 
+### peer 메시지와 `peer_send`
+
+peer 작업은 모두 envelope 의 내용을 모델에 알리는 두 줄로 시작한다(`src/bridge.mjs` `buildMessageHeader`).
+
+```text
+[peer-bridge message from="custom:review" thread_id="thr_…" hop=1/6 received_at=2026-12-11T10:03:33.680Z]
+Your final answer is sent back to custom:review as a reply on this thread.
+```
+
+둘째 줄은 답을 보내는 규칙(`resolveOutcomeRoute`, 두 곳이 같이 쓴다)과, 그 스레드에 다음에 누가 보낼 수 있는지 정하는 `pbridge` `sendMessage` 의 broker 규칙 두 가지를 따른다.
+
+| 메시지 | 둘째 줄 |
+|---|---|
+| contract 작업 | 최종 답을 `task.complete` 로 보고한다 |
+| `reply_expected` 이고 보낸 쪽이 `cli` 클라이언트가 아님 | 최종 답이 같은 스레드의 `reply` 로 보낸 쪽에 간다 |
+| `kind: "reply"` | 이 피어가 보낸 메시지에 대한 답이고, 답할 필요가 없다 |
+| `reply_expected` 가 없고 보낸 쪽이 `cli` 클라이언트가 아님 | 최종 답은 어디에도 가지 않는다. peer-bridge 가 이 스레드에서 이 피어의 메시지를 막으므로(`LOOP_GUARD_NO_REPLY`) 보낸 쪽에는 `thread_id` 없이 `peer_send` 로 보낸다 |
+| 보낸 쪽이 `cli` 클라이언트 | 최종 답은 어디에도 가지 않고, 보낸 쪽은 메시지를 받을 수 없다 |
+
+contract 작업은 이 두 줄 뒤에 `[peer-bridge task …]` 줄이 그대로 붙는다.
+
+`peer_send` 는 `to` · `message` 와 아래 두 가지를 받는다.
+
+| 입력 | 하는 일 |
+|---|---|
+| `expect_reply` | `reply_expected: true` 로 보낸다. 받는 쪽이 `peer_send` 를 부르지 않아도 그 최종 답이 `reply` 로 돌아온다. peer 작업이 물었으면 그 `reply`(메시지 kind `reply`, 보낸 한 번에 하나)는 그 작업의 스레드에서 실행되므로, 물은 작업이 자기 히스토리와 함께 답을 본다. 그 피어의 다른 메시지(새 메시지로 보낸 답 포함)는 그 피어의 스레드에서 실행된다. `tui` · `attach` 의 로컬 사용자가 물었으면 답은 그 대화에 이어지지 않고 그 피어의 스레드에서 처리된다. claude-peer 는 reply 를 기다리는 스레드를 256개까지 메모리에 기억한다 |
+| `thread_id` | 그 스레드에 더한다. 긴 메시지의 둘째 부분이 그 예다(첫 부분에 돌아온 `thread_id` 를 준다). 받는 쪽은 보낸 쪽과 `thread_id` 마다 히스토리를 하나 둔다. 빼면 새 스레드를 연다 |
+
+결과에는 `thread_id` · `hop_count` · `max_hops` 가 있다. peer-bridge 는 마지막 메시지가 다른 피어가 `reply_expected` 없이 보낸 것인 스레드에 보내는 메시지를 막고(코드 `LOOP_GUARD_NO_REPLY`), 한 스레드의 모든 메시지를 `max_hops`(기본 6)에 세어 넘는 메시지를 막는다(코드 `LOOP_GUARD_MAX_HOPS`). 막힌 메시지는 `delivery_status: "blocked"` 다. 그때는 `thread_id` 없이 다시 보내 새 스레드를 연다.
+
+### `max_tokens` 에서 잘린 응답
+
+응답이 tool 호출 도중 `max_tokens`(`--max-tokens` · `CLAUDE_PEER_MAX_TOKENS` · `maxTokens`, 기본 16384)에서 잘리면 그 응답의 tool 호출은 하나도 실행하지 않는다. 모델은 호출마다 그 사실과 「한 응답에 적게 쓰라」는 안내를 오류 결과로 받고 작업을 이어 간다. 이런 응답이 세 번 이어지면 작업은 전처럼 `[Warning: response truncated at max_tokens=<n>]` 으로 끝난다.
+
 ### 규약 문맥(`--context`)
 
 문맥을 켜면 claude-peer 는 Claude Code 가 세션을 시작할 때 읽는 지시문을 같은 규칙으로 읽어 스레드의 첫 user 메시지 앞에 넣는다(`src/context.mjs`).
@@ -448,6 +518,8 @@ claude-peer doctor --json   # read_only, allow_write, accept_from
 | `run_command` | 명령을 실행하기 전에 matcher 가 `Bash` 에 맞는 `PreToolUse` command 훅(SessionStart 훅과 같은 설정 파일)을 병렬로 실행하고, stdin 에 `{"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command", "timeout"}, ...}` 을 준다. 종료 코드 2(이유는 stderr) · `permissionDecision: "deny"` 또는 `"ask"` · `decision: "block"` · `continue: false` 면 명령을 실행하지 않고 그 이유를 오류 도구 결과로 돌려준다. `updatedInput.command` 가 있으면 그 명령으로 바꿔 실행한다. 다른 종료 코드와 시간 초과는 막지 않는다 |
 
 `write_file` · `edit_file` · `run_command` 는 지금처럼 작업 폴더 안에서만 동작한다.
+
+훅은 한 프로세스의 모든 스레드에서 같은 `session_id` 를 받는다. `serve` · `tui` 는 그 세션 id(`cp_…`, `sessions` · `attach` 가 보이는 값), `card` 는 카드 세션 id, `ask` 는 실행마다 새 UUID 다. Claude Code 도 세션마다 하나를 주므로, `session_id` 마다 상태를 두는 훅(Doghoodie 는 `session_id` 마다 터미널 탭을 하나 연다)은 프로세스마다 하나를 둔다.
 
 Claude Code 와 다른 점:
 - `paths` 규칙은 `read_file` · `write_file` · `edit_file` 에서만 붙인다. Claude Code 는 셸 명령이 파일 하나를 읽을 때(`cat`)도 붙이지만 claude-peer 는 `run_command` 의 명령 문자열을 해석하지 않는다.
