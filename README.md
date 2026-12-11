@@ -134,6 +134,7 @@ Precedence: CLI flag, then environment variable, then `~/.config/claude-peer/.en
 - A message from a peer not in the list is not passed to the model. A contract task ends with `task.complete` and `status: "failed"`; a message with `reply_expected` gets the rejection reason as a `reply`. The session log records a `peer.rejected` event.
 - `serve --allow-write` with an empty list exits with code 2. `serve --read-only --allow-write` exits with code 2.
 - The broker takes `from` from the sending client, so the list filters local peers. It is not authentication.
+- Thread names: a peer task runs in the thread `peer:["<runtime>:<name>","<thread_id>"]` (`null` in place of the handle when `from` lacks a runtime or a name). The same sender with the same `thread_id` continues it, as cross-review rounds do. A `thread_id` never opens another sender's history or the local thread `tui`, which `attach` shares. Session events show this name; replies to the broker keep the `thread_id` as received.
 
 ```bash
 claude-peer serve --name coder --allow-write --accept-from cc:lead,custom:planner
@@ -142,7 +143,7 @@ claude-peer doctor --json   # read_only, allow_write, accept_from
 
 ### Thread limit (`--max-threads`)
 
-Each `thread_id` keeps its history in memory. Past the limit, the thread that was used least recently is dropped; a later task with that `thread_id` starts with an empty history.
+Each thread keeps its history in memory; a peer thread is one sender and one `thread_id`. Past the limit, the thread that was used least recently is dropped; a later task for that thread starts with an empty history.
 
 | Option | Env / user `.env` | `config.json` key | Default | Commands |
 |---|---|---|---|---|
@@ -156,10 +157,18 @@ With the context on, claude-peer reads the instructions Claude Code reads at ses
 |---|---|---|
 | 1 | Instruction files | `/Library/Application Support/ClaudeCode/CLAUDE.md` (if present), `~/.claude/CLAUDE.md`, then `CLAUDE.md` · `.claude/CLAUDE.md` · `CLAUDE.local.md` in every folder from `/` down to the workspace. `AGENTS.md` only when none of the project files exist. `@path` imports up to 4 levels, relative to the importing file, not inside code spans or code blocks |
 | 2 | Rules | `~/.claude/rules/**/*.md` and `.claude/rules/**/*.md` without a `paths` frontmatter key |
-| 3 | Auto memory | `~/.claude/projects/<main repository path, non-alphanumerics as ->/memory/MEMORY.md`, first 200 lines or 25 KB. The main repository comes from `git rev-parse --git-common-dir`, so worktrees share it. Read only |
+| 3 | Auto memory | `~/.claude/projects/<main repository path, non-alphanumerics as ->/memory/MEMORY.md`, first 200 lines or 25 KB. Worktrees share the main repository's folder. The main repository is read from the `.git` entries without running git, and a worktree's `.git` file counts only when the repository links back to it. Read only |
 | 4 | Skill list | `~/.claude/skills/*/SKILL.md` (not `~/.claude/skills/synced`), `.claude/skills`, and the `skills/` and `commands/*.md` of enabled plugins as `plugin:name`. One `- name: description` line per skill, at most 1,536 characters. A directory-marketplace plugin is read from its source folder |
 | 5 | SessionStart hooks | Command hooks matching `startup` in `~/.claude/settings.json`, `.claude/settings.json` and enabled plugins' `hooks/hooks.json`. stdout, or `hookSpecificOutput.additionalContext` when the output is JSON, up to 10,000 characters each. Each hook has its `timeout` (default 60 s); `async` hooks are not run. `.claude/settings.json` (its hooks and `enabledPlugins`) is read only when Claude Code's trust dialog was accepted for the workspace or a parent (`~/.claude.json` `projects[<path>].hasTrustDialogAccepted`). Hooks get the same environment as `run_command`: without `CLAUDE_PEER_*`, `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` |
-| 6 | Date and git status | Last, after the cache breakpoint, because they change |
+| 6 | Date and git status | Last, after the cache breakpoint, because they change. git status only in a trusted folder |
+
+What a folder can make claude-peer run or read is limited as in Claude Code:
+
+- Git status (`git status`, `git log`) is read only in a trusted folder (the trust record of row 5), because git runs the commands the repository's config names, such as `core.fsmonitor` and `filter.<name>.clean`.
+- An `@path` import in a project file (`CLAUDE.md`, `.claude/CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md` in the workspace, above it or below it) is followed only when the real path of the target is inside the workspace (the working directory), also when the repository is larger. A `.claude/rules` file reached through a symlink to outside the workspace is held back the same way.
+- Both load once the external-import approval of Claude Code is recorded for the project (`~/.claude.json` `projects[<main repository, or the workspace without one>].hasClaudeMdExternalIncludesApproved`). A linked rule with `paths` does not load even then.
+- Imports of `~/.claude/CLAUDE.md` and of the managed policy file are always followed. A project `CLAUDE.md` that is itself a symlink is read, as Claude Code reads it.
+- `claude-peer doctor` prints `git status:` and a `Not loaded:` line (path and reason, no content) for each file held back at start (`context.git_status`, `context.skipped_files` with `--json`). Files held back later, with a subfolder's `CLAUDE.md`, are not listed.
 
 The block is built once per thread and stays byte-identical, so it is written to the prompt cache once and read on later calls. A request has at most 4 cache breakpoints: system, tools, the end of the context block, the last user message.
 
@@ -387,6 +396,7 @@ claude-peer 는 peer-bridge 를 CLI 와 broker 프로토콜로만 쓴다.
 - 목록에 없는 peer 의 메시지는 모델에 전달하지 않는다. contract 작업은 `task.complete` 를 `status: "failed"` 로 보내 끝내고, `reply_expected` 메시지에는 거부 이유를 `reply` 로 보낸다. 세션 로그에 `peer.rejected` 이벤트를 남긴다.
 - 허용 목록이 비어 있는 `serve --allow-write` 는 종료 코드 2 로 끝난다. `serve --read-only --allow-write` 도 종료 코드 2 로 끝난다.
 - broker 는 `from` 을 보내는 클라이언트가 적은 값으로 받는다. 그래서 이 목록은 로컬 peer 를 고르는 필터이고 인증이 아니다.
+- 스레드 이름: peer 작업은 `peer:["<runtime>:<name>","<thread_id>"]` 스레드에서 실행한다(`from` 에 runtime 이나 name 이 없으면 handle 자리에 `null`). 같은 보낸 쪽이 같은 `thread_id` 로 보내면 이어진다(cross-review 라운드). `thread_id` 로는 다른 보낸 쪽의 히스토리나 로컬 스레드 `tui`(`attach` 가 함께 쓴다)를 열 수 없다. 세션 이벤트에는 이 이름이 나오고, broker 에 보내는 답장의 `thread_id` 는 받은 값 그대로다.
 
 ```bash
 claude-peer serve --name coder --allow-write --accept-from cc:lead,custom:planner
@@ -395,7 +405,7 @@ claude-peer doctor --json   # read_only, allow_write, accept_from
 
 ### 스레드 개수 상한(`--max-threads`)
 
-`thread_id` 마다 히스토리를 메모리에 둔다. 상한을 넘으면 가장 오래 쓰지 않은 스레드를 지우고, 그 `thread_id` 로 다시 온 작업은 빈 히스토리로 시작한다.
+스레드마다 히스토리를 메모리에 둔다. peer 스레드는 보낸 쪽 하나와 `thread_id` 하나다. 상한을 넘으면 가장 오래 쓰지 않은 스레드를 지우고, 그 스레드로 다시 온 작업은 빈 히스토리로 시작한다.
 
 | 옵션 | 환경 변수 · 사용자 `.env` | `config.json` 키 | 기본값 | 명령 |
 |---|---|---|---|---|
@@ -409,10 +419,18 @@ claude-peer doctor --json   # read_only, allow_write, accept_from
 |---|---|---|
 | 1 | 지시 파일 | `/Library/Application Support/ClaudeCode/CLAUDE.md`(있으면), `~/.claude/CLAUDE.md`, 그리고 `/` 부터 작업 폴더까지 각 폴더의 `CLAUDE.md` · `.claude/CLAUDE.md` · `CLAUDE.local.md`. 프로젝트 파일이 하나도 없을 때만 `AGENTS.md`. `@path` import 는 가져오는 파일 기준 상대 경로로 4단계까지 읽고, 코드 span · 코드 블록 안은 제외한다 |
 | 2 | 규칙 | `paths` frontmatter 키가 없는 `~/.claude/rules/**/*.md` · `.claude/rules/**/*.md` |
-| 3 | 자동 메모리 | `~/.claude/projects/<main 저장소 경로의 영숫자 아닌 문자를 - 로>/memory/MEMORY.md` 의 앞 200줄 또는 25 KB. main 저장소는 `git rev-parse --git-common-dir` 로 정하므로 worktree 도 같은 폴더를 쓴다. 읽기만 한다 |
+| 3 | 자동 메모리 | `~/.claude/projects/<main 저장소 경로의 영숫자 아닌 문자를 - 로>/memory/MEMORY.md` 의 앞 200줄 또는 25 KB. worktree 는 main 저장소의 폴더를 같이 쓴다. main 저장소는 git 을 실행하지 않고 `.git` 항목을 읽어 정하며, worktree 의 `.git` 파일은 그 저장소가 되가리킬 때만 인정한다. 읽기만 한다 |
 | 4 | 스킬 목록 | `~/.claude/skills/*/SKILL.md`(`~/.claude/skills/synced` 는 제외) · `.claude/skills` · 켜진 플러그인의 `skills/` 와 `commands/*.md`(`plugin:name`). 스킬마다 `- name: description` 한 줄, 1,536자까지. directory 마켓플레이스 플러그인은 원본 폴더에서 읽는다 |
 | 5 | SessionStart 훅 | `~/.claude/settings.json` · `.claude/settings.json` · 켜진 플러그인 `hooks/hooks.json` 의 `startup` 에 맞는 command 훅. stdout, 출력이 JSON 이면 `hookSpecificOutput.additionalContext` 를 문자열당 10,000자까지 넣는다. 훅마다 `timeout`(기본 60초)을 두고, `async` 훅은 실행하지 않는다. `.claude/settings.json`(그 훅과 `enabledPlugins`)은 작업 폴더나 상위 폴더에 Claude Code 의 신뢰 확인이 있을 때만 읽는다(`~/.claude.json` 의 `projects[<경로>].hasTrustDialogAccepted`). 훅은 `run_command` 와 같은 환경을 받는다: `CLAUDE_PEER_*` · `ANTHROPIC_API_KEY` · `ANTHROPIC_AUTH_TOKEN` 을 뺀 환경 |
-| 6 | 날짜 · git status | 바뀌는 값이므로 cache breakpoint 뒤 맨 끝에 둔다 |
+| 6 | 날짜 · git status | 바뀌는 값이므로 cache breakpoint 뒤 맨 끝에 둔다. git status 는 신뢰한 폴더에서만 넣는다 |
+
+폴더가 claude-peer 에게 실행하게 하거나 읽게 할 수 있는 범위는 Claude Code 처럼 제한한다.
+
+- git status(`git status` · `git log`)는 신뢰한 폴더(5번 행의 신뢰 기록)에서만 읽는다. git 은 `core.fsmonitor` · `filter.<이름>.clean` 처럼 저장소 config 가 정한 명령을 실행한다.
+- 프로젝트 파일(작업 폴더와 그 위 · 아래의 `CLAUDE.md` · `.claude/CLAUDE.md` · `CLAUDE.local.md` · `AGENTS.md`)의 `@path` import 는 대상의 real path 가 작업 폴더(cwd) 안일 때만 따라간다. 저장소가 더 커도 같다. 작업 폴더 밖을 가리키는 심볼릭 링크로 연결된 `.claude/rules` 파일도 같은 방식으로 넣지 않는다.
+- Claude Code 의 external import 승인 기록이 그 프로젝트에 있으면 둘 다 넣는다(`~/.claude.json` 의 `projects[<main 저장소, 저장소가 없으면 작업 폴더>].hasClaudeMdExternalIncludesApproved`). 링크로 연결된 `paths` 규칙은 승인이 있어도 넣지 않는다.
+- `~/.claude/CLAUDE.md` 와 managed policy 파일의 import 는 항상 따라간다. 프로젝트 `CLAUDE.md` 자체가 심볼릭 링크이면 Claude Code 처럼 읽는다.
+- `claude-peer doctor` 는 `git status:` 줄과, 시작할 때 넣지 않은 파일마다 `Not loaded:` 줄(경로와 이유, 내용 없음)을 출력한다(`--json` 은 `context.git_status` · `context.skipped_files`). 나중에 하위 폴더 `CLAUDE.md` 를 읽을 때 넣지 않은 파일은 목록에 없다.
 
 블록은 스레드마다 한 번 만들고 바이트 그대로 다시 쓰므로 prompt cache 에 한 번 쓰고 다음 호출부터 읽는다. 요청 하나의 cache breakpoint 는 system · tools · 규약 블록 끝 · 마지막 user 메시지의 4개 이하다.
 

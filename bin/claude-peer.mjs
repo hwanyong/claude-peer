@@ -315,6 +315,8 @@ async function runDoctor(flags) {
     skills: ctx.skills.length,
     session_start_hooks: ctx.hooks.length,
     hooks_run: false,
+    git_status: ctx.gitStatus,
+    skipped_files: ctx.skippedFiles,
   };
 
   // A .env in the workspace is not read (it could carry another project's key, base URL or write settings).
@@ -370,6 +372,8 @@ async function runDoctor(flags) {
         `Guardrails:   budget=$${report.max_budget_usd}/task, max_turns=${report.max_turns}, max_threads=${report.max_threads}, read_only=${report.read_only} (tui/ask), allow_write=${report.allow_write} (peer tasks)`,
         `Accept from:  ${formatAcceptFrom(report.accept_from)}`,
         `Context:      ${context.enabled ? 'on' : 'off'} (${context.stable_bytes + context.dynamic_bytes} bytes without hook output: ${context.files.length} instruction files, memory=${context.memory ? 'yes' : 'no'}, ${context.skills} skills, ${context.session_start_hooks} SessionStart hooks not run, trusted folder=${context.trusted_folder ? 'yes' : 'no'})`,
+        `git status:   ${context.git_status}`,
+        ...context.skipped_files.map((s) => `Not loaded:   ${s.path} (${s.reason})`),
         ...warnings.map((w) => `Warning:      ${w}`),
         ...(apiProbe ? [`API Probe:    ${apiProbe.ok ? `OK ($${apiProbe.cost_usd.toFixed(6)})` : `FAILED (${apiProbe.error})`}`] : []),
       ].join('\n') + '\n',

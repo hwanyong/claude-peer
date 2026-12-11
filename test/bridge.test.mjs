@@ -12,7 +12,9 @@ import {
   AnthropicClient,
   ClaudePeerAgent,
   PeerBridgeWorker,
+  SessionHost,
   callBrokerRpc,
+  connectSessionClient,
   createLineSplitter,
   createToolset,
   encodeFrame,
@@ -328,4 +330,183 @@ describe('bridge.mjs — broker protocol check (stand-in broker)', () => {
       }
     });
   }
+});
+
+// A broker that only does what a worker needs, so a test can write envelope.from and envelope.thread_id.
+async function startStandInBroker(sockPath) {
+  const channels = new Map();
+  const replyWaiters = [];
+  let peers = 0;
+  const server = net.createServer((socket) => {
+    socket.on('error', () => {});
+    socket.on('data', createLineSplitter((line) => {
+      const req = JSON.parse(line);
+      let result = { ok: true };
+      if (req.method === 'daemon.ping') result = { pong: true, pid: 1, protocol_version: 1 };
+      if (req.method === 'peer.register') {
+        result = { peer: { peer_id: `peer_${++peers}`, handle: `custom:${req.params.name}` } };
+      }
+      if (req.method === 'channel.subscribe') channels.set(req.params.peer_id, socket);
+      if (req.method === 'message.send') replyWaiters.shift()?.(req.params);
+      socket.write(encodeFrame({ jsonrpc: '2.0', id: req.id, result }));
+    }));
+  });
+  await new Promise((resolve) => server.listen(sockPath, resolve));
+  return {
+    // Pushes one message to the worker and resolves with the reply the worker sends back.
+    deliver(peerId, { from, threadId, body }) {
+      const colon = from.indexOf(':');
+      const sender = { id: 'peer_sender', runtime: from.slice(0, colon), name: from.slice(colon + 1) };
+      const reply = new Promise((resolve) => replyWaiters.push(resolve));
+      channels.get(peerId).write(encodeFrame({
+        jsonrpc: '2.0',
+        method: 'channel.push',
+        params: { event: 'message', envelope: { from: sender, thread_id: threadId, body, reply_expected: true } },
+      }));
+      return reply;
+    },
+    async close() {
+      for (const socket of channels.values()) socket.destroy();
+      await new Promise((resolve) => server.close(resolve));
+    },
+  };
+}
+
+describe('bridge.mjs — peer threads are kept apart by sender (stand-in broker)', { timeout: 20_000 }, () => {
+  let dir;
+  let broker;
+  let mockServer;
+  let client;
+  const requests = []; // messages of each model request, as JSON text
+
+  before(async () => {
+    dir = fs.mkdtempSync('/tmp/cp-th-'); // short path: unix socket length limit
+    broker = await startStandInBroker(path.join(dir, 'broker.sock'));
+    mockServer = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (c) => (body += c));
+      req.on('end', () => {
+        requests.push(JSON.stringify(JSON.parse(body).messages));
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        for (const evt of [
+          { type: 'message_start', message: { id: 'm', usage: { input_tokens: 1, output_tokens: 1 } } },
+          { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+          { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: `answer-${requests.length}` } },
+          { type: 'content_block_stop', index: 0 },
+          { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 1 } },
+          { type: 'message_stop' },
+        ]) res.write(`event: ${evt.type}\ndata: ${JSON.stringify(evt)}\n\n`);
+        res.end();
+      });
+    });
+    await new Promise((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+    client = new AnthropicClient({ apiKey: 'sk-mock', baseUrl: `http://127.0.0.1:${mockServer.address().port}` });
+  });
+
+  after(async () => {
+    await broker.close();
+    await new Promise((resolve) => mockServer.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  // One serve: a worker plus the session socket that attach and tui use.
+  async function startServe(name, options) {
+    const agent = new ClaudePeerAgent({ client, model: 'haiku', toolset: createToolset({ cwd: dir }) });
+    const sessionHost = new SessionHost({ name, agent, cwd: dir, sessionDir: path.join(dir, name) });
+    await sessionHost.start();
+    const worker = new PeerBridgeWorker({
+      name,
+      agent,
+      cwd: dir,
+      sockPath: path.join(dir, 'broker.sock'),
+      sessionHost,
+      logger: { warn() {}, error() {} },
+      ...options,
+    });
+    const { peer_id: peerId } = await worker.start();
+    return {
+      agent,
+      sessionHost,
+      // Resolves with the reply and the messages of the model request made for this task.
+      async send(from, threadId, body) {
+        const reply = await broker.deliver(peerId, { from, threadId, body });
+        return { reply, messages: requests.at(-1) };
+      },
+      async stop() {
+        await worker.stop();
+        await sessionHost.stop();
+      },
+    };
+  }
+
+  for (const [label, acceptFrom] of [
+    ['accepts every peer read-only', []],
+    ['gives write to cli:a', ['cli:a']],
+  ]) {
+    it(`serve that ${label}: cli:b's message does not enter cli:a's turn on the same thread_id`, async () => {
+      const serve = await startServe(`s${acceptFrom.length}`, { allowWrite: true, acceptFrom });
+      try {
+        await serve.send('cli:b', 'x', 'planted-by-b');
+        const { messages } = await serve.send('cli:a', 'x', 'task-of-a');
+        assert.ok(messages.includes('task-of-a'), messages);
+        assert.ok(!messages.includes('planted-by-b'), messages);
+      } finally {
+        await serve.stop();
+      }
+    });
+  }
+
+  it("keeps a peer's thread_id 'tui' out of the local thread", async () => {
+    const serve = await startServe('local', {});
+    let attach = null;
+    try {
+      await serve.send('cli:b', 'tui', 'planted-in-tui');
+      attach = await connectSessionClient({ sockPath: serve.sessionHost.sockPath });
+      await attach.request('session.prompt', { prompt: 'local question' });
+      const messages = requests.at(-1);
+      assert.ok(messages.includes('local question'), messages);
+      assert.ok(!messages.includes('planted-in-tui'), messages);
+    } finally {
+      attach?.close();
+      await serve.stop();
+    }
+  });
+
+  it('continues a thread for the same sender and thread_id, and replies on the thread_id it got', async () => {
+    const serve = await startServe('same', {});
+    try {
+      await serve.send('cli:a', 'round', 'round-one');
+      const { reply, messages } = await serve.send('cli:a', 'round', 'round-two');
+      assert.ok(messages.includes('round-one') && messages.includes('round-two'), messages);
+      assert.equal(reply.thread_id, 'round');
+    } finally {
+      await serve.stop();
+    }
+  });
+
+  it("does not merge two senders when ':' is in the name or the thread_id", async () => {
+    const serve = await startServe('colon', {});
+    try {
+      await serve.send('cli:a', 'x:y', 'colon-in-thread');
+      const { messages } = await serve.send('cli:a:x', 'y', 'colon-in-name');
+      assert.ok(!messages.includes('colon-in-thread'), messages);
+    } finally {
+      await serve.stop();
+    }
+  });
+
+  it('names the thread the turn ran in on its session events', async () => {
+    const serve = await startServe('names', {});
+    const started = [];
+    serve.agent.onEvent((evt) => evt.type === 'turn.start' && started.push(evt.threadId));
+    try {
+      await serve.send('cli:a', 'n', 'one');
+      await serve.send('cli:b', 'n', 'two');
+      const inbound = serve.sessionHost.recentEvents.filter((e) => e.type === 'peer.inbound').map((e) => e.threadId);
+      assert.deepEqual(inbound, started);
+      assert.deepEqual([...serve.agent.threads.keys()], started);
+    } finally {
+      await serve.stop();
+    }
+  });
 });

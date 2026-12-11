@@ -165,7 +165,34 @@ export function findImports(text, fromFile, homeDir = os.homedir()) {
   return found;
 }
 
-function addInstructionFile(entries, seen, file, label, homeDir, depth = 0) {
+// What a project's own files may bring into the context: nothing outside the working directory unless
+// Claude Code's external import dialog was accepted for the project
+// (~/.claude.json projects[<main repository or cwd>].hasClaudeMdExternalIncludesApproved).
+// `skipped` collects what was held back, for doctor.
+export function projectBoundary(cwd, homeDir = os.homedir()) {
+  const record = readJson(path.join(homeDir, '.claude.json'))?.projects?.[realKey(resolveProjectRoot(cwd))];
+  return { root: realKey(cwd), approved: record?.hasClaudeMdExternalIncludesApproved === true, skipped: [] };
+}
+
+// True when a project file may not bring `file` into the context.
+function isHeldBack(boundary, file, via, { approvable = true } = {}) {
+  const real = realKey(file);
+  if ((approvable && boundary.approved) || isPathInside(boundary.root, real)) return false;
+  if (!boundary.skipped.some((s) => s.path === file)) {
+    const target = real === path.resolve(file) ? '' : ` resolves to ${real},`;
+    const why = approvable ? 'external imports are not approved for this project' : 'a linked rule with paths is never loaded';
+    boundary.skipped.push({ path: file, reason: `${via};${target} outside ${boundary.root}, ${why}` });
+  }
+  return true;
+}
+
+// True when the way from baseDir (the folder that holds .claude) to a rule file goes through a symlink.
+function isLinked(file, baseDir) {
+  return realKey(file) !== path.join(realKey(baseDir), path.relative(baseDir, file));
+}
+
+// `boundary` is set for project files and null for the user's own and managed files.
+function addInstructionFile(entries, seen, file, label, homeDir, boundary = null, depth = 0) {
   const key = realKey(file);
   if (seen.has(key)) return;
   const text = readText(file);
@@ -174,7 +201,9 @@ function addInstructionFile(entries, seen, file, label, homeDir, depth = 0) {
   entries.push({ path: file, label, text });
   if (depth >= MAX_IMPORT_DEPTH) return;
   for (const imported of findImports(text, file, homeDir)) {
-    addInstructionFile(entries, seen, imported, `imported by ${file}`, homeDir, depth + 1);
+    // A file that is already in the context withholds nothing, so it is not reported.
+    if (boundary && !seen.has(realKey(imported)) && isHeldBack(boundary, imported, `imported by ${file}`)) continue;
+    addInstructionFile(entries, seen, imported, `imported by ${file}`, homeDir, boundary, depth + 1);
   }
 }
 
@@ -197,11 +226,14 @@ function ruleFiles(rulesDir) {
 }
 
 // Rules with `paths` load only when a matching file is read or written (conditionalRules), not at start.
-function addRules(entries, seen, rulesDir, label) {
+// `boundary` and `baseDir` (the folder that holds the rules' .claude) are set for project rules:
+// Claude Code treats a rule symlinked to outside the working directory like an external import.
+function addRules(entries, seen, rulesDir, label, boundary = null, baseDir = null) {
   for (const rule of ruleFiles(rulesDir)) {
     if (rule.data.paths !== undefined) continue;
     const key = realKey(rule.path);
     if (seen.has(key)) continue;
+    if (boundary && isLinked(rule.path, baseDir) && isHeldBack(boundary, rule.path, 'symlinked rule')) continue;
     seen.add(key);
     entries.push({ path: rule.path, label, text: rule.body.trim() });
   }
@@ -220,7 +252,12 @@ function dirsRootToCwd(cwd) {
   return dirs;
 }
 
-export function collectInstructionFiles({ cwd, homeDir = os.homedir(), managedPath = MANAGED_CLAUDE_MD }) {
+export function collectInstructionFiles({
+  cwd,
+  homeDir = os.homedir(),
+  managedPath = MANAGED_CLAUDE_MD,
+  boundary = projectBoundary(cwd, homeDir),
+}) {
   const entries = [];
   const seen = new Set();
   if (managedPath && isFile(managedPath)) {
@@ -238,26 +275,28 @@ export function collectInstructionFiles({ cwd, homeDir = os.homedir(), managedPa
   const projectStart = entries.length;
   const dirs = dirsRootToCwd(cwd);
   for (const dir of dirs) {
-    addInstructionFile(entries, seen, path.join(dir, 'CLAUDE.md'), 'project instructions, checked into the codebase', homeDir);
+    addInstructionFile(entries, seen, path.join(dir, 'CLAUDE.md'), 'project instructions, checked into the codebase', homeDir, boundary);
     addInstructionFile(
       entries,
       seen,
       path.join(dir, '.claude', 'CLAUDE.md'),
       'project instructions, checked into the codebase',
       homeDir,
+      boundary,
     );
-    addRules(entries, seen, path.join(dir, '.claude', 'rules'), 'project rules, checked into the codebase');
+    addRules(entries, seen, path.join(dir, '.claude', 'rules'), 'project rules, checked into the codebase', boundary, dir);
     addInstructionFile(
       entries,
       seen,
       path.join(dir, 'CLAUDE.local.md'),
       "user's private project instructions, not checked in",
       homeDir,
+      boundary,
     );
   }
   if (entries.length === projectStart) {
     for (const dir of dirs) {
-      addInstructionFile(entries, seen, path.join(dir, 'AGENTS.md'), 'project instructions (AGENTS.md)', homeDir);
+      addInstructionFile(entries, seen, path.join(dir, 'AGENTS.md'), 'project instructions (AGENTS.md)', homeDir, boundary);
     }
   }
   return entries;
@@ -266,23 +305,30 @@ export function collectInstructionFiles({ cwd, homeDir = os.homedir(), managedPa
 // ---------------------------------------------------------------------------
 // Auto memory (read only)
 
-function git(cwd, args, timeout = 5000) {
-  try {
-    return execFileSync('git', ['-C', cwd, ...args], {
-      encoding: 'utf8',
-      timeout,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).replace(/\n$/, '');
-  } catch {
-    return null;
-  }
+// A linked worktree's .git file names <main>/.git/worktrees/<name>, whose gitdir file names that .git
+// file back. Without the back link a .git file could borrow another repository's memory and approvals.
+function mainOfWorktree(root, dotGit) {
+  const gitDir = readText(dotGit)?.match(/^gitdir:\s*(.+?)\s*$/m)?.[1];
+  if (!gitDir) return null;
+  const adminDir = path.resolve(root, gitDir);
+  const commonDir = readText(path.join(adminDir, 'commondir'))?.trim();
+  const backLink = readText(path.join(adminDir, 'gitdir'))?.trim();
+  if (!commonDir || !backLink) return null;
+  const common = realKey(path.resolve(adminDir, commonDir));
+  if (realKey(path.dirname(adminDir)) !== path.join(common, 'worktrees')) return null;
+  if (realKey(path.resolve(adminDir, backLink)) !== realKey(dotGit)) return null;
+  return path.basename(common) === '.git' ? path.dirname(common) : common;
 }
 
-// The project a memory folder belongs to is the main repository, so worktrees share it.
+// The project a folder belongs to (its memory folder and external-import approval): the main
+// repository, which worktrees share, or else the folder. Read from the .git entries without running git.
 export function resolveProjectRoot(cwd) {
-  const common = git(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
-  if (!common) return path.resolve(cwd);
-  return path.basename(common) === '.git' ? path.dirname(common) : common;
+  for (const dir of dirsRootToCwd(realKey(cwd)).reverse()) {
+    const dotGit = path.join(dir, '.git');
+    if (isDir(dotGit)) return dir;
+    if (isFile(dotGit)) return mainOfWorktree(dir, dotGit) ?? dir;
+  }
+  return path.resolve(cwd);
 }
 
 export function memoryDirFor(projectRoot, homeDir = os.homedir()) {
@@ -633,6 +679,20 @@ function preToolUseVerdict(run) {
 // ---------------------------------------------------------------------------
 // Dynamic tail: date and git status (after the cache breakpoint)
 
+function git(cwd, args, timeout = 5000) {
+  try {
+    return execFileSync('git', ['-C', cwd, ...args], {
+      encoding: 'utf8',
+      timeout,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).replace(/\n$/, '');
+  } catch {
+    return null;
+  }
+}
+
+// git status and git log run commands the repository's config names (core.fsmonitor,
+// filter.<name>.clean), so the caller reads git status only in a trusted folder.
 export function readGitStatus(cwd) {
   const branch = git(cwd, ['rev-parse', '--abbrev-ref', 'HEAD']);
   if (branch === null) return null;
@@ -689,21 +749,23 @@ export function memoryDirective(memoryDir) {
 
 // Rules with a `paths` frontmatter key. A global rule's globs are relative to the workspace; a
 // project rule's to the folder that holds its `.claude`.
-export function collectConditionalRules({ workspace, homeDir = os.homedir() }) {
+export function collectConditionalRules({ workspace, homeDir = os.homedir(), boundary = projectBoundary(workspace, homeDir) }) {
   const rules = [];
   const seen = new Set();
-  const add = (rulesDir, baseDir) => {
+  const add = (rulesDir, baseDir, held = null) => {
     for (const rule of ruleFiles(rulesDir)) {
       if (rule.data.paths === undefined) continue;
       const key = realKey(rule.path);
       if (seen.has(key)) continue;
+      // Claude Code loads no linked rule with paths from outside the working directory, approved or not.
+      if (held && isLinked(rule.path, baseDir) && isHeldBack(held, rule.path, 'symlinked rule', { approvable: false })) continue;
       seen.add(key);
       const patterns = asList(rule.data.paths).map((p) => String(p).trim()).filter(Boolean);
       rules.push({ path: rule.path, baseDir: realKey(baseDir), patterns, body: rule.body.trim() });
     }
   };
   add(path.join(homeDir, '.claude', 'rules'), workspace);
-  for (const dir of dirsRootToCwd(workspace)) add(path.join(dir, '.claude', 'rules'), dir);
+  for (const dir of dirsRootToCwd(workspace)) add(path.join(dir, '.claude', 'rules'), dir, boundary);
   return rules;
 }
 
@@ -758,9 +820,10 @@ export function createConventionTools({
   plugins = [],
   skills = [],
   instructions = [],
+  boundary = projectBoundary(workspace, homeDir),
 }) {
   const workspaceReal = realKey(workspace);
-  const rules = collectConditionalRules({ workspace, homeDir });
+  const rules = collectConditionalRules({ workspace, homeDir, boundary });
   const folders = readOnlyFolders({ homeDir, plugins, skills });
   const bashHooks = collectHooks('PreToolUse', 'Bash', { homeDir, settings, plugins, workspace });
   // Instruction files already in the context block count as loaded.
@@ -805,9 +868,9 @@ export function createConventionTools({
         dirs.unshift(dir);
       }
       for (const dir of dirs) {
-        addInstructionFile(nested, loaded, path.join(dir, 'CLAUDE.md'), 'project instructions, checked into the codebase', homeDir);
-        addInstructionFile(nested, loaded, path.join(dir, '.claude', 'CLAUDE.md'), 'project instructions, checked into the codebase', homeDir);
-        addInstructionFile(nested, loaded, path.join(dir, 'CLAUDE.local.md'), "user's private project instructions, not checked in", homeDir);
+        addInstructionFile(nested, loaded, path.join(dir, 'CLAUDE.md'), 'project instructions, checked into the codebase', homeDir, boundary);
+        addInstructionFile(nested, loaded, path.join(dir, '.claude', 'CLAUDE.md'), 'project instructions, checked into the codebase', homeDir, boundary);
+        addInstructionFile(nested, loaded, path.join(dir, 'CLAUDE.local.md'), "user's private project instructions, not checked in", homeDir, boundary);
       }
       for (const e of nested) sections.push(`Contents of ${e.path} (${e.label}):\n\n${e.text.trim()}`);
     }
@@ -864,7 +927,8 @@ export async function buildContext({
   const settings = readSettings(homeDir, workspace);
   const plugins = resolveEnabledPlugins({ homeDir, settings, workspace, projectRoot });
 
-  const instructions = collectInstructionFiles({ cwd: workspace, homeDir, managedPath });
+  const boundary = projectBoundary(workspace, homeDir);
+  const instructions = collectInstructionFiles({ cwd: workspace, homeDir, managedPath, boundary });
   const memoryDir = memoryDirFor(projectRoot, homeDir);
   const memory = readMemoryIndex(memoryDir);
   const skills = collectSkills({ cwd: workspace, homeDir, plugins });
@@ -919,14 +983,19 @@ export async function buildContext({
   }
 
   const stable = parts.join('\n\n');
-  const gitStatus = readGitStatus(workspace);
+  const gitStatus = settings.trusted ? readGitStatus(workspace) : null;
   const dynamic = reminder(
     [`# currentDate\nToday's date is ${formatDate(now)}.`, ...(gitStatus ? [`# gitStatus\n${gitStatus}`] : [])].join('\n\n'),
   );
 
+  // The same skill list and settings the block was built from, for the tools of this thread.
+  const tools = createConventionTools({ workspace, homeDir, env, sessionId, settings, plugins, skills, instructions, boundary });
+
   return {
     stable,
     dynamic,
+    gitStatus: !settings.trusted ? 'skipped (folder not trusted)' : gitStatus ? 'included' : 'none (not a git repository)',
+    skippedFiles: [...boundary.skipped],
     projectRoot,
     trustedFolder: settings.trusted,
     files: instructions.map((e) => ({ path: e.path, label: e.label, bytes: Buffer.byteLength(e.text, 'utf8') })),
@@ -944,7 +1013,6 @@ export async function buildContext({
     })),
     stableBytes: Buffer.byteLength(stable, 'utf8'),
     dynamicBytes: Buffer.byteLength(dynamic, 'utf8'),
-    // The same skill list and settings the block was built from, for the tools of this thread.
-    tools: createConventionTools({ workspace, homeDir, env, sessionId, settings, plugins, skills, instructions }),
+    tools,
   };
 }

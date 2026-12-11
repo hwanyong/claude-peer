@@ -222,6 +222,14 @@ function resolveSenderHandle(envelope) {
   return `${from.runtime}:${from.name}`;
 }
 
+// History key of a peer task. Each sender has its own namespace, so a thread_id the sender chooses never
+// opens another sender's history or a local thread ('tui', 'default'). JSON keeps the two parts apart,
+// because names and thread ids may contain ':'. Used inside claude-peer only: the broker counts hops and
+// guards loops by envelope.thread_id, so replies keep that value.
+function resolveThreadKey(senderHandle, envelope) {
+  return `peer:${JSON.stringify([senderHandle, envelope.thread_id || 'default'])}`;
+}
+
 function resolveReplyTarget(envelope) {
   const from = envelope?.from;
   if (!from || typeof from !== 'object') return null;
@@ -448,7 +456,7 @@ export class PeerBridgeWorker {
       ts: new Date().toISOString(),
       from: envelope.from,
       senderHandle,
-      threadId: envelope.thread_id,
+      threadId: resolveThreadKey(senderHandle, envelope),
       requestId: contract?.request_id || null,
       reason,
     });
@@ -499,11 +507,12 @@ export class PeerBridgeWorker {
     const contract = envelope.contract || null;
     const promptText = buildInboundPrompt(envelope, this.cwd);
     const workSnippet = shortSnippet(contract?.title || envelope.body, 70);
+    const threadId = resolveThreadKey(senderHandle, envelope);
     this.sessionHost?.recordEvent({
       type: 'peer.inbound',
       ts: new Date().toISOString(),
       from: envelope.from,
-      threadId: envelope.thread_id,
+      threadId,
       hasContract: Boolean(contract?.request_id),
       preview: workSnippet,
     });
@@ -514,7 +523,7 @@ export class PeerBridgeWorker {
     let fatalAuthError = false;
     try {
       res = await this.agent.runTurn(promptText, {
-        threadId: envelope.thread_id || 'default',
+        threadId,
         readOnly: !this._isWriteAllowed(senderHandle),
       });
     } catch (err) {

@@ -6,3 +6,4 @@ lock.break-*
 main.json
 outbox/
 message-log/
+turns/
