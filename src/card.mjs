@@ -15,7 +15,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { AnthropicApiError, AnthropicClient } from './anthropic.mjs';
 import { ClaudePeerAgent, closeInterruptedHistory } from './agent.mjs';
-import { createToolset } from './tools.mjs';
+import { createToolset, dropParentSessionEnv } from './tools.mjs';
 
 export const CARD_EXECUTOR = 'claude-peer';
 // Executor state contract 1 v1 (the document belongs to skill-kanban). exitReason is null while the
@@ -474,8 +474,9 @@ export async function launchCard({
   };
   writeCardState(dir, state);
 
-  const childEnv = { ...env, UK_SESSION_ID: sessionId, UK_EXECUTOR: CARD_EXECUTOR, CLAUDE_PEER_CARDS_DIR: dir };
-  delete childEnv.CLAUDE_CODE_SESSION_ID;
+  // The --env-json file may name a PARENT_SESSION_ENV variable, so the worker's environment is
+  // cleaned here again, after the file was applied.
+  const childEnv = dropParentSessionEnv({ ...env, UK_SESSION_ID: sessionId, UK_EXECUTOR: CARD_EXECUTOR, CLAUDE_PEER_CARDS_DIR: dir });
   if (apiKeyOverride) childEnv.CLAUDE_PEER_API_KEY = apiKeyOverride;
 
   const logFd = openCardFile(cardLogPath(dir, sessionId), 'a');
@@ -646,15 +647,15 @@ function remainingLimits(state, usedTurns, spentUsd) {
 }
 
 // The card session itself (`claude-peer card-worker <sessionId>`, started by launchCard).
-// Its own environment drops CLAUDE_CODE_SESSION_ID and carries UK_SESSION_ID and UK_EXECUTOR, so
-// run_command, SessionStart, PreToolUse hooks and the --between-turns command get the same values.
+// Its own environment carries UK_SESSION_ID and UK_EXECUTOR and none of PARENT_SESSION_ENV (launchCard
+// and bin/claude-peer.mjs delete them), so run_command, SessionStart, PreToolUse hooks and the
+// --between-turns command get the same values.
 // Without betweenTurns the session ends after its first task. With it, each task that ends without a
 // limit or an error is followed by the command (runBetweenTurns): its output is the next task's
 // prompt; while it prints nothing the session is idle and runs it again every idlePollSec, up to
 // idleTimeoutSec after it became idle.
 // Returns the process exit code.
 export async function runCardWorker({ sessionId, prompt, cfg, dir = resolveCardsDir() }) {
-  delete process.env.CLAUDE_CODE_SESSION_ID;
   process.env.UK_SESSION_ID = sessionId;
   process.env.UK_EXECUTOR = CARD_EXECUTOR;
 

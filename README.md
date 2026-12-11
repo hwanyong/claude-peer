@@ -97,6 +97,10 @@ Keys are loaded in strict precedence order and never leak into spawned processes
 CLI flag → CLAUDE_PEER_API_KEY → ~/.config/claude-peer/.env → ~/.config/claude-peer/config.json → ANTHROPIC_API_KEY (fallback)
 ```
 
+### Variables of the parent Claude Code session
+
+When a Claude Code session starts claude-peer (its Bash tool runs `claude-peer serve`, `tui`, `card` and so on), the process inherits that session's environment. claude-peer is its own session (`cp_...`, or the card's session id), so every command deletes these variables from its environment before it runs anything: `CLAUDE_CODE_SESSION_ID`, `CLAUDE_CODE_BRIDGE_SESSION_ID`, `CLAUDE_CODE_REMOTE_SESSION_ID`, `CLAUDE_CODE_HOST_SESSION_ID`, `CLAUDE_PID`, `CLAUDE_JOB_DIR`, `CLAUDE_CODE_CHILD_NOTES_DIR`, `CLAUDE_CODE_MESSAGING_SOCKET`, `CLAUDE_CODE_MESSAGING_TOKEN`, `CLAUDE_CODE_SESSION_ACCESS_TOKEN`, `CLAUDE_CODE_SESSION_IDENTITY_TOKEN`, `CLAUDE_SESSION_IDENTITY_TOKEN_FILE`, `CLAUDE_SESSION_INGRESS_TOKEN_FILE`, `CLAUDE_CODE_SESSIONS_OAUTH_TOKEN`, `CLAUDE_CODE_SESSION_ATTENDED`, `CLAUDE_EFFORT`, `CLAUDECODE`, `CLAUDE_CODE_CHILD_SESSION`, `CLAUDE_CODE_ENTRYPOINT`, `AI_AGENT`. They name the parent session (id, process id, socket, folders), give its authority (tokens), hold its own state, or state that the process runs inside a Claude Code session (`CLAUDECODE`, `CLAUDE_CODE_CHILD_SESSION`, `CLAUDE_CODE_ENTRYPOINT`, `AI_AGENT`): that is false for claude-peer, and a `claude` started from it with `CLAUDE_CODE_CHILD_SESSION` set would behave as a child of the parent session. `run_command`, SessionStart and PreToolUse hooks, the `--between-turns` command and the card worker therefore do not receive them, and a program they run (such as `uk`) does not take claude-peer for the parent session. Variables that every Claude Code session gets alike and that name no session stay (`CLAUDE_CODE_EXECPATH`, and the settings `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS`, `CLAUDE_CODE_HOST_SHORT_TEMP_DIRS`, `CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS`). The list is `PARENT_SESSION_ENV` in `src/tools.mjs`.
+
 ### Where settings are read from
 
 claude-peer reads its `.env` from one place: the folder of `config.json` (`~/.config/claude-peer/.env`; with `CLAUDE_PEER_CONFIG` set, the `.env` next to that file). A `.env` in the working directory is **not** read, so a repository you run `serve`, `tui`, or a card session in cannot turn on write tools, change the sender allow list, or send your key to another `ANTHROPIC_BASE_URL`. The same holds for an app's own `ANTHROPIC_API_KEY` in that repository's `.env`.
@@ -259,7 +263,7 @@ claude-peer stop <sessionId|shortId>
 - The session has the write tools (`write_file`, `edit_file`, `run_command`) and the convention context, `Skill`, SessionStart and PreToolUse hooks on (see Convention context). It does not register on peer-bridge.
 - The session id is a UUID (`crypto.randomUUID`); the short id is its first 8 characters. `cards` and `stop` take either.
 - Without an API key (same lookup order as every command, in the environment with `--env-json` applied), `card` exits with code 2 before starting anything.
-- `--env-json <path>` is a JSON object of environment variables for the session: each key is a variable name, each value a string, or `null` to remove the variable (`{"FOO": "bar", "HOME_X": null}`). The values are applied over the environment `claude-peer card` was run in, and the worker reads its settings from the result. `UK_SESSION_ID`, `UK_EXECUTOR`, `CLAUDE_PEER_CARDS_DIR` and the removal of `CLAUDE_CODE_SESSION_ID` are set by `card` and the file cannot change them; `--api-key` also wins over the file. As without a file, `run_command` does not receive `CLAUDE_PEER_*`, `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`. `card` reads the file before it returns, so it can be removed then; the worker gets the values, not the path.
+- `--env-json <path>` is a JSON object of environment variables for the session: each key is a variable name, each value a string, or `null` to remove the variable (`{"FOO": "bar", "HOME_X": null}`). The values are applied over the environment `claude-peer card` was run in, and the worker reads its settings from the result. `UK_SESSION_ID`, `UK_EXECUTOR`, `CLAUDE_PEER_CARDS_DIR` and the removal of the parent-session variables (see "Variables of the parent Claude Code session") are set by `card` and the file cannot change them; `--api-key` also wins over the file. As without a file, `run_command` does not receive `CLAUDE_PEER_*`, `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`. `card` reads the file before it returns, so it can be removed then; the worker gets the values, not the path.
 - The file mode must have no group or other bits (`chmod 600`; not checked on Windows). Otherwise, or if the file is not a JSON object, or a value is neither a string nor `null`, `card` exits with code 2 and writes the path and the reason to stderr, never a value. A path that cannot be read, or is not a regular file, also exits with code 2.
 - With `--json`, stdout is one line, `{"sessionId":…,"shortId":…,"statePath":…,"transcriptPath":…}`, with the absolute paths of the state file and the transcript. Exit codes and stderr are the same as without it.
 
@@ -286,7 +290,7 @@ Output of `cards --json` (executor state contract 1 v1): each entry has exactly 
 
 - `stop` sends SIGTERM to the worker's process group (the worker and the commands it runs; the `--between-turns` command has its own group, see Between turns), waits up to 10 s, then SIGKILL, and writes `stopped`. A session that is not running is left as it is.
 - `--resume <id>` starts a new session (new id, `resumedFrom` = the old id) whose transcript begins with a copy of the old one; the messages are rebuilt from it and the new prompt follows. A turn the old process left open (a `tool_use` without its result) is closed with an error `tool_result`. Card sessions keep the whole history; the 24-message thread cap of `ask` / `serve` / `tui` does not apply.
-- `run_command`, SessionStart and PreToolUse hooks run with `UK_SESSION_ID=<sessionId>` and `UK_EXECUTOR=claude-peer`, and without `CLAUDE_CODE_SESSION_ID`: the worker removes it from its own environment, so the session that ran `claude-peer card` is not taken for the card session.
+- `run_command`, SessionStart and PreToolUse hooks run with `UK_SESSION_ID=<sessionId>` and `UK_EXECUTOR=claude-peer`, and without the parent-session variables (`CLAUDE_CODE_SESSION_ID` and the others in "Variables of the parent Claude Code session"): every command removes them from its own environment, so the session that ran `claude-peer card` is not taken for the card session.
 
 #### Between turns (`--between-turns`)
 
@@ -396,6 +400,10 @@ claude-peer attach coder
 ### API 키 격리
 
 `CLI 옵션 → 환경변수 CLAUDE_PEER_API_KEY → ~/.config/claude-peer/.env → ~/.config/claude-peer/config.json → ANTHROPIC_API_KEY(fallback)` 순으로 격리 로드. `run_command`는 자식 프로세스에서 API 키 환경변수를 자동 제거하며, 설정 파일은 `0600` 권한으로 저장된다.
+
+### 부모 Claude Code 세션의 변수
+
+Claude Code 세션이 claude-peer 를 띄우면(Bash 도구로 `claude-peer serve` · `tui` · `card` 등을 실행하면) 그 프로세스는 부모 세션의 환경 변수를 물려받는다. claude-peer 는 자기 세션(`cp_...`, 카드는 카드의 session id)이므로 모든 명령이 아무것도 실행하기 전에 다음 변수를 자기 환경에서 지운다: `CLAUDE_CODE_SESSION_ID`, `CLAUDE_CODE_BRIDGE_SESSION_ID`, `CLAUDE_CODE_REMOTE_SESSION_ID`, `CLAUDE_CODE_HOST_SESSION_ID`, `CLAUDE_PID`, `CLAUDE_JOB_DIR`, `CLAUDE_CODE_CHILD_NOTES_DIR`, `CLAUDE_CODE_MESSAGING_SOCKET`, `CLAUDE_CODE_MESSAGING_TOKEN`, `CLAUDE_CODE_SESSION_ACCESS_TOKEN`, `CLAUDE_CODE_SESSION_IDENTITY_TOKEN`, `CLAUDE_SESSION_IDENTITY_TOKEN_FILE`, `CLAUDE_SESSION_INGRESS_TOKEN_FILE`, `CLAUDE_CODE_SESSIONS_OAUTH_TOKEN`, `CLAUDE_CODE_SESSION_ATTENDED`, `CLAUDE_EFFORT`, `CLAUDECODE`, `CLAUDE_CODE_CHILD_SESSION`, `CLAUDE_CODE_ENTRYPOINT`, `AI_AGENT`. 부모 세션을 가리키거나(id · 프로세스 id · 소켓 · 폴더) 그 세션의 권한을 주거나(토큰) 그 세션의 상태이거나, 프로세스가 Claude Code 세션 안에서 돈다고 알리는 변수(`CLAUDECODE` · `CLAUDE_CODE_CHILD_SESSION` · `CLAUDE_CODE_ENTRYPOINT` · `AI_AGENT`)다. 이 표식은 claude-peer 에서 거짓이고, `CLAUDE_CODE_CHILD_SESSION` 이 남으면 claude-peer 안에서 띄운 `claude` 가 부모 세션의 자식으로 동작한다. 그래서 `run_command` · SessionStart 훅 · PreToolUse 훅 · `--between-turns` 명령 · 카드 worker 는 이 변수를 받지 않고, 그 안에서 실행한 프로그램(`uk` 등)이 claude-peer 를 부모 세션으로 읽지 않는다. 모든 Claude Code 세션이 같게 받고 세션 하나를 가리키지 않는 변수(`CLAUDE_CODE_EXECPATH` 와 설정인 `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS` · `CLAUDE_CODE_HOST_SHORT_TEMP_DIRS` · `CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS`)는 남긴다. 목록은 `src/tools.mjs` 의 `PARENT_SESSION_ENV` 다.
 
 ### 설정을 읽는 파일
 
@@ -553,7 +561,7 @@ claude-peer stop <sessionId|shortId>
 - 세션은 쓰기 도구(`write_file` · `edit_file` · `run_command`)와 규약 문맥 · `Skill` · SessionStart 훅 · PreToolUse 훅을 켠 채 돈다(위 「규약 문맥」). peer-bridge 에 등록하지 않는다.
 - 세션 id 는 UUID(`crypto.randomUUID`)이고 짧은 id 는 그 앞 8자다. `cards` · `stop` 은 둘 다 받는다.
 - API 키가 없으면(`--env-json` 을 적용한 환경에서, 다른 명령과 같은 순서로 찾는다) 아무것도 띄우기 전에 종료 코드 2 로 끝난다.
-- `--env-json <경로>` 는 세션에 줄 환경 변수를 담은 JSON 객체 하나다. 키는 변수 이름이고, 값은 문자열이거나 그 변수를 지우는 `null` 이다(`{"FOO": "bar", "HOME_X": null}`). `claude-peer card` 를 실행한 환경 위에 이 값을 적용하고, worker 는 그 결과에서 설정을 읽는다. `UK_SESSION_ID` · `UK_EXECUTOR` · `CLAUDE_PEER_CARDS_DIR` 와 `CLAUDE_CODE_SESSION_ID` 삭제는 `card` 가 정하므로 파일이 바꿀 수 없고, `--api-key` 도 파일보다 앞선다. 파일이 없을 때와 같이 `run_command` 는 `CLAUDE_PEER_*` · `ANTHROPIC_API_KEY` · `ANTHROPIC_AUTH_TOKEN` 을 받지 않는다. `card` 는 반환하기 전에 파일을 읽으므로 반환한 뒤에는 지워도 된다. worker 는 파일 경로가 아니라 값을 받는다.
+- `--env-json <경로>` 는 세션에 줄 환경 변수를 담은 JSON 객체 하나다. 키는 변수 이름이고, 값은 문자열이거나 그 변수를 지우는 `null` 이다(`{"FOO": "bar", "HOME_X": null}`). `claude-peer card` 를 실행한 환경 위에 이 값을 적용하고, worker 는 그 결과에서 설정을 읽는다. `UK_SESSION_ID` · `UK_EXECUTOR` · `CLAUDE_PEER_CARDS_DIR` 와 부모 세션 변수 삭제(「부모 Claude Code 세션의 변수」 절)는 `card` 가 정하므로 파일이 바꿀 수 없고, `--api-key` 도 파일보다 앞선다. 파일이 없을 때와 같이 `run_command` 는 `CLAUDE_PEER_*` · `ANTHROPIC_API_KEY` · `ANTHROPIC_AUTH_TOKEN` 을 받지 않는다. `card` 는 반환하기 전에 파일을 읽으므로 반환한 뒤에는 지워도 된다. worker 는 파일 경로가 아니라 값을 받는다.
 - 파일 권한에는 group · other 비트가 없어야 한다(`chmod 600`. Windows 에서는 검사하지 않는다). 비트가 있거나, 파일이 JSON 객체가 아니거나, 값이 문자열도 `null` 도 아니면 `card` 는 종료 코드 2 로 끝나고 stderr 에 경로와 이유를 적는다. 값은 적지 않는다. 읽을 수 없는 경로와 일반 파일이 아닌 경로도 종료 코드 2 다.
 - `--json` 이면 stdout 은 `{"sessionId":…,"shortId":…,"statePath":…,"transcriptPath":…}` 한 줄이고, 두 경로는 상태 파일과 transcript 의 절대 경로다. 종료 코드와 stderr 는 `--json` 이 없을 때와 같다.
 
@@ -580,7 +588,7 @@ claude-peer stop <sessionId|shortId>
 
 - `stop` 은 worker 의 프로세스 그룹(worker 와 그것이 실행한 명령. `--between-turns` 명령은 자기 그룹이 있다. 아래 「턴 사이 명령」)에 SIGTERM 을 보내고 10초까지 기다린 뒤 SIGKILL 을 보내고 `stopped` 를 적는다. 돌고 있지 않은 세션은 그대로 둔다.
 - `--resume <id>` 는 새 세션(새 id, `resumedFrom` 에 옛 id)을 띄운다. 새 대화 기록은 옛 기록의 사본으로 시작하고, messages 를 그 기록에서 다시 만든 뒤 새 프롬프트를 붙인다. 옛 프로세스가 끝내지 못한 턴(결과 없는 `tool_use`)은 오류 `tool_result` 로 닫는다. 카드 세션은 대화 전체를 유지한다. `ask` · `serve` · `tui` 의 스레드 24개 메시지 상한은 걸리지 않는다.
-- `run_command` · SessionStart 훅 · PreToolUse 훅은 `UK_SESSION_ID=<sessionId>` · `UK_EXECUTOR=claude-peer` 를 받고 `CLAUDE_CODE_SESSION_ID` 는 받지 않는다. worker 가 자기 환경에서 지우므로 `claude-peer card` 를 실행한 세션이 카드 세션으로 읽히지 않는다.
+- `run_command` · SessionStart 훅 · PreToolUse 훅은 `UK_SESSION_ID=<sessionId>` · `UK_EXECUTOR=claude-peer` 를 받고 부모 세션 변수(`CLAUDE_CODE_SESSION_ID` 와 「부모 Claude Code 세션의 변수」 절의 나머지)는 받지 않는다. 모든 명령이 자기 환경에서 지우므로 `claude-peer card` 를 실행한 세션이 카드 세션으로 읽히지 않는다.
 
 #### 턴 사이 명령(`--between-turns`)
 

@@ -13,6 +13,7 @@ import {
   checkBrokerProtocol,
   connectSessionClient,
   createToolset,
+  dropParentSessionEnv,
   getModelPricing,
   listActiveSessions,
   loadConfig,
@@ -822,6 +823,8 @@ async function runModels(flags) {
 }
 
 async function main() {
+  // Before any command: run_command, hooks, --between-turns and the card worker all start from this environment.
+  dropParentSessionEnv();
   const { positionals, flags } = parseArgs(process.argv.slice(2));
   const cmd = positionals[0];
   const unknown = Object.keys(flags).find((key) => !BOOLEAN_FLAGS.has(key) && !VALUE_FLAGS.has(key));

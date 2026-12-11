@@ -23,7 +23,7 @@ export {
   CostTracker,
   applyPromptCaching,
 } from './anthropic.mjs';
-export { createToolset, resolveSafePath, truncateOutput } from './tools.mjs';
+export { PARENT_SESSION_ENV, createToolset, dropParentSessionEnv, resolveSafePath, truncateOutput } from './tools.mjs';
 export {
   ClaudePeerAgent,
   DEFAULT_SYSTEM_PROMPT,
