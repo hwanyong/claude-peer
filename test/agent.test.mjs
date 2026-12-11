@@ -114,8 +114,10 @@ describe('tools.mjs — 5 tools, symlink/traversal sandbox, env scrubbing, read-
       assert.match(r.content, /2: price=\$&-\$1/);
       assert.match(r.content, /clamped to max 3 lines/);
 
+      // Absolute Node path: the shell's PATH may not contain `node`. cmd.exe /s strips the outer quote pair, so win32 wraps once more.
+      const nodeCmd = `${JSON.stringify(process.execPath)} -e "console.log(process.env.CLAUDE_PEER_API_KEY || 'SCRUBBED')"`;
       const cmd = await tools.execute('run_command', {
-        command: 'node -e "console.log(process.env.CLAUDE_PEER_API_KEY || \'SCRUBBED\')"',
+        command: process.platform === 'win32' ? `"${nodeCmd}"` : nodeCmd,
       });
       assert.equal(cmd.is_error, false);
       assert.match(cmd.content, /SCRUBBED/);
