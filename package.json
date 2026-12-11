@@ -1,6 +1,6 @@
 {
   "name": "claude-peer",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Zero-dependency AI coding agent for the Anthropic Claude API with real-time streaming TUI, peer-bridge integration, and background kanban card sessions",
   "type": "module",
   "license": "MIT",
