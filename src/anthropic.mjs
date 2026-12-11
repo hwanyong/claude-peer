@@ -54,7 +54,10 @@ function cloneWithCacheControl(block) {
   return { ...block, cache_control: { type: 'ephemeral' } };
 }
 
-export function applyPromptCaching({ system, tools, messages }) {
+// Breakpoints: end of system, end of tools, the convention context block (contextBreakpoint:
+// { messageIndex, blockIndex }, before the date and git status that change), and the last user message.
+// The API allows 4 per request.
+export function applyPromptCaching({ system, tools, messages, contextBreakpoint = null }) {
   let cachedSystem = system;
   if (typeof system === 'string' && system.trim()) {
     cachedSystem = [{ type: 'text', text: system, cache_control: { type: 'ephemeral' } }];
@@ -77,6 +80,13 @@ export function applyPromptCaching({ system, tools, messages }) {
       ...msg,
       content: Array.isArray(msg.content) ? msg.content.map((b) => ({ ...b })) : msg.content,
     }));
+
+    const ctxMsg = contextBreakpoint ? cachedMessages[contextBreakpoint.messageIndex] : null;
+    if (Array.isArray(ctxMsg?.content) && ctxMsg.content[contextBreakpoint.blockIndex]) {
+      ctxMsg.content[contextBreakpoint.blockIndex] = cloneWithCacheControl(
+        ctxMsg.content[contextBreakpoint.blockIndex],
+      );
+    }
 
     for (let i = cachedMessages.length - 1; i >= 0; i--) {
       if (cachedMessages[i].role === 'user') {
@@ -400,6 +410,7 @@ export class AnthropicClient {
     metadata,
     stream = false,
     onTextDelta = null,
+    contextBreakpoint = null,
   }) {
     if (!this.apiKey) {
       throw new AnthropicApiError(
@@ -411,7 +422,7 @@ export class AnthropicClient {
     const resolvedModel = resolveModel(model);
     const normalizedEffort = normalizeEffort(effort);
     const prepared = this.enableCaching
-      ? applyPromptCaching({ system, tools, messages })
+      ? applyPromptCaching({ system, tools, messages, contextBreakpoint })
       : { system, tools, messages };
 
     const body = {

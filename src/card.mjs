@@ -1,0 +1,818 @@
+// Card mode: one uhd-kanban card run as a detached background process (claude-peer card).
+// Each session leaves two files in the cards folder that stay after the process ends:
+//   <sessionId>.json   state file (state, pid, limits, cost), written to a temp file and renamed
+//   <sessionId>.jsonl  transcript, one line per message, with the field names of Claude Code's
+//                      transcripts ({type, cwd, timestamp, sessionId, message}) so uhd-kanban's
+//                      lastTurn (lib/sessions.mjs) reads both executors
+// and <sessionId>.log, the worker's stdout and stderr.
+// These hold command output and file contents of the session, so only the user may read them: every
+// file is 0600 and the default folder and folders made here are 0700, whatever the umask. A folder
+// the user already has and names in CLAUDE_PEER_CARDS_DIR keeps its mode (cardsDirWarning).
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { AnthropicApiError, AnthropicClient } from './anthropic.mjs';
+import { ClaudePeerAgent, closeInterruptedHistory } from './agent.mjs';
+import { createToolset } from './tools.mjs';
+
+export const CARD_EXECUTOR = 'claude-peer';
+// Executor state contract 1 v1 (the document belongs to skill-kanban). exitReason is null while the
+// session is working or idle, then budget or turns (blocked), error or rate_limited (failed), stopped
+// (stopped), finished or idle_timeout (done). A session is idle (state and status idle) only while it
+// waits for its --between-turns command to print something (runBetweenTurns).
+export const CARD_SCHEMA_VERSION = 1;
+export const CARD_SERVICE = 'claude-peer';
+export const CARD_STATES = Object.freeze(['working', 'idle', 'done', 'failed', 'stopped', 'blocked']);
+export const RESUME_DEFAULT_PROMPT = 'Continue the task from where it stopped.';
+const THREAD_ID = 'card';
+const LAUNCH_WAIT_MS = 10_000;
+const STOP_WAIT_MS = 10_000;
+const HOST_READ_TIMEOUT_MS = 5_000;
+const POLL_MS = 100;
+const CARDS_DIR_MODE = 0o700;
+const CARD_FILE_MODE = 0o600;
+// --idle-poll and --idle-timeout of `card`, in seconds.
+export const IDLE_POLL_DEFAULT_SEC = 15;
+export const IDLE_TIMEOUT_DEFAULT_SEC = 1800;
+// --between-turns-timeout of `card`: how long one run of the command may take, in seconds.
+export const BETWEEN_TURNS_TIMEOUT_DEFAULT_SEC = 120;
+// After the timeout or a stop: SIGTERM, then SIGKILL this much later.
+const BETWEEN_TURNS_KILL_GRACE_MS = 5_000;
+// How long the output of a killed command is still read before its pipes are closed.
+const BETWEEN_TURNS_DRAIN_MS = 1_000;
+// The exit code of the --between-turns command that ends the session as done / finished.
+const BETWEEN_TURNS_FINISHED = 4;
+const CARD_FILE_NAME = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\.(json|jsonl|log|json\.\d+\.tmp)$/;
+
+function defaultCardsDir() {
+  return path.join(os.homedir(), '.claude-peer', 'cards');
+}
+
+// The environment file of `card` (contract 2 of `pbridge card launch`): one JSON object, variable
+// name to string, or null to remove the variable. Returns the object. It may hold secrets, so a
+// message names the file and the reason but never a value (a JSON.parse message quotes the input).
+export function readEnvFile(file) {
+  const fail = (reason) => new Error(`${file}: ${reason}`);
+  let text;
+  try {
+    const fd = fs.openSync(file, 'r');
+    try {
+      // The open file is checked, not the path, so the file read is the file checked.
+      const stat = fs.fstatSync(fd);
+      if (!stat.isFile()) throw fail('is not a regular file.');
+      if (process.platform !== 'win32' && (stat.mode & 0o077) !== 0) {
+        const mode = (stat.mode & 0o777).toString(8).padStart(4, '0');
+        throw fail(`has mode ${mode}, so group or other users have access to it. Run chmod 600 on it.`);
+      }
+      text = fs.readFileSync(fd, 'utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch (err) {
+    throw err.code ? fail(`cannot be read (${err.code}).`) : err;
+  }
+  let values;
+  try {
+    values = JSON.parse(text);
+  } catch {
+    throw fail('is not valid JSON.');
+  }
+  if (values === null || typeof values !== 'object' || Array.isArray(values)) throw fail('is not a JSON object.');
+  for (const [name, value] of Object.entries(values)) {
+    // spawn refuses these with a message that quotes the value.
+    if (!name || /[=\0]/.test(name)) throw fail(`${JSON.stringify(name)} is not an environment variable name.`);
+    if (value !== null && (typeof value !== 'string' || value.includes('\0'))) {
+      throw fail(`the value of ${JSON.stringify(name)} is not a string without NUL characters, or null.`);
+    }
+  }
+  return values;
+}
+
+// A copy of env with the values of readEnvFile applied.
+export function applyEnvFile(env, values) {
+  const merged = { ...env };
+  for (const [name, value] of Object.entries(values)) {
+    if (value === null) delete merged[name];
+    else merged[name] = value;
+  }
+  return merged;
+}
+
+// Absolute, so that the worker, which runs in --cwd, gets the same folder: a relative
+// CLAUDE_PEER_CARDS_DIR is resolved against the folder claude-peer was run from.
+export function resolveCardsDir(env = process.env) {
+  return env.CLAUDE_PEER_CARDS_DIR ? path.resolve(env.CLAUDE_PEER_CARDS_DIR) : defaultCardsDir();
+}
+
+function isDefaultCardsDir(dir) {
+  return path.resolve(dir) === path.resolve(defaultCardsDir());
+}
+
+// A message when the user's own cards folder lets others in, else null.
+export function cardsDirWarning(dir) {
+  if (process.platform === 'win32' || isDefaultCardsDir(dir)) return null;
+  const stat = fs.statSync(dir, { throwIfNoEntry: false });
+  if (!stat?.isDirectory() || (stat.mode & 0o077) === 0) return null;
+  const mode = (stat.mode & 0o777).toString(8).padStart(4, '0');
+  return `Cards folder ${dir} (CLAUDE_PEER_CARDS_DIR) has mode ${mode}, so group or other users have access to it. claude-peer does not change the mode of an existing folder: run chmod 700 on it, or give a folder used only for cards.`;
+}
+
+// The id the operating system keeps for this machine. It does not change with the network, as
+// os.hostname() does on a Mac without a set HostName. Commands are run by absolute path, so that a
+// process with another PATH reads the same value.
+function readMachineId() {
+  const run = (command, args) =>
+    execFileSync(command, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: HOST_READ_TIMEOUT_MS });
+  if (process.platform === 'darwin') {
+    return run('/usr/sbin/ioreg', ['-rd1', '-c', 'IOPlatformExpertDevice']).match(/"IOPlatformUUID"\s*=\s*"([^"]*)"/)?.[1];
+  }
+  if (process.platform === 'linux') return fs.readFileSync('/etc/machine-id', 'utf8');
+  if (process.platform === 'win32') {
+    const reg = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'reg.exe');
+    const output = run(reg, ['query', 'HKLM\\SOFTWARE\\Microsoft\\Cryptography', '/v', 'MachineGuid']);
+    return output.match(/MachineGuid\s+REG_SZ\s+(\S+)/)?.[1];
+  }
+  return null;
+}
+
+function hostnameId() {
+  return `hostname:${os.hostname().toLowerCase()}`;
+}
+
+let cachedHostId = null;
+
+// The host value of executor state contract 1 v1, used only to tell whether two entries are of the
+// same machine. Read once per process.
+export function hostId() {
+  if (cachedHostId === null) {
+    let id = '';
+    try {
+      id = readMachineId()?.trim().toLowerCase() ?? '';
+    } catch {
+      // the command or file is missing, failed or timed out
+    }
+    cachedHostId = id || hostnameId();
+  }
+  return cachedHostId;
+}
+
+export function shortIdOf(sessionId) {
+  return String(sessionId).slice(0, 8);
+}
+
+export function cardStatePath(dir, sessionId) {
+  return path.join(dir, `${sessionId}.json`);
+}
+
+export function cardTranscriptPath(dir, sessionId) {
+  return path.join(dir, `${sessionId}.jsonl`);
+}
+
+export function cardLogPath(dir, sessionId) {
+  return path.join(dir, `${sessionId}.log`);
+}
+
+export function readCardState(dir, sessionId) {
+  return JSON.parse(fs.readFileSync(cardStatePath(dir, sessionId), 'utf8'));
+}
+
+// The mode argument of mkdir and open leaves no moment at a wider mode; the chmod after it makes the
+// mode exact under any umask and changes the default folder or a file an earlier version left at
+// 0755 / 0644. mkdir returns undefined when the folder was already there.
+function ensureCardsDir(dir) {
+  const created = fs.mkdirSync(dir, { recursive: true, mode: CARDS_DIR_MODE });
+  if (created !== undefined || isDefaultCardsDir(dir)) fs.chmodSync(dir, CARDS_DIR_MODE);
+}
+
+function openCardFile(file, flags) {
+  const fd = fs.openSync(file, flags, CARD_FILE_MODE);
+  fs.fchmodSync(fd, CARD_FILE_MODE);
+  return fd;
+}
+
+function writeCardFile(file, data, flags = 'w') {
+  const fd = openCardFile(file, flags);
+  try {
+    fs.writeFileSync(fd, data);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+// For the files of earlier sessions, which are not opened for writing again.
+function restrictCardFiles(dir) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (!entry.isFile() || !CARD_FILE_NAME.test(entry.name)) continue;
+    try {
+      fs.chmodSync(path.join(dir, entry.name), CARD_FILE_MODE);
+    } catch (err) {
+      // a temp file a running worker renamed after the listing
+      if (err.code !== 'ENOENT') throw err;
+    }
+  }
+}
+
+export function writeCardState(dir, state) {
+  ensureCardsDir(dir);
+  const target = cardStatePath(dir, state.sessionId);
+  const tmp = `${target}.${process.pid}.tmp`;
+  writeCardFile(tmp, `${JSON.stringify(state, null, 2)}\n`);
+  fs.renameSync(tmp, target);
+}
+
+function isRunningState(state) {
+  return state === 'working' || state === 'idle';
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// The pid is this card's worker only if the process exists and its command line names the session
+// id: a pid left in a state file can belong to another process after the worker ended.
+export function isCardProcessAlive(pid, sessionId) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+  if (process.platform === 'win32') return true;
+  const ps = spawnSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8' });
+  return ps.status === 0 && ps.stdout.includes(sessionId);
+}
+
+function readAllStates(dir) {
+  let names = [];
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return [];
+  }
+  const states = [];
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue;
+    try {
+      states.push(JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')));
+    } catch {
+      // a state file being replaced or not JSON is left out of this listing
+    }
+  }
+  return states;
+}
+
+// A state file written on another host: its pid says nothing about the processes here. This host's
+// are also files from before the host field, files with os.hostname() as written by earlier versions,
+// and files written by a process of this host that could not read the machine id.
+function isForeignHost(entry) {
+  if (!entry.host || entry.host === os.hostname() || entry.host === hostnameId()) return false;
+  return entry.host !== hostId();
+}
+
+// A host id as messages write it: the first 8 characters, but a hostname: value whole, since its
+// first 8 characters are the same for every machine.
+function hostLabel(host) {
+  return host.startsWith('hostname:') ? host : host.slice(0, 8);
+}
+
+// The state a listing reports. A worker killed without its exit handler (SIGKILL, reboot) leaves
+// state working with a pid that is gone: that is reported as failed with exitReason error and detail
+// process_gone, as `claude agents` reports a background session whose process is gone. An entry of
+// another host is reported as written. The file is not changed.
+function observedState(entry, dir) {
+  if (isForeignHost(entry)) return entry;
+  const alive = isCardProcessAlive(entry.pid, entry.sessionId);
+  if (alive) return entry;
+  // The worker can write its final state and exit between the read of entry and the pid check.
+  if (isRunningState(entry.state)) {
+    const current = readCardState(dir, entry.sessionId);
+    if (!isRunningState(current.state)) return current;
+  }
+  return {
+    ...entry,
+    pid: null,
+    status: null,
+    ...(isRunningState(entry.state) ? { state: 'failed', exitReason: 'error', detail: 'process_gone' } : {}),
+  };
+}
+
+// The exitReason of the contract, from the state and what the file holds. Files written before the
+// contract have the response's stop_reason or null for done, and an error type for failed.
+function contractExitReason({ state, exitReason }) {
+  if (state === 'done') return exitReason === 'idle_timeout' ? 'idle_timeout' : 'finished';
+  if (state === 'failed') return ['rate_limited', 'rate_limit_error'].includes(exitReason) ? 'rate_limited' : 'error';
+  if (state === 'blocked') return ['turns', 'max_turns'].includes(exitReason) ? 'turns' : 'budget';
+  if (state === 'stopped') return 'stopped';
+  return null;
+}
+
+// An entry of `claude-peer cards --json`: exactly the fields of the contract, in its order. The state
+// file holds more (limits, baseUrl, betweenTurns) that stays there. Every field is present, so
+// a missing value is null; fields that older files lack are filled in.
+function contractEntry(e) {
+  return {
+    schemaVersion: e.schemaVersion ?? CARD_SCHEMA_VERSION,
+    executor: e.executor ?? CARD_EXECUTOR,
+    service: e.service ?? CARD_SERVICE,
+    host: e.host ?? null,
+    sessionId: e.sessionId,
+    shortId: e.shortId,
+    name: e.name ?? null,
+    cwd: e.cwd ?? null,
+    pid: e.pid ?? null,
+    state: e.state,
+    status: e.status ?? null,
+    startedAt: e.startedAt ?? null,
+    endedAt: e.endedAt ?? null,
+    exitReason: contractExitReason(e),
+    detail: e.detail ?? null,
+    model: e.model ?? null,
+    effort: e.effort ?? null,
+    transcriptPath: e.transcriptPath ?? null,
+    resumedFrom: e.resumedFrom ?? null,
+    serviceSessionId: e.serviceSessionId ?? e.sessionId,
+    costUsd: e.costUsd ?? 0,
+  };
+}
+
+// Without all, only sessions with a running process (for another host, a pid in the file). Ended
+// sessions are never removed.
+export function listCards({ dir = resolveCardsDir(), all = false } = {}) {
+  return readAllStates(dir)
+    .map((entry) => observedState(entry, dir))
+    .filter((e) => all || (e.pid ?? null) !== null)
+    .sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0))
+    .map(contractEntry);
+}
+
+// id is a session id or a short id.
+export function findCard(dir, id) {
+  const key = String(id || '').trim();
+  if (!key) throw new Error('A card session id is required.');
+  const matches = readAllStates(dir).filter((s) => s.sessionId === key || s.shortId === key);
+  if (matches.length === 0) throw new Error(`No card session "${key}" in ${dir}.`);
+  if (matches.length > 1) throw new Error(`"${key}" matches ${matches.length} card sessions; give the full session id.`);
+  return matches[0];
+}
+
+// Messages of a transcript in order, as the API takes them.
+export function readTranscriptMessages(transcriptPath) {
+  const messages = [];
+  for (const line of fs.readFileSync(transcriptPath, 'utf8').split('\n')) {
+    if (!line.trim()) continue;
+    const entry = JSON.parse(line);
+    if (entry.type !== 'user' && entry.type !== 'assistant') continue;
+    messages.push({ role: entry.message.role, content: entry.message.content });
+  }
+  return messages;
+}
+
+function transcriptLine({ sessionId, cwd, message, stopReason }) {
+  const record = {
+    type: message.role,
+    cwd,
+    timestamp: new Date().toISOString(),
+    sessionId,
+    message: {
+      role: message.role,
+      content: message.content,
+      ...(message.role === 'assistant' ? { stop_reason: stopReason } : {}),
+    },
+  };
+  return `${JSON.stringify(record)}\n`;
+}
+
+function newSessionId(dir) {
+  const taken = new Set(readAllStates(dir).map((s) => s.shortId));
+  for (;;) {
+    const id = randomUUID();
+    if (!taken.has(shortIdOf(id))) return id;
+  }
+}
+
+function logTail(dir, sessionId, lines = 20) {
+  try {
+    return fs.readFileSync(cardLogPath(dir, sessionId), 'utf8').trim().split('\n').slice(-lines).join('\n');
+  } catch {
+    return '';
+  }
+}
+
+// Starts the worker (`<entryPath> card-worker <sessionId>`) detached in its own process group and
+// returns once it has written its pid to the state file, or a final state (a worker that already
+// ended has set pid back to null). The prompt goes through the worker's stdin,
+// so it is neither in `ps` output nor read from a file that may be gone by then.
+// env is the launcher's environment with the readEnvFile values applied; the variables set or removed
+// below win over it.
+// cfg is loadConfig's result: model, effort, baseUrl, cardMaxBudgetUsd, cardMaxTurns are recorded in
+// the state file, and the worker reads them from there. betweenTurns (an argv array or null),
+// idlePollSec, idleTimeoutSec and betweenTurnsTimeoutSec go there too; a --resume does not take them
+// from the old session.
+export async function launchCard({
+  entryPath,
+  dir = resolveCardsDir(),
+  name,
+  prompt,
+  cwd,
+  cfg,
+  resume = null,
+  apiKeyOverride = null,
+  env = process.env,
+  betweenTurns = null,
+  idlePollSec = IDLE_POLL_DEFAULT_SEC,
+  idleTimeoutSec = IDLE_TIMEOUT_DEFAULT_SEC,
+  betweenTurnsTimeoutSec = BETWEEN_TURNS_TIMEOUT_DEFAULT_SEC,
+}) {
+  const workspace = path.resolve(cwd);
+  if (!fs.statSync(workspace, { throwIfNoEntry: false })?.isDirectory()) {
+    throw new Error(`--cwd "${cwd}" is not a directory.`);
+  }
+  let resumedFrom = null;
+  let previous = null;
+  if (resume) {
+    previous = findCard(dir, resume);
+    if (!fs.existsSync(previous.transcriptPath)) {
+      throw new Error(`Transcript of ${previous.sessionId} not found: ${previous.transcriptPath}`);
+    }
+    resumedFrom = previous.sessionId;
+  }
+
+  ensureCardsDir(dir);
+  restrictCardFiles(dir);
+  const sessionId = newSessionId(dir);
+  const state = {
+    schemaVersion: CARD_SCHEMA_VERSION,
+    service: CARD_SERVICE,
+    serviceSessionId: sessionId,
+    host: hostId(),
+    sessionId,
+    shortId: shortIdOf(sessionId),
+    name,
+    cwd: workspace,
+    pid: null,
+    state: 'working',
+    status: 'busy',
+    startedAt: Date.now(),
+    endedAt: null,
+    exitReason: null,
+    model: cfg.model,
+    effort: cfg.effort,
+    transcriptPath: cardTranscriptPath(dir, sessionId),
+    resumedFrom,
+    costUsd: 0,
+    detail: null,
+    maxBudgetUsd: cfg.cardMaxBudgetUsd,
+    maxTurns: cfg.cardMaxTurns,
+    baseUrl: cfg.baseUrl,
+    executor: CARD_EXECUTOR,
+    betweenTurns,
+    idlePollSec,
+    idleTimeoutSec,
+    betweenTurnsTimeoutSec,
+  };
+  writeCardState(dir, state);
+
+  const childEnv = { ...env, UK_SESSION_ID: sessionId, UK_EXECUTOR: CARD_EXECUTOR, CLAUDE_PEER_CARDS_DIR: dir };
+  delete childEnv.CLAUDE_CODE_SESSION_ID;
+  if (apiKeyOverride) childEnv.CLAUDE_PEER_API_KEY = apiKeyOverride;
+
+  const logFd = openCardFile(cardLogPath(dir, sessionId), 'a');
+  const child = spawn(process.execPath, [entryPath, 'card-worker', sessionId], {
+    cwd: workspace,
+    detached: true,
+    stdio: ['pipe', logFd, logFd],
+    env: childEnv,
+  });
+  fs.closeSync(logFd);
+
+  let exited = null;
+  child.on('exit', (code, signal) => {
+    exited = { code, signal };
+  });
+  await new Promise((resolve, reject) => {
+    child.stdin.on('error', reject);
+    child.stdin.end(prompt, resolve);
+  });
+
+  const deadline = Date.now() + LAUNCH_WAIT_MS;
+  for (;;) {
+    const current = readCardState(dir, sessionId);
+    if (current.pid === child.pid || !isRunningState(current.state)) break;
+    if (exited || Date.now() > deadline) {
+      const why = exited ? `exited (code ${exited.code}, signal ${exited.signal})` : 'did not start';
+      throw new Error(`Card worker ${why}. Log ${cardLogPath(dir, sessionId)}:\n${logTail(dir, sessionId)}`);
+    }
+    await sleep(POLL_MS);
+  }
+  child.unref();
+  return {
+    sessionId,
+    shortId: state.shortId,
+    startedAt: state.startedAt,
+    pid: child.pid,
+    statePath: path.resolve(cardStatePath(dir, sessionId)),
+    transcriptPath: state.transcriptPath,
+  };
+}
+
+function finalState(result) {
+  if (result.stopReason === 'budget_exceeded') return { state: 'blocked', exitReason: 'budget' };
+  if (result.stopReason === 'max_turns') return { state: 'blocked', exitReason: 'turns' };
+  if (result.isError) return { state: 'failed', exitReason: 'error', detail: result.stopReason || null };
+  return { state: 'done', exitReason: 'finished' };
+}
+
+// A thrown task error. A 429 that is still there after the client's retries, or a rate_limit_error
+// event in a stream that began with 200, is rate_limited. detail keeps the original values.
+function failedState(err) {
+  const message = err?.message || String(err);
+  if (!(err instanceof AnthropicApiError)) return { state: 'failed', exitReason: 'error', detail: message };
+  const rateLimited = err.status === 429 || err.errorType === 'rate_limit_error';
+  return {
+    state: 'failed',
+    exitReason: rateLimited ? 'rate_limited' : 'error',
+    detail: `${err.errorType} (HTTP ${err.status}): ${message}`,
+  };
+}
+
+// The command leads its own process group, so a signal reaches what it started too. Windows has no
+// group signals: only the command process gets it.
+function signalCommand(pid, signal) {
+  try {
+    process.kill(process.platform === 'win32' ? pid : -pid, signal);
+  } catch {
+    // already gone
+  }
+}
+
+// True while any process of the command's group exists.
+function isCommandAlive(pid) {
+  try {
+    process.kill(process.platform === 'win32' ? pid : -pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function terminateCommand(pid, signal = 'SIGTERM') {
+  signalCommand(pid, signal);
+  const deadline = Date.now() + BETWEEN_TURNS_KILL_GRACE_MS;
+  while (isCommandAlive(pid) && Date.now() < deadline) await sleep(POLL_MS);
+  if (isCommandAlive(pid)) signalCommand(pid, 'SIGKILL');
+}
+
+// Runs the --between-turns command once: argv without a shell, in cwd, with the worker's environment.
+// Resolves to { prompt } (exit code 0 with output: the next user message), { idle: true } (exit code 0
+// with only white space), or a final state patch: done / finished for exit code 4, failed / error for
+// any other exit code, a signal, a command that cannot be started, or one that runs longer than
+// timeoutSec (terminateCommand).
+// The command is not in the worker's process group, so a signal to the worker does not reach it:
+// onStart gets a function that ends the command for that signal and resolves once the worker may end.
+export function runBetweenTurns(argv, cwd, { timeoutSec = BETWEEN_TURNS_TIMEOUT_DEFAULT_SEC, onStart } = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(argv[0], argv.slice(1), {
+      cwd,
+      env: process.env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      detached: process.platform !== 'win32',
+    });
+    const stdout = [];
+    const stderr = [];
+    child.stdout.on('data', (chunk) => stdout.push(chunk));
+    child.stderr.on('data', (chunk) => stderr.push(chunk));
+    const failed = (kind, firstLine) => ({
+      state: 'failed',
+      exitReason: 'error',
+      detail: `between_turns_${kind}${firstLine ? `: ${firstLine}` : ''}`,
+    });
+    let termination = null;
+    let drainTimer = null;
+    const timer = setTimeout(() => {
+      termination = terminateCommand(child.pid).then(() => {
+        // A process that left the group can hold the pipes open, and 'close' waits for them.
+        drainTimer = setTimeout(() => {
+          child.stdout.destroy();
+          child.stderr.destroy();
+        }, BETWEEN_TURNS_DRAIN_MS);
+      });
+    }, timeoutSec * 1000);
+    // A stop ends the command as the timeout does (terminateCommand). During the grace period of a
+    // timeout it sends SIGKILL at once, since the worker ends without waiting for the rest of it.
+    if (child.pid) {
+      onStart?.(async (signal) => {
+        if (termination) {
+          signalCommand(child.pid, 'SIGKILL');
+          return;
+        }
+        clearTimeout(timer);
+        await terminateCommand(child.pid, signal);
+      });
+    }
+    // 'error' without 'close' when the command cannot be started (ENOENT, EACCES).
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      resolve(failed(`exit_${err.code || 'spawn'}`, err.message));
+    });
+    child.on('close', async (code, signal) => {
+      clearTimeout(timer);
+      // Processes of the group may outlive the command and its pipes.
+      await termination;
+      clearTimeout(drainTimer);
+      const out = Buffer.concat(stdout).toString('utf8');
+      const errLine = Buffer.concat(stderr).toString('utf8').trim().split('\n')[0] ?? '';
+      if (termination) resolve(failed(`timeout_${timeoutSec}s`, errLine));
+      else if (signal) resolve(failed(`exit_${signal}`, errLine));
+      else if (code === BETWEEN_TURNS_FINISHED) resolve({ state: 'done', exitReason: 'finished' });
+      else if (code !== 0) resolve(failed(`exit_${code}`, errLine));
+      else if (out.trim()) resolve({ prompt: out });
+      else resolve({ idle: true });
+    });
+  });
+}
+
+// The limits of the state file left for the next task of a session: every task of the session counts,
+// waits between them do not. { blocked: <final state patch> } when a limit is used up.
+function remainingLimits(state, usedTurns, spentUsd) {
+  if (usedTurns >= state.maxTurns) return { blocked: { state: 'blocked', exitReason: 'turns' } };
+  if (state.maxBudgetUsd > 0 && spentUsd >= state.maxBudgetUsd) return { blocked: { state: 'blocked', exitReason: 'budget' } };
+  return {
+    maxTurns: state.maxTurns - usedTurns,
+    // 0 is no cap, as in the state file
+    maxBudgetUsd: state.maxBudgetUsd > 0 ? state.maxBudgetUsd - spentUsd : 0,
+  };
+}
+
+// The card session itself (`claude-peer card-worker <sessionId>`, started by launchCard).
+// Its own environment drops CLAUDE_CODE_SESSION_ID and carries UK_SESSION_ID and UK_EXECUTOR, so
+// run_command, SessionStart, PreToolUse hooks and the --between-turns command get the same values.
+// Without betweenTurns the session ends after its first task. With it, each task that ends without a
+// limit or an error is followed by the command (runBetweenTurns): its output is the next task's
+// prompt; while it prints nothing the session is idle and runs it again every idlePollSec, up to
+// idleTimeoutSec after it became idle.
+// Returns the process exit code.
+export async function runCardWorker({ sessionId, prompt, cfg, dir = resolveCardsDir() }) {
+  delete process.env.CLAUDE_CODE_SESSION_ID;
+  process.env.UK_SESSION_ID = sessionId;
+  process.env.UK_EXECUTOR = CARD_EXECUTOR;
+
+  const state = readCardState(dir, sessionId);
+  state.pid = process.pid;
+  writeCardState(dir, state);
+
+  const finish = (patch) => {
+    Object.assign(state, { pid: null, status: null, endedAt: Date.now() }, patch);
+    writeCardState(dir, state);
+    process.stderr.write(`[claude-peer card] ${state.shortId} state=${state.state} exitReason=${state.exitReason} cost=$${Number(state.costUsd).toFixed(6)}\n`);
+  };
+  // Ends the --between-turns command that is running now.
+  let stopBetweenTurns = null;
+  let stopping = false;
+  for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
+    process.on(signal, async () => {
+      if (stopping) return;
+      stopping = true;
+      await stopBetweenTurns?.(signal);
+      finish({ state: 'stopped', exitReason: 'stopped' });
+      process.exit(143);
+    });
+  }
+
+  let agent = null;
+  try {
+    let history = [];
+    if (state.resumedFrom) {
+      const previousTranscript = cardTranscriptPath(dir, state.resumedFrom);
+      const previous = readTranscriptMessages(previousTranscript);
+      history = closeInterruptedHistory(previous);
+      // The new transcript starts with the old one, so it alone is enough for a later --resume.
+      // Not copyFileSync, which gives the copy the mode of the source.
+      writeCardFile(state.transcriptPath, fs.readFileSync(previousTranscript));
+      for (const message of history.slice(previous.length)) {
+        writeCardFile(state.transcriptPath, transcriptLine({ sessionId, cwd: state.cwd, message, stopReason: null }), 'a');
+      }
+    }
+
+    const client = new AnthropicClient({ apiKey: cfg.apiKey, baseUrl: state.baseUrl });
+    const toolset = createToolset({ cwd: state.cwd, readOnly: false });
+    agent = new ClaudePeerAgent({
+      client,
+      model: state.model,
+      effort: state.effort,
+      toolset,
+      maxTurns: state.maxTurns,
+      maxTokens: cfg.maxTokens,
+      maxBudgetUsd: state.maxBudgetUsd,
+      contextCwd: state.cwd,
+      sessionId,
+      pruneHistory: false,
+      onMessage: ({ message, stopReason }) => {
+        writeCardFile(state.transcriptPath, transcriptLine({ sessionId, cwd: state.cwd, message, stopReason }), 'a');
+        state.costUsd = agent.totalCostUsd;
+        writeCardState(dir, state);
+      },
+    });
+    agent.loadThread(THREAD_ID, history);
+
+    const setStatus = (runState, status) => {
+      if (state.state === runState && state.status === status) return;
+      Object.assign(state, { state: runState, status });
+      writeCardState(dir, state);
+    };
+    let nextPrompt = prompt;
+    let usedTurns = 0;
+    for (;;) {
+      const limits = remainingLimits(state, usedTurns, agent.totalCostUsd);
+      if (limits.blocked) {
+        finish({ ...limits.blocked, costUsd: agent.totalCostUsd });
+        return 1;
+      }
+      agent.updateSettings({ maxTurns: limits.maxTurns, maxBudgetUsd: limits.maxBudgetUsd });
+      setStatus('working', 'busy');
+      const result = await agent.runTurn(nextPrompt, { threadId: THREAD_ID });
+      usedTurns += result.turns;
+      const ended = finalState(result);
+      if (ended.state !== 'done' || !state.betweenTurns) {
+        finish({ ...ended, costUsd: agent.totalCostUsd });
+        return result.isError ? 1 : 0;
+      }
+
+      const betweenTurns = async () => {
+        const next = await runBetweenTurns(state.betweenTurns, state.cwd, {
+          timeoutSec: state.betweenTurnsTimeoutSec,
+          onStart: (stop) => { stopBetweenTurns = stop; },
+        });
+        // A command that ends because of a stop does not decide the state: the signal handler writes
+        // it and ends the process.
+        if (stopping) await new Promise(() => {});
+        // its process group id can be taken again once it has ended
+        stopBetweenTurns = null;
+        return next;
+      };
+      let idleSince = null;
+      let next = await betweenTurns();
+      while (next.idle) {
+        idleSince ??= Date.now();
+        setStatus('idle', 'idle');
+        if (Date.now() - idleSince >= state.idleTimeoutSec * 1000) {
+          next = { state: 'done', exitReason: 'idle_timeout' };
+          break;
+        }
+        await sleep(state.idlePollSec * 1000);
+        next = await betweenTurns();
+      }
+      if (next.prompt === undefined) {
+        finish({ ...next, costUsd: agent.totalCostUsd });
+        return next.state === 'done' ? 0 : 1;
+      }
+      nextPrompt = next.prompt;
+    }
+  } catch (err) {
+    finish({
+      ...failedState(err),
+      costUsd: agent ? agent.totalCostUsd : state.costUsd,
+    });
+    return 1;
+  }
+}
+
+// SIGTERM to the worker's process group (the worker and the commands it runs), then state stopped.
+// A worker still running after STOP_WAIT_MS, which is longer than the grace it gives its
+// --between-turns command, gets SIGKILL. Returns { state, wasRunning }.
+export async function stopCard({ dir = resolveCardsDir(), id }) {
+  const card = findCard(dir, id);
+  if (isForeignHost(card) && isRunningState(card.state)) {
+    throw new Error(`Card session ${card.shortId} runs on host ${hostLabel(card.host)}, not on this one (${hostLabel(hostId())}); stop it there.`);
+  }
+  if (!isCardProcessAlive(card.pid, card.sessionId)) {
+    return { state: observedState(card, dir), wasRunning: false };
+  }
+  const signalGroup = (signal) => {
+    try {
+      process.kill(process.platform === 'win32' ? card.pid : -card.pid, signal);
+    } catch {
+      process.kill(card.pid, signal);
+    }
+  };
+  signalGroup('SIGTERM');
+  const deadline = Date.now() + STOP_WAIT_MS;
+  while (isCardProcessAlive(card.pid, card.sessionId) && Date.now() < deadline) {
+    await sleep(POLL_MS);
+  }
+  if (isCardProcessAlive(card.pid, card.sessionId)) signalGroup('SIGKILL');
+
+  const current = readCardState(dir, card.sessionId);
+  if (current.state !== 'stopped' || current.pid !== null) {
+    Object.assign(current, {
+      state: 'stopped',
+      exitReason: 'stopped',
+      pid: null,
+      status: null,
+      endedAt: current.endedAt ?? Date.now(),
+    });
+    writeCardState(dir, current);
+  }
+  return { state: current, wasRunning: true };
+}

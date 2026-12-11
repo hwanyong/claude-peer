@@ -1,5 +1,5 @@
 import net from 'node:net';
-import { parseHandleList, resolveBrokerSockPath, resolveKanbanCardProfile } from './config.mjs';
+import { parseHandleList, resolveBrokerSockPath } from './config.mjs';
 
 export function encodeFrame(obj) {
   return `${JSON.stringify(obj)}\n`;
@@ -27,12 +27,27 @@ export class BrokerRpcError extends Error {
   }
 }
 
+// protocol_version values of pbridged that this client speaks.
+export const BROKER_PROTOCOL_VERSIONS = Object.freeze([1]);
+
+// Takes the daemon.ping result. A broker from before the field existed counts as 0.
+export function checkBrokerProtocol(pong) {
+  const version = Number(pong?.protocol_version ?? 0);
+  if (!BROKER_PROTOCOL_VERSIONS.includes(version)) {
+    throw new BrokerRpcError(
+      'PROTOCOL_MISMATCH',
+      `pbridged (pid ${pong?.pid ?? 'unknown'}) speaks protocol ${pong?.protocol_version ?? 0}, this client speaks ${BROKER_PROTOCOL_VERSIONS.join(', ')}. Restart it: pbridge daemon stop && pbridge daemon start`,
+    );
+  }
+  return version;
+}
+
 export function callBrokerRpc(method, params = {}, options = {}) {
-  const sockPath = options.sockPath || resolveBrokerSockPath();
   const timeoutMs = Number(options.timeoutMs ?? 30_000);
   const id = Math.floor(Math.random() * 1e9);
 
   return new Promise((resolve, reject) => {
+    const sockPath = resolveBrokerSockPath({ sockPath: options.sockPath });
     const socket = net.createConnection(sockPath);
     let settled = false;
 
@@ -93,7 +108,7 @@ export function callBrokerRpc(method, params = {}, options = {}) {
 }
 
 export function subscribeBrokerChannel({ peerId, sockPath, onPush, onDisconnect } = {}) {
-  const resolvedSock = sockPath || resolveBrokerSockPath();
+  const resolvedSock = resolveBrokerSockPath({ sockPath });
   const id = Math.floor(Math.random() * 1e9);
   const socket = net.createConnection(resolvedSock);
 
@@ -218,12 +233,27 @@ function resolveReplyTarget(envelope) {
   return null;
 }
 
+// metadata.provider names where model requests are served: 'anthropic-api' for Anthropic itself, otherwise
+// the host:port of the base URL (a gateway or proxy). A URL without a host gives null, and the key is left out.
+export function resolveProvider(baseUrl) {
+  let url;
+  try {
+    url = new URL(baseUrl || 'https://api.anthropic.com');
+  } catch {
+    return null;
+  }
+  if (url.hostname === 'api.anthropic.com') return 'anthropic-api';
+  return url.host || null;
+}
+
 export class PeerBridgeWorker {
   constructor({
     name,
     agent,
     cwd = process.cwd(),
     model = null,
+    effort = null,
+    baseUrl = null,
     sockPath = null,
     origin = 'spawned',
     heartbeatIntervalMs = 25_000,
@@ -232,6 +262,7 @@ export class PeerBridgeWorker {
     sessionHost = null,
     openCommand = null,
     acceptFrom = [],
+    allowWrite = false,
   } = {}) {
     if (!name) throw new Error('PeerBridgeWorker requires a "name"');
     if (!agent) throw new Error('PeerBridgeWorker requires an "agent"');
@@ -239,7 +270,9 @@ export class PeerBridgeWorker {
     this.agent = agent;
     this.cwd = cwd;
     this.model = model || agent.model;
-    this.sockPath = sockPath || resolveBrokerSockPath();
+    this.effort = effort || agent.effort || null;
+    this.provider = resolveProvider(baseUrl || agent.client?.baseUrl);
+    this.sockPath = resolveBrokerSockPath({ sockPath });
     this.origin = origin === 'attached' ? 'attached' : 'spawned';
     this.heartbeatIntervalMs = Math.max(1000, Number(heartbeatIntervalMs || 25_000));
     this.onShutdown = typeof onShutdown === 'function' ? onShutdown : null;
@@ -248,6 +281,8 @@ export class PeerBridgeWorker {
     this.openCommand = openCommand;
     // Empty list accepts every peer.
     this.acceptFrom = parseHandleList(acceptFrom);
+    // Peer tasks get write tools only when allowWrite is set and the sender is named in acceptFrom.
+    this.allowWrite = Boolean(allowWrite);
 
     this.peerId = null;
     this.handle = null;
@@ -257,6 +292,8 @@ export class PeerBridgeWorker {
     this._state = 'idle';
     this._lastSummary = 'Ready ($0.0000)';
     this._workQueue = Promise.resolve();
+    this._configQueue = Promise.resolve();
+    this.unsubscribeConfig = null;
   }
 
   _rpc(method, params = {}, timeoutMs = 30_000) {
@@ -279,8 +316,27 @@ export class PeerBridgeWorker {
     }
   }
 
+  // Brings the registered model, provider and effort up to date. state is left out, so it stays as it is.
+  // A null provider or effort clears the value on the broker.
+  async _reportConfig({ model, effort, baseUrl }) {
+    this.model = model;
+    this.effort = effort;
+    this.provider = resolveProvider(baseUrl);
+    if (this.stopped) return;
+    try {
+      await this._rpc('peer.heartbeat', {
+        peer_id: this.peerId,
+        model: this.model,
+        provider: this.provider,
+        effort: this.effort,
+      });
+    } catch (err) {
+      this.logger?.error?.(`[claude-peer] peer.heartbeat with new settings failed: ${err?.message || err}`);
+    }
+  }
+
   async start() {
-    await this._rpc('daemon.ping', {}, 5_000);
+    checkBrokerProtocol(await this._rpc('daemon.ping', {}, 5_000));
 
     const reg = await this._rpc('peer.register', {
       runtime: 'custom',
@@ -294,8 +350,9 @@ export class PeerBridgeWorker {
       summary: this._lastSummary,
       session_id: this.sessionHost?.sessionId || null,
       metadata: {
-        open_command: this.openCommand || null,
-        provider: 'anthropic-api',
+        ...(this.openCommand ? { open_command: this.openCommand } : {}),
+        ...(this.provider ? { provider: this.provider } : {}),
+        ...(this.effort ? { effort: this.effort } : {}),
         engine: 'claude-peer',
       },
     });
@@ -304,6 +361,13 @@ export class PeerBridgeWorker {
     this.peerId = peer.peer_id;
     this.handle = peer.handle || `custom:${this.name}`;
     this.sessionHost?.setPeerInfo({ peerId: this.peerId, handle: this.handle, state: 'idle' });
+
+    // One report at a time, so the broker gets the changes in the order they were made.
+    this.unsubscribeConfig = this.agent.onEvent((evt) => {
+      if (evt.type !== 'config.updated') return;
+      if (!evt.changed.some((key) => key === 'model' || key === 'effort' || key === 'baseUrl')) return;
+      this._configQueue = this._configQueue.then(() => this._reportConfig(evt.settings));
+    });
 
     if (typeof this.agent.toolset?.setPeerSendHandler === 'function') {
       this.agent.toolset.setPeerSendHandler(async ({ to, message }) => {
@@ -368,6 +432,11 @@ export class PeerBridgeWorker {
   _isAccepted(senderHandle) {
     if (this.acceptFrom.length === 0) return true;
     return senderHandle !== null && this.acceptFrom.includes(senderHandle);
+  }
+
+  // An empty acceptFrom accepts every peer but grants write to none.
+  _isWriteAllowed(senderHandle) {
+    return this.allowWrite && senderHandle !== null && this.acceptFrom.includes(senderHandle);
   }
 
   async _rejectEnvelope(envelope, senderHandle) {
@@ -441,22 +510,12 @@ export class PeerBridgeWorker {
     this.sessionHost?.setPeerInfo({ state: 'busy' });
     await this._sendHeartbeat('busy', `[working] ${workSnippet}`);
 
-    let turnModel = null;
-    let turnEffort = undefined;
-    const kanbanTag = /\[kanban:(k?\d+)\]/i.exec(`${contract?.title || ''} ${envelope.body || ''}`);
-    if (kanbanTag) {
-      const cardProfile = resolveKanbanCardProfile(this.cwd, kanbanTag[1]);
-      if (cardProfile?.model) turnModel = cardProfile.model;
-      if (cardProfile?.effort) turnEffort = cardProfile.effort;
-    }
-
     let res;
     let fatalAuthError = false;
     try {
       res = await this.agent.runTurn(promptText, {
         threadId: envelope.thread_id || 'default',
-        model: turnModel,
-        effort: turnEffort,
+        readOnly: !this._isWriteAllowed(senderHandle),
       });
     } catch (err) {
       fatalAuthError = err?.status === 401;
@@ -487,6 +546,8 @@ export class PeerBridgeWorker {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
     }
+    this.unsubscribeConfig?.();
+    this.unsubscribeConfig = null;
     if (this.subscription) {
       this.subscription.close();
       this.subscription = null;

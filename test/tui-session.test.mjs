@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { AnthropicClient } from '../src/anthropic.mjs';
 import { ClaudePeerAgent } from '../src/agent.mjs';
-import { calculateUsageCostUsd, resolveKanbanCardProfile, resolveModel } from '../src/config.mjs';
+import { PeerBridgeWorker, createLineSplitter, encodeFrame } from '../src/bridge.mjs';
+import { calculateUsageCostUsd, resolveModel } from '../src/config.mjs';
 import { SessionHost, connectSessionClient } from '../src/session.mjs';
 import { createToolset } from '../src/tools.mjs';
 import {
@@ -17,8 +20,7 @@ import {
   renderTuiFrame,
 } from '../src/tui.mjs';
 
-const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const VIEWER_PATH = '/Users/uhd/LOCAL/01-01_Projects/peer-bridge/src/tui/viewer.mjs';
+const CLI_PATH = fileURLToPath(new URL('../bin/claude-peer.mjs', import.meta.url));
 const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} !~ ${b}`);
 const stripAnsi = (s) => s.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
 
@@ -42,18 +44,19 @@ describe('1) model catalog & 2026 pricing', () => {
   it('resolves aliases', () => {
     const cases = {
       fable: 'claude-fable-5-2',
-      top: 'claude-fable-5-2',
-      'model:top': 'claude-fable-5-2',
       opus: 'claude-opus-5-5',
-      deep: 'claude-opus-5-5',
       sonnet: 'claude-sonnet-5-5',
-      standard: 'claude-sonnet-5-5',
       haiku: 'claude-haiku-5-5',
-      fast: 'claude-haiku-5-5',
       'opus-4-5': 'claude-opus-4-5-20251101',
       'haiku-4-5': 'claude-haiku-4-5-20251001',
     };
     for (const [alias, id] of Object.entries(cases)) assert.equal(resolveModel(alias), id, alias);
+  });
+
+  it('rejects a bare word that is not an alias', () => {
+    for (const name of ['top', 'deep', 'standard', 'fast', 'user', 'model:deep', 'sonet']) {
+      assert.throws(() => resolveModel(name), /Unknown model/, name);
+    }
   });
 
   it('prices fable-5-2 ($8/$40, cache $10/$0.20)', () => {
@@ -80,19 +83,6 @@ describe('1) model catalog & 2026 pricing', () => {
       calculateUsageCostUsd('claude-haiku-5-5', { input_tokens: 1000, cache_read_input_tokens: 100_000 }),
       (1000 * 0.5 + 100_000 * 0.05) / 1e6,
     );
-  });
-});
-
-describe('2) kanban card profiles (project cwd)', () => {
-  it('k10 -> fable-5-2 medium; k11 -> opus-5-5 medium', () => {
-    const k10 = resolveKanbanCardProfile(PROJECT_ROOT, 'k10');
-    assert.equal(k10.cardId, 'k10');
-    assert.equal(k10.model, 'claude-fable-5-2');
-    assert.equal(k10.effort, 'medium');
-    const k11 = resolveKanbanCardProfile(PROJECT_ROOT, '11');
-    assert.equal(k11.cardId, 'k11');
-    assert.equal(k11.model, 'claude-opus-5-5');
-    assert.equal(k11.effort, 'medium');
   });
 });
 
@@ -140,11 +130,15 @@ describe('3) effort parameter & legacy 400 fallback', () => {
 });
 
 describe('4) SessionHost <-> connectSessionClient live IPC', () => {
-  let wsDir, sessionDir, host, conn, requests;
+  let wsDir, cfgDir, prevConfigEnv, sessionDir, host, conn, requests;
   const events = [];
 
   before(async () => {
     wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cp-tui-ws-'));
+    // persist: 'dotenv' writes the user .env next to config.json, never into the workspace.
+    cfgDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cp-tui-cfg-'));
+    prevConfigEnv = process.env.CLAUDE_PEER_CONFIG;
+    process.env.CLAUDE_PEER_CONFIG = path.join(cfgDir, 'config.json');
     sessionDir = fs.mkdtempSync('/tmp/cpt-'); // short path: unix socket length limit
     fs.writeFileSync(path.join(wsDir, 'note.txt'), 'hello note');
     requests = [];
@@ -177,7 +171,10 @@ describe('4) SessionHost <-> connectSessionClient live IPC', () => {
   after(async () => {
     try { conn?.close(); } catch {}
     try { await host?.stop(); } catch {}
+    if (prevConfigEnv === undefined) delete process.env.CLAUDE_PEER_CONFIG;
+    else process.env.CLAUDE_PEER_CONFIG = prevConfigEnv;
     fs.rmSync(wsDir, { recursive: true, force: true });
+    fs.rmSync(cfgDir, { recursive: true, force: true });
     fs.rmSync(sessionDir, { recursive: true, force: true });
   });
 
@@ -215,7 +212,7 @@ describe('4) SessionHost <-> connectSessionClient live IPC', () => {
     await assert.rejects(conn.request('session.prompt', { prompt: '  ' }), /prompt is required/);
   });
 
-  it('session.configure hot-updates model/effort/readOnly and persists to .env (0o600)', async () => {
+  it('session.configure hot-updates model/effort/readOnly and persists to the user .env (0o600)', async () => {
     const out = await conn.request('session.configure', {
       patch: { model: 'opus', effort: 'high', readOnly: true },
       persist: 'dotenv',
@@ -227,7 +224,8 @@ describe('4) SessionHost <-> connectSessionClient live IPC', () => {
     assert.equal(host.agent.model, 'claude-opus-5-5');
     await waitFor(() => events.some((e) => e.type === 'config.updated'));
 
-    const envPath = path.join(wsDir, '.env');
+    assert.equal(fs.existsSync(path.join(wsDir, '.env')), false);
+    const envPath = path.join(cfgDir, '.env');
     const env = fs.readFileSync(envPath, 'utf8');
     const m = /^CLAUDE_PEER_MODEL=(.+)$/m.exec(env);
     assert.ok(m, 'model persisted');
@@ -246,13 +244,68 @@ describe('4) SessionHost <-> connectSessionClient live IPC', () => {
     assert.equal(host.cwd, wsDir);
     assert.equal(out.settings.maxTurns, 7);
     assert.equal('sockPath' in out.settings, false);
-    const env = fs.readFileSync(path.join(wsDir, '.env'), 'utf8');
+    const env = fs.readFileSync(path.join(cfgDir, '.env'), 'utf8');
     assert.ok(!env.includes('evil'));
     assert.match(env, /^CLAUDE_PEER_MAX_TURNS=7$/m);
   });
 
   it('unknown method -> -32601', async () => {
     await assert.rejects(conn.request('session.nope'), (err) => err.code === -32601);
+  });
+
+  it('session.configure of model/effort/baseUrl reaches the broker as peer.heartbeat without state', async () => {
+    const brokerSock = path.join(sessionDir, 'broker.sock');
+    const heartbeats = [];
+    const sockets = new Set();
+    let reject = false;
+    const broker = net.createServer((socket) => {
+      sockets.add(socket);
+      socket.on('close', () => sockets.delete(socket));
+      socket.on('data', createLineSplitter((line) => {
+        const { id, method, params } = JSON.parse(line);
+        if (method === 'peer.heartbeat') {
+          heartbeats.push(params);
+          if (reject) {
+            socket.write(encodeFrame({ jsonrpc: '2.0', id, error: { code: 'INVALID_PARAMS', message: 'bad effort' } }));
+            return;
+          }
+        }
+        const result = method === 'daemon.ping' ? { protocol_version: 1 } : method === 'peer.register' ? { peer_id: 'p1' } : {};
+        socket.write(encodeFrame({ jsonrpc: '2.0', id, result }));
+      }));
+    });
+    await new Promise((resolve) => broker.listen(brokerSock, resolve));
+    const errors = [];
+    const worker = new PeerBridgeWorker({
+      name: 'tst', agent: host.agent, sockPath: brokerSock, sessionHost: host,
+      logger: { error: (m) => errors.push(m) },
+    });
+    try {
+      await worker.start();
+      await conn.request('session.configure', { patch: { readOnly: false } });
+      await conn.request('session.configure', {
+        patch: { model: 'haiku', effort: 'max', baseUrl: 'http://127.0.0.1:18500' },
+      });
+      await waitFor(() => heartbeats.length === 1);
+      assert.deepEqual(heartbeats[0], {
+        peer_id: 'p1', model: 'claude-haiku-5-5', provider: '127.0.0.1:18500', effort: 'max',
+      });
+
+      await conn.request('session.configure', { patch: { effort: null } });
+      await waitFor(() => heartbeats.length === 2);
+      assert.equal(heartbeats[1].effort, null);
+      assert.equal('state' in heartbeats[1], false);
+
+      reject = true;
+      const out = await conn.request('session.configure', { patch: { effort: 'low' } });
+      assert.equal(out.settings.effort, 'low');
+      await waitFor(() => errors.length === 1);
+      assert.match(errors[0], /peer\.heartbeat with new settings failed: bad effort/);
+    } finally {
+      await worker.stop();
+      for (const socket of sockets) socket.destroy();
+      await new Promise((resolve) => broker.close(resolve));
+    }
   });
 });
 
@@ -334,12 +387,88 @@ describe('5) TUI state & renderer', () => {
   });
 });
 
-describe('6) peer-bridge viewer buildOpenSessionCommand', { skip: !fs.existsSync(VIEWER_PATH) && 'peer-bridge not present' }, () => {
-  it('returns metadata.open_command for claude-peer peers', async () => {
-    const { buildOpenSessionCommand } = await import(VIEWER_PATH);
-    const cmd = "node '/opt/claude-peer/bin/claude-peer.mjs' attach cp_abc123";
-    const peer = { runtime: 'claude-peer', name: 'cp', cwd: '/tmp/x', exec_mode: 'detached', metadata: { open_command: `  ${cmd}  ` } };
-    assert.equal(buildOpenSessionCommand(peer), cmd);
-    assert.equal(buildOpenSessionCommand({ runtime: 'claude-peer', cwd: '/tmp/x' }), 'cd /tmp/x');
+describe('6) serve registers metadata.open_command (peer-bridge protocol v1)', () => {
+  let dir, broker, child, params, sockPath, stderr = '';
+
+  // Starts serve against the stand-in broker and resolves once it is registered. Provider settings of the
+  // surrounding shell are removed so that only `args` decide effort and base URL.
+  async function startServe(args = []) {
+    const env = {
+      ...process.env,
+      CLAUDE_PEER_API_KEY: 'sk-test',
+      CLAUDE_PEER_CONFIG: path.join(dir, 'config.json'),
+      CLAUDE_PEER_SESSION_DIR: path.join(dir, 's'),
+    };
+    for (const key of ['CLAUDE_PEER_EFFORT', 'CLAUDE_PEER_BASE_URL', 'ANTHROPIC_BASE_URL']) delete env[key];
+    const proc = spawn(
+      process.execPath,
+      [CLI_PATH, 'serve', '--name', 'reg', '--json', '--sock', sockPath, '--cwd', dir, ...args],
+      { env, stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    stderr = '';
+    proc.stderr.on('data', (c) => (stderr += c));
+    let stdout = '';
+    proc.stdout.on('data', (c) => (stdout += c));
+    await waitFor(() => stdout.includes('\n') || proc.exitCode !== null, 10_000);
+    assert.equal(proc.exitCode, null, stderr);
+    return proc;
+  }
+
+  async function stopServe(proc) {
+    if (!proc || proc.exitCode !== null) return;
+    const exited = new Promise((resolve) => proc.once('exit', resolve));
+    proc.kill('SIGTERM');
+    await exited;
+  }
+
+  before(async () => {
+    dir = fs.mkdtempSync('/tmp/cpr-'); // short path: unix socket length limit
+    sockPath = path.join(dir, 'broker.sock');
+    // Line-delimited JSON-RPC stand-in for the broker: records peer.register, acknowledges everything else.
+    broker = net.createServer((socket) => {
+      socket.on('error', () => {});
+      socket.on('data', createLineSplitter((line) => {
+        const req = JSON.parse(line);
+        const isRegister = req.method === 'peer.register';
+        if (isRegister) params = req.params;
+        let result = isRegister ? { peer: { peer_id: 'p_fake', handle: 'custom:reg' } } : { ok: true };
+        if (req.method === 'daemon.ping') result = { pong: true, pid: process.pid, protocol_version: 1 };
+        socket.write(encodeFrame({ jsonrpc: '2.0', id: req.id, result }));
+      }));
+    });
+    await new Promise((resolve) => broker.listen(sockPath, resolve));
+    child = await startServe();
+  });
+
+  after(async () => {
+    await stopServe(child);
+    await new Promise((resolve) => broker.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('sends a shell command that attaches to the registered session', () => {
+    const cmd = params.metadata.open_command;
+    assert.equal(typeof cmd, 'string', stderr);
+    assert.ok(cmd.trim().length >= 1 && cmd.trim().length <= 4096);
+    assert.doesNotMatch(cmd.trim(), /[\x00-\x1f\x7f]/);
+    assert.ok(params.session_id);
+    assert.ok(cmd.includes(`attach ${params.session_id}`), cmd);
+  });
+
+  it('registers anthropic-api as provider and no effort key by default', () => {
+    assert.equal(params.metadata.provider, 'anthropic-api', stderr);
+    assert.equal(params.metadata.engine, 'claude-peer');
+    assert.equal('effort' in params.metadata, false);
+  });
+
+  it('registers --effort and the host:port of a base URL that is not Anthropic', async () => {
+    const proc = await startServe(['--effort', 'low', '--base-url', 'http://127.0.0.1:18500']);
+    try {
+      assert.equal(params.metadata.effort, 'low', stderr);
+      assert.equal(params.metadata.provider, '127.0.0.1:18500');
+      assert.equal(params.metadata.engine, 'claude-peer');
+    } finally {
+      await stopServe(proc);
+    }
   });
 });

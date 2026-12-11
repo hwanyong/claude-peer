@@ -1,8 +1,9 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 
-function normalizeInsideCheck(rootReal, candidatePath) {
+export function isPathInside(rootReal, candidatePath) {
   const rel = path.relative(rootReal, candidatePath);
   if (rel === '') return true;
   return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
@@ -48,10 +49,12 @@ export function resolveSafePath(cwd, targetPath, { allowOutsideCwd = false } = {
     throw new Error('Path is required');
   }
   const resolvedRoot = fs.existsSync(cwd) ? fs.realpathSync(cwd) : path.resolve(cwd);
-  const candidate = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(resolvedRoot, raw);
+  // `~/x` is the home folder, as in a shell, not a folder named `~` in the workspace.
+  const expanded = raw === '~' || raw.startsWith('~/') ? path.join(os.homedir(), raw.slice(1)) : raw;
+  const candidate = path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(resolvedRoot, expanded);
   const effectiveCandidate = realpathClosestExisting(candidate);
 
-  if (!allowOutsideCwd && !normalizeInsideCheck(resolvedRoot, effectiveCandidate)) {
+  if (!allowOutsideCwd && !isPathInside(resolvedRoot, effectiveCandidate)) {
     throw new Error(`Path "${raw}" escapes workspace root "${resolvedRoot}"`);
   }
   return effectiveCandidate;
@@ -78,10 +81,12 @@ export function truncateOutput(text, { maxLines = 150, maxChars = 8000 } = {}) {
   return out;
 }
 
-function buildSanitizedCommandEnv(baseEnv = process.env) {
-  const clean = { ...baseEnv };
-  delete clean.CLAUDE_PEER_API_KEY;
+// Environment for commands claude-peer starts (run_command, SessionStart hooks): claude-peer's own
+// settings (CLAUDE_PEER_*) and Anthropic credentials are removed.
+export function buildSanitizedCommandEnv(baseEnv = process.env) {
+  const clean = Object.fromEntries(Object.entries(baseEnv).filter(([k]) => !k.startsWith('CLAUDE_PEER_')));
   delete clean.ANTHROPIC_API_KEY;
+  delete clean.ANTHROPIC_AUTH_TOKEN;
   return clean;
 }
 
@@ -190,6 +195,21 @@ const RUN_COMMAND_DEF = Object.freeze({
   },
 });
 
+// Offered only with the convention context on (src/context.mjs lists the skills it can run).
+const SKILL_DEF = Object.freeze({
+  name: 'Skill',
+  description:
+    'Run a skill from the skill list in the context: returns the skill\'s base directory and its instructions, which you then follow. Use the name as listed ("name" or "plugin:name").',
+  input_schema: {
+    type: 'object',
+    properties: {
+      skill: { type: 'string', description: 'Skill name as listed, e.g. "uhd-kanban:delegate".' },
+      args: { type: 'string', description: 'Optional arguments for the skill.' },
+    },
+    required: ['skill'],
+  },
+});
+
 const PEER_SEND_DEF = Object.freeze({
   name: 'peer_send',
   description: 'Send a message to another peer-bridge agent (e.g. agy:lead, cc:reviewer).',
@@ -216,9 +236,18 @@ export function createToolset({
   let peerSendHandler = typeof onPeerSend === 'function' ? onPeerSend : null;
   const workspaceCwd = path.resolve(cwd);
 
-  function getDefinitions() {
+  // readOnly is the local user's setting. A task's own readOnly can only narrow it:
+  // a peer task that is not allowed to write stays read-only whatever the local setting is.
+  function isReadOnlyFor(taskReadOnly) {
+    return readOnly || taskReadOnly === true;
+  }
+
+  // `conventions` is the thread's convention tools object (src/context.mjs createConventionTools),
+  // given only when the convention context is on.
+  function getDefinitions({ readOnly: taskReadOnly = false, conventions = null } = {}) {
     const defs = [READ_FILE_DEF, LIST_FILES_DEF];
-    if (!readOnly) {
+    if (conventions) defs.push(SKILL_DEF);
+    if (!isReadOnlyFor(taskReadOnly)) {
       defs.push(WRITE_FILE_DEF, EDIT_FILE_DEF, RUN_COMMAND_DEF);
     }
     if (peerSendHandler) {
@@ -240,11 +269,32 @@ export function createToolset({
     peerSendHandler = typeof fn === 'function' ? fn : null;
   }
 
-  async function execute(name, input = {}) {
+  // Reading tools may also read the convention context's read-only folders outside the workspace,
+  // judged by real path. Writing tools stay inside the workspace.
+  function resolveReadPath(target, conventions) {
+    if (allowOutsideCwd || !conventions) return resolveSafePath(workspaceCwd, target, { allowOutsideCwd });
+    const real = resolveSafePath(workspaceCwd, target, { allowOutsideCwd: true });
+    const rootReal = fs.existsSync(workspaceCwd) ? fs.realpathSync(workspaceCwd) : workspaceCwd;
+    if (isPathInside(rootReal, real) || conventions.canReadOutsideWorkspace(real)) return real;
+    throw new Error(
+      `Path "${String(target).trim()}" is outside workspace root "${rootReal}" and the read-only folders: ${[...conventions.readOnlyFolders.roots, path.join(conventions.readOnlyFolders.projectsDir, '*', 'memory')].join(', ')}`,
+    );
+  }
+
+  // With the convention context on, `paths` rules and subfolder CLAUDE.md files that apply to
+  // the file follow the tool result, each once per thread.
+  function withFileConventions(result, filePath, conventions) {
+    if (!conventions || result.is_error) return result;
+    const extra = conventions.afterFileTool(filePath);
+    return extra ? { ...result, content: `${result.content}\n\n${extra}` } : result;
+  }
+
+  async function execute(name, input = {}, { readOnly: taskReadOnly = false, conventions = null, toolUseId = '' } = {}) {
     try {
       const args = input && typeof input === 'object' ? input : {};
+      const writeDisabled = isReadOnlyFor(taskReadOnly);
       if (name === 'read_file') {
-        const filePath = resolveSafePath(workspaceCwd, args.path, { allowOutsideCwd });
+        const filePath = resolveReadPath(args.path, conventions);
         const raw = fs.readFileSync(filePath, 'utf8');
         const lines = raw.split(/\r?\n/);
         const start = Math.max(1, Number.isInteger(args.start_line) ? args.start_line : 1);
@@ -260,17 +310,18 @@ export function createToolset({
         if (clampedEnd < requestedEnd) {
           header += ` (clamped to max ${maxReadLines} lines)`;
         }
-        return {
+        const result = {
           content: truncateOutput(`${header}\n${slice.join('\n')}`, {
             maxLines: maxReadLines + 5,
             maxChars: maxOutputChars,
           }),
           is_error: false,
         };
+        return withFileConventions(result, filePath, conventions);
       }
 
       if (name === 'list_files') {
-        const dirPath = resolveSafePath(workspaceCwd, args.path ?? '.', { allowOutsideCwd });
+        const dirPath = resolveReadPath(args.path ?? '.', conventions);
         const rawMax = Number(args.max_entries ?? 200);
         const maxEntries = Number.isFinite(rawMax) ? Math.max(1, Math.floor(rawMax)) : 200;
         const entries = fs.readdirSync(dirPath, { withFileTypes: true });
@@ -304,7 +355,7 @@ export function createToolset({
       }
 
       if (name === 'write_file') {
-        if (readOnly) {
+        if (writeDisabled) {
           return { content: 'Error: write_file is disabled in read-only mode.', is_error: true };
         }
         if (typeof args.content !== 'string') {
@@ -313,14 +364,15 @@ export function createToolset({
         const filePath = resolveSafePath(workspaceCwd, args.path, { allowOutsideCwd });
         fs.mkdirSync(path.dirname(filePath), { recursive: true });
         fs.writeFileSync(filePath, args.content, 'utf8');
-        return {
+        const result = {
           content: `Wrote ${Buffer.byteLength(args.content, 'utf8')} bytes to ${path.relative(workspaceCwd, filePath) || args.path}`,
           is_error: false,
         };
+        return withFileConventions(result, filePath, conventions);
       }
 
       if (name === 'edit_file') {
-        if (readOnly) {
+        if (writeDisabled) {
           return { content: 'Error: edit_file is disabled in read-only mode.', is_error: true };
         }
         const target = typeof args.target === 'string' ? args.target : '';
@@ -345,17 +397,18 @@ export function createToolset({
         }
         const updated = existing.replaceAll(target, () => replacement);
         fs.writeFileSync(filePath, updated, 'utf8');
-        return {
+        const result = {
           content: `Edited ${path.relative(workspaceCwd, filePath) || args.path} (replaced ${matches} ${matches === 1 ? 'match' : 'matches'})`,
           is_error: false,
         };
+        return withFileConventions(result, filePath, conventions);
       }
 
       if (name === 'run_command') {
-        if (readOnly) {
+        if (writeDisabled) {
           return { content: 'Error: run_command is disabled in read-only mode.', is_error: true };
         }
-        const command = String(args.command || '').trim();
+        let command = String(args.command || '').trim();
         if (!command) {
           return { content: 'Error: "command" must be a non-empty string.', is_error: true };
         }
@@ -363,17 +416,33 @@ export function createToolset({
         const timeoutMs = Number.isFinite(rawTimeout)
           ? Math.max(1000, Math.min(120_000, Math.floor(rawTimeout)))
           : 30_000;
+        if (conventions) {
+          // PreToolUse hooks see run_command as Claude Code's Bash tool and can block it.
+          const gate = await conventions.beforeRunCommand({ command, timeoutMs, toolUseId });
+          if (gate.blocked) {
+            return { content: `Error: PreToolUse:Bash hook blocked this command:\n${gate.reason}`, is_error: true };
+          }
+          command = gate.command;
+        }
         const res = await runShellNonInteractive(command, { cwd: workspaceCwd, timeoutMs });
         const parts = [`exit_code: ${res.exitCode}${res.killed ? ' (timed out)' : ''}`];
         if (res.stdout) parts.push(`stdout:\n${res.stdout}`);
         if (res.stderr) parts.push(`stderr:\n${res.stderr}`);
+        const output = truncateOutput(parts.join('\n'), {
+          maxLines: maxOutputLines,
+          maxChars: maxOutputChars,
+        });
         return {
-          content: truncateOutput(parts.join('\n'), {
-            maxLines: maxOutputLines,
-            maxChars: maxOutputChars,
-          }),
+          content: output,
           is_error: res.exitCode !== 0,
         };
+      }
+
+      if (name === 'Skill') {
+        if (!conventions) {
+          return { content: 'Error: Skill is available only with the convention context on (--context).', is_error: true };
+        }
+        return conventions.invokeSkill(args);
       }
 
       if (name === 'peer_send') {

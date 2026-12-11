@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import fs from 'node:fs';
+import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import {
@@ -8,16 +10,80 @@ import {
   PeerBridgeWorker,
   SessionHost,
   callBrokerRpc,
+  checkBrokerProtocol,
   connectSessionClient,
   createToolset,
   getModelPricing,
   listActiveSessions,
   loadConfig,
+  resolveBrokerSockPath,
   runInteractiveTui,
 } from '../src/index.mjs';
+import { buildContext } from '../src/context.mjs';
+import {
+  RESUME_DEFAULT_PROMPT,
+  applyEnvFile,
+  BETWEEN_TURNS_TIMEOUT_DEFAULT_SEC,
+  cardsDirWarning,
+  IDLE_POLL_DEFAULT_SEC,
+  IDLE_TIMEOUT_DEFAULT_SEC,
+  launchCard,
+  listCards,
+  readEnvFile,
+  resolveCardsDir,
+  runCardWorker,
+  stopCard,
+} from '../src/card.mjs';
 
-const BOOLEAN_FLAGS = new Set(['help', 'read-only', 'allow-write', 'json', 'probe-api', 'no-bridge', 'probe']);
+// The option of `card` that names the environment file (readEnvFile).
+const ENV_JSON_FLAG = 'env-json';
+const BOOLEAN_FLAGS = new Set([
+  'help',
+  'read-only',
+  'allow-write',
+  'json',
+  'probe-api',
+  'no-bridge',
+  'probe',
+  'context',
+  'no-context',
+  'all',
+]);
+const VALUE_FLAGS = new Set([
+  'name',
+  'model',
+  'effort',
+  'cwd',
+  'accept-from',
+  'max-budget-usd',
+  'max-turns',
+  'max-threads',
+  'max-tokens',
+  'prompt-file',
+  ENV_JSON_FLAG,
+  'between-turns',
+  'idle-poll',
+  'idle-timeout',
+  'between-turns-timeout',
+  'resume',
+  'base-url',
+  'api-key',
+  'sock',
+  'origin',
+]);
 const SELF_PATH = fileURLToPath(import.meta.url);
+
+// peer-bridge protocol v1 metadata.open_command: a string of 1..4096 characters (trimmed) without control
+// characters, which the user pastes into a shell. Returns null for a value the broker would drop.
+function buildOpenCommand(sessionId) {
+  const quotedPath = `'${SELF_PATH.replaceAll("'", "'\\''")}'`;
+  const command = `node ${quotedPath} attach ${sessionId}`;
+  if (command.length > 4096 || /[\x00-\x1f\x7f]/.test(command)) {
+    process.stderr.write('[claude-peer] open_command not registered: it has a control character or exceeds 4096 characters.\n');
+    return null;
+  }
+  return command;
+}
 
 function parseArgs(argv) {
   const positionals = [];
@@ -68,28 +134,60 @@ Usage:
   claude-peer models [--probe] [--json]          List available models (+ pricing, optional live probe)
   claude-peer ask "<prompt>" [options]           One-shot prompt
   claude-peer doctor [--probe-api] [options]     Diagnose config, API key, and broker connectivity
+  claude-peer card --name <k_id> --prompt-file <path> [--cwd <dir>] [--model <m>] [--effort <e>]
+                   [--resume <id>] [--max-budget-usd <usd>] [--max-turns <n>] [--base-url <url>]
+                   [--${ENV_JSON_FLAG} <path>] [--between-turns '<JSON argv>'] [--idle-poll <s>]
+                   [--between-turns-timeout <s>] [--idle-timeout <s>] [--json]
+                                                 Run a kanban card as a detached background session;
+                                                 prints "<sessionId> <shortId>"
+  claude-peer cards [--json] [--all]             List card sessions (--all: also ended ones)
+  claude-peer stop <sessionId|shortId>           Stop a card session (SIGTERM, then state stopped; a running
+                                                 --between-turns command gets SIGKILL after 5 s)
 
 Options:
   --name <role>            Peer name registered as custom:<role> (required for serve)
-  --card <k_id>            Kanban card profile to apply (e.g. model/effort defaults)
   --model <alias|id>       Model alias (haiku | sonnet | opus | fable) or exact model ID
   --effort <level>         Reasoning effort level (e.g. low | medium | high)
   --cwd <dir>              Workspace root directory (default: current directory)
-  --read-only              Disable write_file, edit_file, and run_command tools (serve: already the default)
-  --allow-write            (serve) Enable write_file, edit_file, and run_command; requires --accept-from
+  --read-only              Disable write_file, edit_file, and run_command for every task (serve: the default)
+  --allow-write            (serve, tui) Give write_file, edit_file, and run_command to peer tasks whose sender
+                           is in --accept-from; other peer tasks stay read-only whatever the local setting is.
+                           serve: also enables them for the local user and requires --accept-from
   --accept-from <handles>  (serve, tui) Accept peer messages only from these <runtime>:<name> handles,
-                           comma-separated (e.g. cc:lead,custom:planner); empty accepts every peer
-  --max-budget-usd <usd>   Per-task USD budget cap (default: 0.50; 0 disables cap)
-  --max-turns <n>          Max ReAct tool turns per task (default: 12)
+                           comma-separated (e.g. cc:lead,custom:planner); empty accepts every peer,
+                           and then every peer task is read-only
+  --context                Put the convention context (CLAUDE.md, rules, MEMORY.md, skill list,
+                           SessionStart hook output) in each thread's first message (default: off)
+  --no-context             Leave the convention context out (overrides CLAUDE_PEER_CONTEXT / config.json context)
+  --max-budget-usd <usd>   Per-task USD budget cap (default: 0.50, card: 1.00 for the whole session; 0 disables cap)
+  --max-turns <n>          Max ReAct tool turns per task (default: 12, card: 100 for the whole session)
+  --max-threads <n>        Thread histories kept in memory; the least recently used is dropped (default: 32)
+  --prompt-file <path>     (card) File with the card prompt (optional with --resume)
+  --${ENV_JSON_FLAG} <path>        (card) JSON object of environment variables for the session
+                           (value null removes one); the file mode must be 0600 or stricter
+  --between-turns <json>   (card) JSON array argv, e.g. '["uk","inbox","k50","--turn"]', run without a shell
+                           in --cwd after each task: exit 0 with stdout gives the next prompt; exit 0 with
+                           empty stdout makes the session idle and runs it again; exit 4 ends it (done);
+                           any other exit fails it. Without it the session ends after its first task.
+                           Not taken over by --resume
+  --idle-poll <s>          (card) Seconds between runs of --between-turns while idle (default: ${IDLE_POLL_DEFAULT_SEC})
+  --between-turns-timeout <s>
+                           (card) Seconds one run of --between-turns may take, then SIGTERM, SIGKILL 5 s
+                           later, and the session fails (default: ${BETWEEN_TURNS_TIMEOUT_DEFAULT_SEC})
+  --idle-timeout <s>       (card) Seconds idle before the session ends as done / idle_timeout (default: ${IDLE_TIMEOUT_DEFAULT_SEC})
+                           --idle-poll, --between-turns-timeout and --idle-timeout take a whole
+                           number of seconds from 1 to ${MAX_FLAG_SECONDS}
+  --resume <id>            (card) Continue a card session's transcript in a new session
+  --all                    (cards) Also list sessions whose process has ended
   --max-tokens <n>         Max output tokens per API call
   --base-url <url>         Anthropic-compatible API base URL
-  --sock <path>            Explicit peer-bridge broker socket path
+  --sock <path>            peer-bridge broker socket path (default: sock_path of "pbridge daemon status --json")
   --origin <mode>          Peer origin: spawned (default) | attached
   --no-bridge              (tui) Do not register on peer-bridge; local-only mode
   --probe                  (models) Send a tiny test request to each model
-  --thread <id>            Thread ID for ask (default: default)
   --probe-api              (doctor) Send a tiny test request to verify API key
-  --json                   Machine-readable JSON output
+  --json                   Machine-readable JSON output (card: one line with sessionId, shortId,
+                           statePath, transcriptPath)
   -h, --help               Show this help
 `);
 }
@@ -115,7 +213,6 @@ class CliUsageError extends Error {
 function buildConfigOverrides(flags) {
   const overrides = {};
   if (typeof flags.cwd === 'string') overrides.cwd = flags.cwd;
-  if (typeof flags.card === 'string') overrides.kanbanCard = flags.card;
   if (typeof flags.model === 'string') overrides.model = flags.model;
   if (typeof flags.effort === 'string') overrides.effort = flags.effort;
   if (typeof flags['base-url'] === 'string') overrides.baseUrl = flags['base-url'];
@@ -123,6 +220,11 @@ function buildConfigOverrides(flags) {
   if (typeof flags.sock === 'string') overrides.sockPath = flags.sock;
   if (flags['read-only']) overrides.readOnly = true;
   if (flags['allow-write']) overrides.allowWrite = true;
+  if (flags.context && flags['no-context']) {
+    throw new CliUsageError('Use only one of --context and --no-context.');
+  }
+  if (flags.context) overrides.context = true;
+  if (flags['no-context']) overrides.context = false;
   if (flags['accept-from'] === true) {
     throw new CliUsageError('Flag "--accept-from" requires a comma-separated list of handles.');
   }
@@ -132,6 +234,9 @@ function buildConfigOverrides(flags) {
   }
   if (flags['max-turns'] !== undefined) {
     overrides.maxTurns = parseStrictNumberFlag('max-turns', flags['max-turns'], { min: 1, integer: true });
+  }
+  if (flags['max-threads'] !== undefined) {
+    overrides.maxThreads = parseStrictNumberFlag('max-threads', flags['max-threads'], { min: 1, integer: true });
   }
   if (flags['max-tokens'] !== undefined) {
     overrides.maxTokens = parseStrictNumberFlag('max-tokens', flags['max-tokens'], { min: 64, integer: true });
@@ -150,17 +255,26 @@ function buildAgent(cfg, { stream = false, readOnly = cfg.readOnly } = {}) {
     maxTurns: cfg.maxTurns,
     maxTokens: cfg.maxTokens,
     maxBudgetUsd: cfg.maxBudgetUsd,
+    maxThreads: cfg.maxThreads,
     stream,
+    contextCwd: cfg.context ? cfg.cwd : null,
   });
 }
 
 async function runDoctor(flags) {
   const cfg = loadConfig(buildConfigOverrides(flags));
+  let sockPath = null;
   let daemonReachable = false;
+  let protocolVersion = null;
+  let protocolOk = false;
   let daemonError = null;
   try {
-    await callBrokerRpc('daemon.ping', {}, { sockPath: cfg.sockPath, timeoutMs: 3000 });
+    sockPath = resolveBrokerSockPath({ sockPath: cfg.sockPath });
+    const pong = await callBrokerRpc('daemon.ping', {}, { sockPath, timeoutMs: 3000 });
     daemonReachable = true;
+    protocolVersion = pong?.protocol_version ?? 0;
+    checkBrokerProtocol(pong);
+    protocolOk = true;
   } catch (err) {
     daemonError = err?.message || String(err);
   }
@@ -189,26 +303,56 @@ async function runDoctor(flags) {
     }
   }
 
+  // Sizes the context without running SessionStart hooks (they can change files); hook output is not counted.
+  const ctx = await buildContext({ cwd: cfg.cwd, model: cfg.model, runHooks: false });
+  const context = {
+    enabled: cfg.context,
+    trusted_folder: ctx.trustedFolder,
+    stable_bytes: ctx.stableBytes,
+    dynamic_bytes: ctx.dynamicBytes,
+    files: ctx.files.map((f) => f.path),
+    memory: ctx.memory?.path || null,
+    skills: ctx.skills.length,
+    session_start_hooks: ctx.hooks.length,
+    hooks_run: false,
+  };
+
+  // A .env in the workspace is not read (it could carry another project's key, base URL or write settings).
+  const cwdDotEnv = path.join(cfg.cwd, '.env');
+  const ignoredDotEnv = cwdDotEnv !== cfg.dotEnvPath && fs.existsSync(cwdDotEnv) ? cwdDotEnv : null;
+  const warnings = ignoredDotEnv
+    ? [`${ignoredDotEnv} is not read. claude-peer reads only ${cfg.dotEnvPath}: move claude-peer settings there.`]
+    : [];
+  const cardsWarning = cardsDirWarning(resolveCardsDir());
+  if (cardsWarning) warnings.push(cardsWarning);
+
   const report = {
-    ok: Boolean(cfg.apiKey) && daemonReachable && (!apiProbe || apiProbe.ok),
+    ok: Boolean(cfg.apiKey) && protocolOk && (!apiProbe || apiProbe.ok),
     node_version: process.version,
     cwd: cfg.cwd,
+    dotenv_path: cfg.dotEnvPath,
+    dotenv_found: fs.existsSync(cfg.dotEnvPath),
+    ignored_dotenv: ignoredDotEnv,
     model: cfg.model,
     effort: cfg.effort,
-    kanban_card: cfg.kanbanCard?.cardId || null,
     base_url: cfg.baseUrl,
     api_key_configured: Boolean(cfg.apiKey),
     key_source: cfg.keySource,
     key_isolated: cfg.isIsolatedKey,
-    sock_path: cfg.sockPath,
+    sock_path: sockPath,
+    sock_source: cfg.sockSource || 'pbridge daemon status --json',
     daemon_reachable: daemonReachable,
+    protocol_version: protocolVersion,
     daemon_error: daemonError,
     max_budget_usd: cfg.maxBudgetUsd,
     max_turns: cfg.maxTurns,
+    max_threads: cfg.maxThreads,
     read_only: cfg.readOnly,
     allow_write: cfg.allowWrite,
     accept_from: cfg.acceptFrom,
+    context,
     api_probe: apiProbe,
+    warnings,
   };
 
   if (flags.json) {
@@ -218,12 +362,15 @@ async function runDoctor(flags) {
       [
         `Node:         ${report.node_version}`,
         `Workspace:    ${report.cwd}`,
+        `Settings:     ${report.dotenv_path} (${report.dotenv_found ? 'found' : 'not found'})`,
         `Model:        ${report.model}`,
         `Base URL:     ${report.base_url}`,
         `API Key:      ${report.api_key_configured ? `OK (${report.key_source}, isolated=${report.key_isolated})` : 'MISSING (set CLAUDE_PEER_API_KEY)'}`,
-        `peer-bridge:  ${report.daemon_reachable ? `OK (${report.sock_path})` : `UNREACHABLE (${report.daemon_error})`}`,
-        `Guardrails:   budget=$${report.max_budget_usd}/task, max_turns=${report.max_turns}, read_only=${report.read_only} (tui/ask), allow_write=${report.allow_write} (serve)`,
+        `peer-bridge:  ${protocolOk ? `OK (${report.sock_path}, protocol ${report.protocol_version}, path from ${report.sock_source})` : `${daemonReachable ? 'INCOMPATIBLE' : 'UNREACHABLE'} (${report.daemon_error})`}`,
+        `Guardrails:   budget=$${report.max_budget_usd}/task, max_turns=${report.max_turns}, max_threads=${report.max_threads}, read_only=${report.read_only} (tui/ask), allow_write=${report.allow_write} (peer tasks)`,
         `Accept from:  ${formatAcceptFrom(report.accept_from)}`,
+        `Context:      ${context.enabled ? 'on' : 'off'} (${context.stable_bytes + context.dynamic_bytes} bytes without hook output: ${context.files.length} instruction files, memory=${context.memory ? 'yes' : 'no'}, ${context.skills} skills, ${context.session_start_hooks} SessionStart hooks not run, trusted folder=${context.trusted_folder ? 'yes' : 'no'})`,
+        ...warnings.map((w) => `Warning:      ${w}`),
         ...(apiProbe ? [`API Probe:    ${apiProbe.ok ? `OK ($${apiProbe.cost_usd.toFixed(6)})` : `FAILED (${apiProbe.error})`}`] : []),
       ].join('\n') + '\n',
     );
@@ -239,24 +386,12 @@ async function runAsk(positionals, flags) {
   }
   const cfg = loadConfig(buildConfigOverrides(flags));
   if (!cfg.apiKey) {
-    process.stderr.write('Error: Missing API key. Set CLAUDE_PEER_API_KEY in .env or environment.\n');
+    process.stderr.write('Error: Missing API key. Set CLAUDE_PEER_API_KEY in the environment or in ~/.config/claude-peer/.env.\n');
     return 1;
   }
-  const client = new AnthropicClient({ apiKey: cfg.apiKey, baseUrl: cfg.baseUrl });
-  const toolset = createToolset({ cwd: cfg.cwd, readOnly: cfg.readOnly });
-  const agent = new ClaudePeerAgent({
-    client,
-    model: cfg.model,
-    effort: cfg.effort,
-    toolset,
-    maxTurns: cfg.maxTurns,
-    maxTokens: cfg.maxTokens,
-    maxBudgetUsd: cfg.maxBudgetUsd,
-  });
+  const agent = buildAgent(cfg);
 
-  const res = await agent.runTurn(prompt, {
-    threadId: typeof flags.thread === 'string' ? flags.thread : 'default',
-  });
+  const res = await agent.runTurn(prompt);
 
   if (flags.json) {
     process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
@@ -267,6 +402,155 @@ async function runAsk(positionals, flags) {
     );
   }
   return res.isError ? 1 : 0;
+}
+
+function readStdin() {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    process.stdin.on('data', (chunk) => chunks.push(chunk));
+    process.stdin.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    process.stdin.on('error', reject);
+  });
+}
+
+// --between-turns of `card`: a JSON array of strings, at least one. null when the flag is not given.
+function parseBetweenTurns(raw) {
+  if (raw === undefined) return null;
+  let argv;
+  try {
+    argv = JSON.parse(String(raw));
+  } catch {
+    argv = null;
+  }
+  if (!Array.isArray(argv) || argv.length === 0 || argv.some((arg) => typeof arg !== 'string')) {
+    throw new CliUsageError('Flag "--between-turns" requires a JSON array of strings with at least one element, e.g. \'["uk","inbox","k50","--turn"]\'.');
+  }
+  return argv;
+}
+
+// The largest whole number of seconds whose milliseconds setTimeout takes: it fires at once for a
+// longer delay.
+const MAX_FLAG_SECONDS = 2147483;
+
+function parseSecondsFlag(flags, name, fallback) {
+  const raw = flags[name];
+  if (raw === undefined) return fallback;
+  const value = typeof raw === 'string' && /^[0-9]+$/.test(raw) ? Number(raw) : 0;
+  if (value < 1 || value > MAX_FLAG_SECONDS) {
+    throw new CliUsageError(`--${name} must be an integer from 1 to ${MAX_FLAG_SECONDS} seconds`);
+  }
+  return value;
+}
+
+async function runCard(flags) {
+  const name = typeof flags.name === 'string' ? flags.name.trim() : '';
+  if (!name) throw new CliUsageError('"card" requires --name <k_id>.');
+  const resume = typeof flags.resume === 'string' ? flags.resume.trim() : null;
+  if (flags.resume !== undefined && !resume) throw new CliUsageError('Flag "--resume" requires a session id.');
+  let prompt = '';
+  if (typeof flags['prompt-file'] === 'string') {
+    prompt = fs.readFileSync(flags['prompt-file'], 'utf8').trim();
+  } else if (flags['prompt-file'] !== undefined) {
+    throw new CliUsageError('Flag "--prompt-file" requires a path.');
+  }
+  if (!prompt && !resume) throw new CliUsageError('"card" requires --prompt-file <path> with a non-empty prompt.');
+  const betweenTurns = parseBetweenTurns(flags['between-turns']);
+  const idlePollSec = parseSecondsFlag(flags, 'idle-poll', IDLE_POLL_DEFAULT_SEC);
+  const idleTimeoutSec = parseSecondsFlag(flags, 'idle-timeout', IDLE_TIMEOUT_DEFAULT_SEC);
+  const betweenTurnsTimeoutSec = parseSecondsFlag(flags, 'between-turns-timeout', BETWEEN_TURNS_TIMEOUT_DEFAULT_SEC);
+
+  // Read here, so the caller may remove the file once this command returns.
+  let env = process.env;
+  const envFile = flags[ENV_JSON_FLAG];
+  if (typeof envFile === 'string') {
+    try {
+      env = applyEnvFile(env, readEnvFile(envFile));
+    } catch (err) {
+      throw new CliUsageError(`--${ENV_JSON_FLAG} ${err.message}`);
+    }
+  } else if (envFile !== undefined) {
+    throw new CliUsageError(`Flag "--${ENV_JSON_FLAG}" requires a path.`);
+  }
+
+  const overrides = buildConfigOverrides(flags);
+  if (overrides.maxBudgetUsd !== undefined) overrides.cardMaxBudgetUsd = overrides.maxBudgetUsd;
+  if (overrides.maxTurns !== undefined) overrides.cardMaxTurns = overrides.maxTurns;
+  const cfg = loadConfig({ ...overrides, env });
+  if (!cfg.apiKey) {
+    process.stderr.write('Error: Missing API key. Set CLAUDE_PEER_API_KEY in the environment or in ~/.config/claude-peer/.env.\n');
+    return 2;
+  }
+  const cardsWarning = cardsDirWarning(resolveCardsDir());
+  if (cardsWarning) process.stderr.write(`Warning: ${cardsWarning}\n`);
+  const launched = await launchCard({
+    entryPath: SELF_PATH,
+    name,
+    prompt: prompt || RESUME_DEFAULT_PROMPT,
+    cwd: cfg.cwd,
+    cfg,
+    resume,
+    apiKeyOverride: overrides.apiKey || null,
+    env,
+    betweenTurns,
+    idlePollSec,
+    idleTimeoutSec,
+    betweenTurnsTimeoutSec,
+  });
+  const { sessionId, shortId, statePath, transcriptPath } = launched;
+  process.stdout.write(
+    flags.json
+      ? `${JSON.stringify({ sessionId, shortId, statePath, transcriptPath })}\n`
+      : `${sessionId} ${shortId}\n`,
+  );
+  return 0;
+}
+
+// Internal: the detached process launchCard starts. The prompt arrives on stdin.
+async function runCardWorkerCommand(positionals) {
+  const sessionId = positionals[1];
+  if (!sessionId) throw new CliUsageError('"card-worker" requires a session id.');
+  const prompt = await readStdin();
+  const cfg = loadConfig({});
+  return runCardWorker({ sessionId, prompt, cfg });
+}
+
+async function runStop(positionals) {
+  const id = positionals[1];
+  if (!id) throw new CliUsageError('"stop" requires a card session id or short id.');
+  const { state, wasRunning } = await stopCard({ id });
+  process.stdout.write(
+    wasRunning
+      ? `stopped ${state.shortId} (${state.name})\n`
+      : `${state.shortId} (${state.name}) was not running: state ${state.state}\n`,
+  );
+  return 0;
+}
+
+function runCards(flags) {
+  const cards = listCards({ all: Boolean(flags.all) });
+  if (flags.json) {
+    process.stdout.write(`${JSON.stringify(cards, null, 2)}\n`);
+    return 0;
+  }
+  if (cards.length === 0) {
+    process.stdout.write(`No ${flags.all ? '' : 'running '}card sessions in ${resolveCardsDir()}.\n`);
+    return 0;
+  }
+  process.stdout.write(
+    formatTable(
+      ['SHORT_ID', 'NAME', 'STATE', 'EXIT', 'PID', 'COST', 'CWD'],
+      cards.map((c) => [
+        c.shortId,
+        c.name,
+        c.state,
+        c.exitReason || '-',
+        c.pid ?? '-',
+        `$${Number(c.costUsd || 0).toFixed(4)}`,
+        c.cwd,
+      ]),
+    ),
+  );
+  return 0;
 }
 
 function formatAcceptFrom(handles) {
@@ -283,7 +567,8 @@ async function runServe(flags) {
     throw new CliUsageError('"serve" accepts only one of --read-only and --allow-write.');
   }
   const cfg = loadConfig(buildConfigOverrides(flags));
-  // serve is read-only unless allowWrite is set (flag, CLAUDE_PEER_ALLOW_WRITE, or config.json allowWrite).
+  // serve's local user is read-only unless allowWrite is set (flag, CLAUDE_PEER_ALLOW_WRITE, or config.json allowWrite).
+  // Peer tasks are decided per task by PeerBridgeWorker (allowWrite and acceptFrom), not by this setting.
   const readOnly = cfg.readOnly || !cfg.allowWrite;
   if (!readOnly && cfg.acceptFrom.length === 0) {
     throw new CliUsageError(
@@ -291,9 +576,10 @@ async function runServe(flags) {
     );
   }
   if (!cfg.apiKey) {
-    process.stderr.write('Error: Missing API key. Set CLAUDE_PEER_API_KEY in .env or environment.\n');
+    process.stderr.write('Error: Missing API key. Set CLAUDE_PEER_API_KEY in the environment or in ~/.config/claude-peer/.env.\n');
     return 1;
   }
+  const sockPath = resolveBrokerSockPath({ sockPath: cfg.sockPath });
   const agent = buildAgent(cfg, { readOnly });
 
   let resolveExit;
@@ -303,7 +589,7 @@ async function runServe(flags) {
 
   const sessionHost = new SessionHost({ name, agent, cwd: cfg.cwd });
   await sessionHost.start();
-  const openCommand = `node '${SELF_PATH}' attach ${sessionHost.sessionId}`;
+  const openCommand = buildOpenCommand(sessionHost.sessionId);
 
   let shuttingDown = false;
   const stopAll = async (exitCode = 0) => {
@@ -327,11 +613,14 @@ async function runServe(flags) {
     agent,
     cwd: cfg.cwd,
     model: cfg.model,
-    sockPath: cfg.sockPath,
+    effort: cfg.effort,
+    baseUrl: cfg.baseUrl,
+    sockPath,
     origin: flags.origin === 'attached' ? 'attached' : 'spawned',
     sessionHost,
     openCommand,
     acceptFrom: cfg.acceptFrom,
+    allowWrite: cfg.allowWrite,
     onShutdown: (reason) => {
       process.stderr.write(`[claude-peer] shutdown (${reason})\n`);
       stopAll(0);
@@ -352,7 +641,7 @@ async function runServe(flags) {
   } else {
     process.stdout.write(
       `[claude-peer] online as ${reg.handle} (peer_id=${reg.peer_id}, session=${sessionHost.sessionId}, model=${cfg.model}, effort=${cfg.effort ?? 'default'}, cwd=${cfg.cwd}, read_only=${readOnly}, allow_write=${cfg.allowWrite}, accept_from=${formatAcceptFrom(cfg.acceptFrom)})\n` +
-        `[claude-peer] attach with: ${openCommand}\n`,
+        (openCommand ? `[claude-peer] attach with: ${openCommand}\n` : ''),
     );
   }
 
@@ -381,22 +670,31 @@ async function runTui(flags) {
   let worker = null;
   let clientConn = null;
   if (!flags['no-bridge']) {
-    const candidate = new PeerBridgeWorker({
-      name,
-      agent,
-      cwd: cfg.cwd,
-      model: cfg.model,
-      sockPath: cfg.sockPath,
-      origin: flags.origin === 'attached' ? 'attached' : 'spawned',
-      sessionHost,
-      openCommand: `node '${SELF_PATH}' attach ${sessionHost.sessionId}`,
-      acceptFrom: cfg.acceptFrom,
-    });
+    if (cfg.allowWrite && cfg.acceptFrom.length === 0) {
+      process.stderr.write(
+        '[claude-peer] allowWrite is set but acceptFrom is empty: every peer task stays read-only. Name the peers with --accept-from.\n',
+      );
+    }
+    let candidate = null;
     try {
+      candidate = new PeerBridgeWorker({
+        name,
+        agent,
+        cwd: cfg.cwd,
+        model: cfg.model,
+        effort: cfg.effort,
+        baseUrl: cfg.baseUrl,
+        sockPath: resolveBrokerSockPath({ sockPath: cfg.sockPath }),
+        origin: flags.origin === 'attached' ? 'attached' : 'spawned',
+        sessionHost,
+        openCommand: buildOpenCommand(sessionHost.sessionId),
+        acceptFrom: cfg.acceptFrom,
+        allowWrite: cfg.allowWrite,
+      });
       await candidate.start();
       worker = candidate;
     } catch (err) {
-      await candidate.stop({ skipBrokerClose: true }).catch(() => {});
+      await candidate?.stop({ skipBrokerClose: true }).catch(() => {});
       process.stderr.write(
         `[claude-peer] peer-bridge unavailable (${err?.message || err}); continuing in local-only mode.\n`,
       );
@@ -405,7 +703,7 @@ async function runTui(flags) {
 
   try {
     clientConn = await connectSessionClient({ sockPath: sessionHost.sockPath });
-    await runInteractiveTui({ clientConn, mode: 'tui' });
+    await runInteractiveTui({ clientConn });
   } finally {
     try {
       clientConn?.close();
@@ -421,7 +719,7 @@ async function runTui(flags) {
 async function runAttach(positionals) {
   const clientConn = await connectSessionClient({ target: positionals[1] || null });
   try {
-    await runInteractiveTui({ clientConn, mode: 'attach' });
+    await runInteractiveTui({ clientConn });
   } finally {
     try {
       clientConn.close();
@@ -460,7 +758,7 @@ function runSessions(flags) {
 async function runModels(flags) {
   const cfg = loadConfig(buildConfigOverrides(flags));
   if (!cfg.apiKey) {
-    process.stderr.write('Error: Missing API key. Set CLAUDE_PEER_API_KEY in .env or environment.\n');
+    process.stderr.write('Error: Missing API key. Set CLAUDE_PEER_API_KEY in the environment or in ~/.config/claude-peer/.env.\n');
     return 1;
   }
   const client = new AnthropicClient({ apiKey: cfg.apiKey, baseUrl: cfg.baseUrl, enableCaching: false, maxRetries: 0 });
@@ -474,7 +772,6 @@ async function runModels(flags) {
     const entry = {
       id,
       display_name: m.display_name || known?.label || id,
-      tier: known?.tier || null,
       alias: known?.alias || null,
       created_at: m.created_at || null,
       pricing: pricing ? { input: pricing.input, output: pricing.output } : null,
@@ -504,10 +801,10 @@ async function runModels(flags) {
     process.stdout.write('No models returned.\n');
     return 0;
   }
-  const headers = ['MODEL', 'ALIAS', 'TIER', 'IN $/MTok', 'OUT $/MTok'];
+  const headers = ['MODEL', 'ALIAS', 'IN $/MTok', 'OUT $/MTok'];
   if (flags.probe) headers.push('PROBE');
   const rows = models.map((m) => {
-    const row = [m.id, m.alias || '-', m.tier || '-', m.pricing ? m.pricing.input : '-', m.pricing ? m.pricing.output : '-'];
+    const row = [m.id, m.alias || '-', m.pricing ? m.pricing.input : '-', m.pricing ? m.pricing.output : '-'];
     if (flags.probe) row.push(m.probe.ok ? `OK ${m.probe.latency_ms}ms` : `FAIL: ${m.probe.error.slice(0, 60)}`);
     return row;
   });
@@ -518,6 +815,11 @@ async function runModels(flags) {
 async function main() {
   const { positionals, flags } = parseArgs(process.argv.slice(2));
   const cmd = positionals[0];
+  const unknown = Object.keys(flags).find((key) => !BOOLEAN_FLAGS.has(key) && !VALUE_FLAGS.has(key));
+  if (unknown !== undefined) {
+    process.stderr.write(`Error: Unknown option "--${unknown}". Run "claude-peer --help".\n`);
+    process.exit(2);
+  }
   if (flags.help || !cmd) {
     printHelp();
     process.exit(0);
@@ -532,6 +834,10 @@ async function main() {
     else if (cmd === 'attach') code = await runAttach(positionals);
     else if (cmd === 'sessions') code = runSessions(flags);
     else if (cmd === 'models') code = await runModels(flags);
+    else if (cmd === 'card') code = await runCard(flags);
+    else if (cmd === 'card-worker') code = await runCardWorkerCommand(positionals);
+    else if (cmd === 'stop') code = await runStop(positionals);
+    else if (cmd === 'cards') code = runCards(flags);
     else {
       process.stderr.write(`Unknown command "${cmd}". Run "claude-peer --help".\n`);
       code = 2;

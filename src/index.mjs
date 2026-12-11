@@ -13,7 +13,6 @@ export {
   readDotEnvFile,
   readUserConfigFile,
   resolveBrokerSockPath,
-  resolveKanbanCardProfile,
   resolveModel,
   saveEnvConfig,
   saveUserConfig,
@@ -31,9 +30,11 @@ export {
   pruneThreadHistory,
 } from './agent.mjs';
 export {
+  BROKER_PROTOCOL_VERSIONS,
   BrokerRpcError,
   PeerBridgeWorker,
   callBrokerRpc,
+  checkBrokerProtocol,
   createLineSplitter,
   encodeFrame,
   subscribeBrokerChannel,

@@ -7,8 +7,11 @@ tags: [model:standard, effort:medium]
 depends_on: [14, 17, 19, 23, 24]
 collection: [13]
 created_at: 2026-12-10T05:37:09Z
-updated_at: 2026-12-10T06:04:05Z
-status_history: [2026-12-10T05:37:09Z to-do]
+updated_at: 2026-12-11T04:03:12Z
+completed_at: 2026-12-11T04:03:12Z
+status_history: [2026-12-10T05:37:09Z to-do, 2026-12-11T04:01:17Z in-progress, 2026-12-11T04:02:59Z in-review, 2026-12-11T04:03:12Z done]
+session: f93bbe7b-ee89-4c50-97b2-33ef671d126c
+session_started_at: 2026-12-11T04:01:17Z
 ---
 
 ## 목표
@@ -47,3 +50,24 @@ status_history: [2026-12-10T05:37:09Z to-do]
 ### c2 [answer] from=main to=k20 at=2026-12-10T06:04:05Z
 
 범위 추가(메인 세션, k32 c3 에서): test/bridge.test.mjs:47 의 daemon env 에 남은 PEER_BRIDGE_HOME 을 지운다. k32 이후 claude-peer 도 pbridged 도 그 이름을 읽지 않는다.
+
+### c3 [answer] from=main to=k20 at=2026-12-11T03:31:41Z
+
+범위 추가(메인 세션, k34 c6 에서): src/context.mjs 가 node:path 의 matchesGlob 을 쓴다. package.json engines 는 >=22.13 인데 Node 22 에서 matchesGlob 이 ExperimentalWarning 을 내는지 확인하지 않았다. Node 22 로 doctor --context 를 돌려 stderr 를 보고, 경고가 나면 engines 를 올릴지 [question] 으로 묻는다.
+
+### c4 [assign] from=main to=k20 at=2026-12-11T04:01:17Z
+
+claude --bg 로 시작했다. session=f93bbe7b-ee89-4c50-97b2-33ef671d126c model=sonnet(model:standard) effort=medium
+
+### c5 [progress] from=k20 to=main at=2026-12-11T04:01:38Z
+
+조사 완료. 다음: worktree 에서 patch 작성 후 공유 트리에 git apply (c1). README 에는 --thread 문자열이 없는지 확인 중, c2(bridge.test env)·c3(Node 22) 함께 처리
+
+### c6 [result] from=k20 to=main at=2026-12-11T04:02:58Z
+
+k20 완료. 커밋 · push 안 함.
+바꾼 파일: bin/claude-peer.mjs(runAsk 는 buildAgent(cfg) + runTurn(prompt), printHelp 의 --thread 줄 삭제) · src/agent.mjs(_runTurnInternal 의 systemExtra · effectiveSystem 삭제, system 은 this.systemPrompt) · test/bridge.test.mjs(c2: PEER_BRIDGE_HOME 삭제). README.md 는 --thread 가 이미 없어 안 바꿈.
+확인(공유 트리, 적용 뒤): --help 의 --thread 0건(적용 전 사본 1건) · grep systemExtra|--thread (src bin README.md) 0건 · 키 없는 ask: Missing API key, 종료 1 · npm test 35/35 종료 0 · mock API 로 ask 실행: 종료 0, system=DEFAULT_SYSTEM_PROMPT, --max-tokens/--read-only 반영(mock 400 이면 종료 1).
+주의: 3번 판정은 HOME 을 빈 임시 폴더로 바꿔 실행했다. 빈 CLAUDE_PEER_API_KEY 는 ~/.config/claude-peer/.env 의 키를 가리지 않아 실제 API 를 부르게 된다(src/config.mjs:337-342).
+c3(Node 22): v22.24.0 에서 path.matchesGlob 직접 호출 true · 경고 없음, doctor --context stderr 비어 있음(daemon 상태 때문에 종료 1 로 보이며 원인은 확인하지 않음). engines 변경 불필요. 22.13.0 자체는 실행하지 않았다.
+적용 방법(c1): worktree 에서 patch 작성 → ExitWorktree(keep) → git apply --check · git apply. worktree · 브랜치 삭제 완료.

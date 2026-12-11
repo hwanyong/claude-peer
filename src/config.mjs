@@ -1,4 +1,4 @@
-import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,8 +15,6 @@ export function normalizeEffort(val) {
 
 export const MODEL_ALIASES = Object.freeze({
   fable: 'claude-fable-5-2',
-  top: 'claude-fable-5-2',
-  'model:top': 'claude-fable-5-2',
   'fable-5-2': 'claude-fable-5-2',
   'fable-5-1': 'claude-fable-5-1',
   'fable-5': 'claude-fable-5',
@@ -24,8 +22,6 @@ export const MODEL_ALIASES = Object.freeze({
   'mythos-5-1': 'claude-mythos-5-1',
   'mythos-5': 'claude-mythos-5',
   opus: 'claude-opus-5-5',
-  deep: 'claude-opus-5-5',
-  'model:deep': 'claude-opus-5-5',
   'opus-5-5': 'claude-opus-5-5',
   'opus-5': 'claude-opus-5',
   'opus-4-8': 'claude-opus-4-8',
@@ -33,33 +29,29 @@ export const MODEL_ALIASES = Object.freeze({
   'opus-4-6': 'claude-opus-4-6',
   'opus-4-5': 'claude-opus-4-5-20251101',
   sonnet: 'claude-sonnet-5-5',
-  standard: 'claude-sonnet-5-5',
-  'model:standard': 'claude-sonnet-5-5',
   'sonnet-5-5': 'claude-sonnet-5-5',
   'sonnet-5': 'claude-sonnet-5',
   'sonnet-4-6': 'claude-sonnet-4-6',
   haiku: 'claude-haiku-5-5',
-  fast: 'claude-haiku-5-5',
-  'model:fast': 'claude-haiku-5-5',
   'haiku-5-5': 'claude-haiku-5-5',
   'haiku-4-5': 'claude-haiku-4-5-20251001',
 });
 
 export const KNOWN_MODELS = Object.freeze([
-  { id: 'claude-fable-5-2', tier: 'top', alias: 'fable', label: 'Claude Fable 5.2' },
-  { id: 'claude-opus-5-5', tier: 'deep', alias: 'opus', label: 'Claude Opus 5.5' },
-  { id: 'claude-sonnet-5-5', tier: 'standard', alias: 'sonnet', label: 'Claude Sonnet 5.5' },
-  { id: 'claude-haiku-5-5', tier: 'fast', alias: 'haiku', label: 'Claude Haiku 5.5' },
-  { id: 'claude-fable-5-1', tier: 'top', alias: 'fable-5-1', label: 'Claude Fable 5.1' },
-  { id: 'claude-fable-5', tier: 'top', alias: 'fable-5', label: 'Claude Fable 5' },
-  { id: 'claude-opus-5', tier: 'deep', alias: 'opus-5', label: 'Claude Opus 5' },
-  { id: 'claude-opus-4-8', tier: 'deep', alias: 'opus-4-8', label: 'Claude Opus 4.8' },
-  { id: 'claude-opus-4-7', tier: 'deep', alias: 'opus-4-7', label: 'Claude Opus 4.7' },
-  { id: 'claude-opus-4-6', tier: 'deep', alias: 'opus-4-6', label: 'Claude Opus 4.6' },
-  { id: 'claude-opus-4-5-20251101', tier: 'deep', alias: 'opus-4-5', label: 'Claude Opus 4.5' },
-  { id: 'claude-sonnet-5', tier: 'standard', alias: 'sonnet-5', label: 'Claude Sonnet 5' },
-  { id: 'claude-sonnet-4-6', tier: 'standard', alias: 'sonnet-4-6', label: 'Claude Sonnet 4.6' },
-  { id: 'claude-haiku-4-5-20251001', tier: 'fast', alias: 'haiku-4-5', label: 'Claude Haiku 4.5' },
+  { id: 'claude-fable-5-2', alias: 'fable', label: 'Claude Fable 5.2' },
+  { id: 'claude-opus-5-5', alias: 'opus', label: 'Claude Opus 5.5' },
+  { id: 'claude-sonnet-5-5', alias: 'sonnet', label: 'Claude Sonnet 5.5' },
+  { id: 'claude-haiku-5-5', alias: 'haiku', label: 'Claude Haiku 5.5' },
+  { id: 'claude-fable-5-1', alias: 'fable-5-1', label: 'Claude Fable 5.1' },
+  { id: 'claude-fable-5', alias: 'fable-5', label: 'Claude Fable 5' },
+  { id: 'claude-opus-5', alias: 'opus-5', label: 'Claude Opus 5' },
+  { id: 'claude-opus-4-8', alias: 'opus-4-8', label: 'Claude Opus 4.8' },
+  { id: 'claude-opus-4-7', alias: 'opus-4-7', label: 'Claude Opus 4.7' },
+  { id: 'claude-opus-4-6', alias: 'opus-4-6', label: 'Claude Opus 4.6' },
+  { id: 'claude-opus-4-5-20251101', alias: 'opus-4-5', label: 'Claude Opus 4.5' },
+  { id: 'claude-sonnet-5', alias: 'sonnet-5', label: 'Claude Sonnet 5' },
+  { id: 'claude-sonnet-4-6', alias: 'sonnet-4-6', label: 'Claude Sonnet 4.6' },
+  { id: 'claude-haiku-4-5-20251001', alias: 'haiku-4-5', label: 'Claude Haiku 4.5' },
 ]);
 
 // Official Anthropic API pricing (USD per 1,000,000 tokens; 5-min ephemeral cache write)
@@ -97,15 +89,24 @@ export const MODEL_PRICING = Object.freeze({
 
 export const DEFAULT_PRICING = MODEL_PRICING['claude-sonnet-5-5'];
 
-export function resolveModel(modelInput) {
+function expandModelAlias(modelInput) {
   const raw = String(modelInput || '').trim();
   if (!raw) return MODEL_ALIASES.sonnet;
-  const lower = raw.toLowerCase();
-  return MODEL_ALIASES[lower] || raw;
+  return MODEL_ALIASES[raw.toLowerCase()] || raw;
+}
+
+// A name that is not an alias is passed on as a model ID. Model IDs carry a hyphen or a digit, so a
+// bare word is rejected here instead of failing at the API.
+export function resolveModel(modelInput) {
+  const model = expandModelAlias(modelInput);
+  if (!/[-0-9]/.test(model)) {
+    throw new Error(`Unknown model "${model}". Use an alias (fable, opus, sonnet, haiku) or a full model ID.`);
+  }
+  return model;
 }
 
 export function getModelPricing(modelInput) {
-  const resolved = resolveModel(modelInput);
+  const resolved = expandModelAlias(modelInput);
   if (MODEL_PRICING[resolved]) return MODEL_PRICING[resolved];
   const lower = resolved.toLowerCase();
   if (lower.includes('fable') || lower.includes('mythos')) return MODEL_PRICING['claude-fable-5-2'];
@@ -137,83 +138,6 @@ export function calculateUsageCostUsd(model, usage = {}) {
   return Number.isFinite(usd) ? usd : 0;
 }
 
-export function resolveKanbanCardProfile(cwd, cardId) {
-  const match = /^k?(\d+)$/i.exec(String(cardId || '').trim());
-  if (!match) return null;
-  const num = match[1];
-  const root = path.resolve(cwd || process.cwd());
-  const kanbanDir = path.join(root, 'kanban');
-  if (!fs.existsSync(kanbanDir)) return null;
-
-  let cardFile = null;
-  const scanDir = (dir) => {
-    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-      const full = path.join(dir, ent.name);
-      if (ent.isDirectory()) {
-        scanDir(full);
-        if (cardFile) return;
-      } else if (ent.isFile() && new RegExp(`-k${num}-.*\\.md$`, 'i').test(ent.name)) {
-        cardFile = full;
-        return;
-      }
-    }
-  };
-  try {
-    scanDir(kanbanDir);
-  } catch {
-    return null;
-  }
-  if (!cardFile) return null;
-
-  const content = fs.readFileSync(cardFile, 'utf8');
-  const fmMatch = /^---\r?\n([\s\S]*?)\r?\n---/.exec(content);
-  if (!fmMatch) return null;
-  const fm = fmMatch[1];
-  const titleMatch = /^title:\s*(.+)$/m.exec(fm);
-  const tagsMatch = /^tags:\s*\[([^\]]*)\]/m.exec(fm);
-  const tags = tagsMatch
-    ? tagsMatch[1]
-        .split(',')
-        .map((t) => t.trim().replace(/^['"]|['"]$/g, ''))
-        .filter(Boolean)
-    : [];
-
-  let profiles = null;
-  const profilesPath = path.join(root, '.uhd-kanban', 'profiles.json');
-  try {
-    if (fs.existsSync(profilesPath)) {
-      profiles = JSON.parse(fs.readFileSync(profilesPath, 'utf8'));
-    }
-  } catch {
-    profiles = null;
-  }
-
-  let profile = null;
-  let effort = null;
-  for (const tag of tags) {
-    if (tag.startsWith('model:')) profile = tag.slice(6).trim();
-    else if (tag.startsWith('effort:')) effort = normalizeEffort(tag.slice(7).trim());
-  }
-
-  let model = null;
-  if (profile) {
-    const entry = profiles?.models?.[profile];
-    // A listed profile with neither agent nor cli (e.g. "user") picks no model.
-    const mapped = entry ? entry.agent || entry.cli : profile;
-    if (mapped) model = resolveModel(mapped);
-  }
-
-  return {
-    cardId: `k${num}`,
-    cardPath: cardFile,
-    title: titleMatch ? titleMatch[1].trim() : null,
-    profile,
-    model,
-    effort,
-    tags,
-  };
-}
-
 export function parseDotEnv(content) {
   const result = {};
   if (!content || typeof content !== 'string') return result;
@@ -239,9 +163,20 @@ export function parseDotEnv(content) {
   return result;
 }
 
-export function readDotEnvFile(cwd = process.cwd()) {
+// User settings live in one folder: config.json and .env side by side.
+// CLAUDE_PEER_CONFIG moves both; the working directory never supplies settings.
+export function userConfigPath(configPath = null, env = process.env) {
+  return path.resolve(
+    configPath || env?.CLAUDE_PEER_CONFIG || path.join(os.homedir(), '.config', 'claude-peer', 'config.json'),
+  );
+}
+
+export function userDotEnvPath(configPath = null, env = process.env) {
+  return path.join(path.dirname(userConfigPath(configPath, env)), '.env');
+}
+
+export function readDotEnvFile(envPath = userDotEnvPath()) {
   try {
-    const envPath = path.join(path.resolve(cwd), '.env');
     if (!fs.existsSync(envPath)) return {};
     return parseDotEnv(fs.readFileSync(envPath, 'utf8'));
   } catch {
@@ -250,10 +185,7 @@ export function readDotEnvFile(cwd = process.cwd()) {
 }
 
 export function readUserConfigFile(configPath = null, env = process.env) {
-  const target =
-    configPath ||
-    env.CLAUDE_PEER_CONFIG ||
-    path.join(os.homedir(), '.config', 'claude-peer', 'config.json');
+  const target = userConfigPath(configPath, env);
   try {
     if (!fs.existsSync(target)) return {};
     const parsed = JSON.parse(fs.readFileSync(target, 'utf8'));
@@ -263,28 +195,41 @@ export function readUserConfigFile(configPath = null, env = process.env) {
   }
 }
 
-// Same rule as peer-bridge getConfig(): PBRIDGE_HOME is the only environment variable.
-export function resolveBrokerSockPath({
-  sockPath = null,
-  homeDir = null,
-  env = process.env,
-  platform = process.platform,
-} = {}) {
+// An explicit socket path (--sock, config.json sockPath) wins. Otherwise peer-bridge is asked for it:
+// where the broker listens is peer-bridge's rule, read only through its CLI.
+export function resolveBrokerSockPath({ sockPath = null, env = process.env } = {}) {
   if (sockPath) return String(sockPath);
-  // peer-bridge hashes an explicit win32 home as given, without path.resolve.
-  const resolvedHome =
-    platform === 'win32' && homeDir
-      ? String(homeDir)
-      : path.resolve(homeDir || env.PBRIDGE_HOME || path.join(os.homedir(), '.peer-bridge'));
-  if (platform === 'win32') {
-    const hash = crypto
-      .createHash('sha1')
-      .update(resolvedHome.toLowerCase())
-      .digest('hex')
-      .slice(0, 12);
-    return `\\\\.\\pipe\\peer-bridge-${hash}`;
+  const hint = 'Pass --sock <path> or set sockPath in config.json.';
+  const command = 'pbridge daemon status --json';
+  let stdout;
+  let failure = null;
+  try {
+    stdout = execFileSync('pbridge', ['daemon', 'status', '--json'], {
+      env,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 10_000,
+    });
+  } catch (err) {
+    if (err.code === 'ENOENT') {
+      throw new Error(`Cannot find the broker socket: "pbridge" is not on PATH. ${hint}`);
+    }
+    // pbridge exits 1 for a stopped broker and still prints the JSON, so stdout decides.
+    stdout = err.stdout;
+    failure = String(err.stderr || '').trim().split('\n')[0] || err.message;
   }
-  return path.join(resolvedHome, 'broker.sock');
+  let status = null;
+  try {
+    status = JSON.parse(stdout);
+  } catch {
+    throw new Error(
+      `Cannot find the broker socket: "${command}" did not print JSON${failure ? ` (${failure})` : ''}. ${hint}`,
+    );
+  }
+  if (typeof status?.sock_path !== 'string' || !status.sock_path) {
+    throw new Error(`Cannot find the broker socket: "${command}" printed no sock_path. ${hint}`);
+  }
+  return status.sock_path;
 }
 
 function parsePositiveNumber(val, fallback) {
@@ -309,10 +254,14 @@ export function parseHandleList(val) {
   return [...new Set(items.map((h) => String(h).trim()).filter(Boolean))];
 }
 
+// Limits of one card session (claude-peer card) when no setting is given (user decision 2026-12-09: $1 a card).
+export const CARD_DEFAULTS = Object.freeze({ maxBudgetUsd: 1, maxTurns: 100 });
+
 export function loadConfig(overrides = {}) {
   const env = overrides.env || process.env;
   const cwd = path.resolve(overrides.cwd || process.cwd());
-  const dotEnv = overrides.dotEnv ?? readDotEnvFile(cwd);
+  const dotEnvPath = userDotEnvPath(overrides.configPath || null, env);
+  const dotEnv = overrides.dotEnv ?? readDotEnvFile(dotEnvPath);
   const userCfg = overrides.userConfig ?? readUserConfigFile(overrides.configPath || null, env);
 
   let apiKey = '';
@@ -327,7 +276,7 @@ export function loadConfig(overrides = {}) {
     keySource = 'CLAUDE_PEER_API_KEY';
   } else if (dotEnv.CLAUDE_PEER_API_KEY) {
     apiKey = String(dotEnv.CLAUDE_PEER_API_KEY).trim();
-    keySource = '.env (CLAUDE_PEER_API_KEY)';
+    keySource = 'user .env (CLAUDE_PEER_API_KEY)';
   } else if (userCfg.apiKey) {
     apiKey = String(userCfg.apiKey).trim();
     keySource = 'config.json';
@@ -337,7 +286,7 @@ export function loadConfig(overrides = {}) {
     isIsolatedKey = false;
   } else if (dotEnv.ANTHROPIC_API_KEY) {
     apiKey = String(dotEnv.ANTHROPIC_API_KEY).trim();
-    keySource = '.env (ANTHROPIC_API_KEY fallback)';
+    keySource = 'user .env (ANTHROPIC_API_KEY fallback)';
     isIsolatedKey = false;
   }
 
@@ -351,11 +300,8 @@ export function loadConfig(overrides = {}) {
       'https://api.anthropic.com',
   ).trim();
 
-  const kanbanInfo = overrides.kanbanCard ? resolveKanbanCardProfile(cwd, overrides.kanbanCard) : null;
-
   const model = resolveModel(
     overrides.model ||
-      kanbanInfo?.model ||
       env.CLAUDE_PEER_MODEL ||
       dotEnv.CLAUDE_PEER_MODEL ||
       userCfg.model ||
@@ -365,11 +311,10 @@ export function loadConfig(overrides = {}) {
   const effort = normalizeEffort(
     overrides.effort !== undefined
       ? overrides.effort
-      : kanbanInfo?.effort ??
-          env.CLAUDE_PEER_EFFORT ??
-          dotEnv.CLAUDE_PEER_EFFORT ??
-          userCfg.effort ??
-          null,
+      : env.CLAUDE_PEER_EFFORT ??
+        dotEnv.CLAUDE_PEER_EFFORT ??
+        userCfg.effort ??
+        null,
   );
 
   const maxBudgetUsd = parsePositiveNumber(
@@ -393,6 +338,42 @@ export function loadConfig(overrides = {}) {
     ),
   );
 
+  const maxThreads = Math.max(
+    1,
+    Math.floor(
+      parsePositiveNumber(
+        overrides.maxThreads ??
+          env.CLAUDE_PEER_MAX_THREADS ??
+          dotEnv.CLAUDE_PEER_MAX_THREADS ??
+          userCfg.maxThreads,
+        32,
+      ),
+    ),
+  );
+
+  // Card mode (claude-peer card) has its own limits: a kanban card is a whole task, and the
+  // per-task limits above are sized for ask and peer tasks.
+  const cardMaxBudgetUsd = parsePositiveNumber(
+    overrides.cardMaxBudgetUsd ??
+      env.CLAUDE_PEER_CARD_MAX_BUDGET_USD ??
+      dotEnv.CLAUDE_PEER_CARD_MAX_BUDGET_USD ??
+      userCfg.cardMaxBudgetUsd,
+    CARD_DEFAULTS.maxBudgetUsd,
+  );
+
+  const cardMaxTurns = Math.max(
+    1,
+    Math.floor(
+      parsePositiveNumber(
+        overrides.cardMaxTurns ??
+          env.CLAUDE_PEER_CARD_MAX_TURNS ??
+          dotEnv.CLAUDE_PEER_CARD_MAX_TURNS ??
+          userCfg.cardMaxTurns,
+        CARD_DEFAULTS.maxTurns,
+      ),
+    ),
+  );
+
   const maxTokens = Math.max(
     64,
     Math.floor(
@@ -406,12 +387,10 @@ export function loadConfig(overrides = {}) {
     ),
   );
 
-  const sockPath = resolveBrokerSockPath({
-    sockPath: overrides.sockPath || userCfg.sockPath || null,
-    homeDir: overrides.peerBridgeHome || null,
-    env,
-    platform: overrides.platform || process.platform,
-  });
+  // Only an explicit path is set here: ask, card and models need no broker, so loadConfig does not run
+  // pbridge. Commands that connect pass this to resolveBrokerSockPath().
+  const sockPath = overrides.sockPath || userCfg.sockPath || null;
+  const sockSource = overrides.sockPath ? '--sock' : userCfg.sockPath ? 'config.json' : null;
 
   return {
     apiKey,
@@ -420,14 +399,24 @@ export function loadConfig(overrides = {}) {
     baseUrl,
     model,
     effort,
-    kanbanCard: kanbanInfo,
     maxBudgetUsd,
     maxTurns,
+    maxThreads,
+    cardMaxBudgetUsd,
+    cardMaxTurns,
     maxTokens,
     cwd,
+    dotEnvPath,
     sockPath,
+    sockSource,
     readOnly: Boolean(overrides.readOnly ?? userCfg.readOnly ?? false),
-    // serve only: write tools stay off unless allowWrite is set (tui/ask use readOnly).
+    // Convention context (src/context.mjs): off by default for ask, serve and tui.
+    context: parseBooleanSetting(
+      overrides.context ?? env.CLAUDE_PEER_CONTEXT ?? dotEnv.CLAUDE_PEER_CONTEXT ?? userCfg.context,
+      false,
+    ),
+    // Peer tasks (serve, tui) get write tools only with allowWrite and a sender in acceptFrom;
+    // serve's local user is also read-only without allowWrite. tui/ask local-user writes follow readOnly.
     allowWrite: parseBooleanSetting(
       overrides.allowWrite ??
         env.CLAUDE_PEER_ALLOW_WRITE ??
@@ -469,8 +458,7 @@ function formatEnvValue(val) {
   return `"${escaped}"`;
 }
 
-export function saveEnvConfig(cwd = process.cwd(), patch = {}) {
-  const envPath = path.join(path.resolve(cwd), '.env');
+export function saveEnvConfig(patch = {}, envPath = userDotEnvPath()) {
   const updates = new Map();
   for (const [field, envKey] of Object.entries(ENV_PATCH_KEYS)) {
     const v = patch?.[field] ?? patch?.[envKey];
@@ -497,7 +485,7 @@ export function saveEnvConfig(cwd = process.cwd(), patch = {}) {
   for (const [k, v] of updates) {
     if (!done.has(k)) out.push(`${k}=${formatEnvValue(v)}`);
   }
-  fs.mkdirSync(path.dirname(envPath), { recursive: true });
+  makeUserConfigDir(path.dirname(envPath));
   fs.writeFileSync(envPath, out.join(eol) + eol, { encoding: 'utf8', mode: 0o600 });
   try {
     fs.chmodSync(envPath, 0o600);
@@ -507,23 +495,23 @@ export function saveEnvConfig(cwd = process.cwd(), patch = {}) {
   return envPath;
 }
 
-export function saveUserConfig(patch = {}, configPath = null, env = process.env) {
-  const target =
-    configPath ||
-    env?.CLAUDE_PEER_CONFIG ||
-    path.join(os.homedir(), '.config', 'claude-peer', 'config.json');
-  const merged = { ...readUserConfigFile(target, env) };
-  for (const [k, v] of Object.entries(patch || {})) {
-    if (v === undefined) continue;
-    merged[k] = v;
-  }
-  const dir = path.dirname(target);
+function makeUserConfigDir(dir) {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   try {
     fs.chmodSync(dir, 0o700);
   } catch {
     // best effort
   }
+}
+
+export function saveUserConfig(patch = {}, configPath = null, env = process.env) {
+  const target = userConfigPath(configPath, env);
+  const merged = { ...readUserConfigFile(target, env) };
+  for (const [k, v] of Object.entries(patch || {})) {
+    if (v === undefined) continue;
+    merged[k] = v;
+  }
+  makeUserConfigDir(path.dirname(target));
   fs.writeFileSync(target, `${JSON.stringify(merged, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
   try {
     fs.chmodSync(target, 0o600);

@@ -11,8 +11,8 @@ export const SETTINGS_FIELDS = Object.freeze([
   { key: 'maxTurns', label: 'Max turns', kind: 'number' },
   { key: 'maxTokens', label: 'Max tokens', kind: 'number' },
   { key: 'applySession', label: 'Apply to session', kind: 'action' },
-  { key: 'saveDotenv', label: 'Apply + save to .env', kind: 'action' },
-  { key: 'saveUser', label: 'Apply + save to user config', kind: 'action' },
+  { key: 'saveDotenv', label: 'Apply + save to user .env', kind: 'action' },
+  { key: 'saveUser', label: 'Apply + save to user config.json', kind: 'action' },
 ]);
 const PERSIST = { applySession: 'none', saveDotenv: 'dotenv', saveUser: 'user' };
 const ESC = '\x1b[';
@@ -167,7 +167,7 @@ function buildPatch(state) {
   } return patch;
 }
 
-export async function runInteractiveTui({ clientConn, mode = 'tui', stdin = process.stdin, stdout = process.stdout, onExit = null } = {}) {
+export async function runInteractiveTui({ clientConn, stdin = process.stdin, stdout = process.stdout, onExit = null } = {}) {
   if (!clientConn) throw new Error('clientConn is required');
   const st = createTuiState(await clientConn.request('session.snapshot'));
   let done = false, resolveDone; const finished = new Promise((r) => (resolveDone = r));
@@ -227,7 +227,7 @@ export async function runInteractiveTui({ clientConn, mode = 'tui', stdin = proc
   };
   const submit = async (line) => {
     const p = parseSlashCommand(line);
-    if (!p) { st.scrollOffset = 0; status(' running…'); await call('session.prompt', { prompt: line, threadId: mode }); return status(''); }
+    if (!p) { st.scrollOffset = 0; status(' running…'); await call('session.prompt', { prompt: line }); return status(''); }
     switch (p.cmd) {
       case 'quit': return exit();
       case 'settings': st.settingsOpen = true; st.draftSettings = draftFrom(st.settings); return draw();

@@ -1,5 +1,7 @@
+import { randomUUID } from 'node:crypto';
 import { CostTracker } from './anthropic.mjs';
 import { maskApiKey, normalizeEffort, resolveModel } from './config.mjs';
+import { buildContext } from './context.mjs';
 
 export const DEFAULT_SYSTEM_PROMPT = [
   'You are claude-peer, a concise, token-efficient engineering agent.',
@@ -41,6 +43,46 @@ function closeSkippedToolUses(messages, toolUses, reason, closingText) {
   messages.push({ role: 'assistant', content: closingText });
 }
 
+// The convention context goes in front of the first user message of the request, not into the
+// stored history, so it stays first after pruning. Block 0 (stable) carries the cache breakpoint;
+// block 1 (date, git status) follows it.
+function withThreadContext(messages, ctx) {
+  if (!ctx || messages.length === 0 || messages[0].role !== 'user') return { messages, contextBreakpoint: null };
+  const first = messages[0];
+  const rest = typeof first.content === 'string' ? [{ type: 'text', text: first.content }] : first.content;
+  return {
+    messages: [
+      {
+        ...first,
+        content: [{ type: 'text', text: ctx.stable }, { type: 'text', text: ctx.dynamic }, ...rest],
+      },
+      ...messages.slice(1),
+    ],
+    contextBreakpoint: { messageIndex: 0, blockIndex: 0 },
+  };
+}
+
+// A history read back from a transcript (card --resume) can end where the process was stopped:
+// on an assistant tool_use without its tool_result, or on a user message with no reply. Closes
+// that turn so the next user prompt makes a valid request. Returns a new array.
+export function closeInterruptedHistory(messages) {
+  const out = Array.isArray(messages)
+    ? messages.filter((m) => m && (m.role === 'user' || m.role === 'assistant'))
+    : [];
+  const last = out[out.length - 1];
+  if (!last) return out;
+  const pending =
+    last.role === 'assistant' && Array.isArray(last.content)
+      ? last.content.filter((b) => b && b.type === 'tool_use')
+      : [];
+  if (pending.length > 0) {
+    closeSkippedToolUses(out, pending, 'Skipped: the session was stopped before this tool ran.', 'Interrupted.');
+  } else if (last.role === 'user') {
+    out.push({ role: 'assistant', content: 'Interrupted.' });
+  }
+  return out;
+}
+
 // History is left byte-identical up to the cap so the next task hits the prompt cache.
 // Over the cap it is cut to about half, so the cache breaks once per cap, not on every task.
 export function pruneThreadHistory(messages, maxMessages = 24) {
@@ -80,7 +122,12 @@ export class ClaudePeerAgent {
     maxTokens = 16384,
     maxBudgetUsd = 0.5,
     maxHistoryMessages = 24,
+    pruneHistory = true,
+    maxThreads = 32,
     stream = false,
+    contextCwd = null,
+    sessionId = null,
+    onMessage = null,
   } = {}) {
     if (!client) throw new Error('ClaudePeerAgent requires an AnthropicClient instance');
     if (!toolset) throw new Error('ClaudePeerAgent requires a toolset');
@@ -93,7 +140,22 @@ export class ClaudePeerAgent {
     this.maxTokens = Math.max(64, Number(maxTokens || 16384));
     this.maxBudgetUsd = Math.max(0, Number(maxBudgetUsd ?? 0.5));
     this.maxHistoryMessages = Math.max(4, Number(maxHistoryMessages || 24));
+    // false keeps every message of a thread (card mode: the transcript and --resume need the whole task).
+    this.pruneHistory = pruneHistory !== false;
+    // Thread histories kept in memory; past this the least recently used thread is dropped.
+    const threadCap = Math.floor(Number(maxThreads ?? 32));
+    this.maxThreads = Number.isFinite(threadCap) ? Math.max(1, threadCap) : 32;
     this.stream = Boolean(stream);
+    // When set, each thread starts with the convention context read from this folder (src/context.mjs).
+    this.contextCwd = contextCwd || null;
+    // The session id given to SessionStart hooks and Skill (${CLAUDE_SESSION_ID}); a new UUID per thread when unset.
+    this.sessionId = sessionId || null;
+    // Called with { threadId, message, stopReason } for each message a task adds to a thread, in order
+    // (card mode writes them to the transcript). stopReason is the API stop_reason of an assistant
+    // message the API returned, null for other messages. Not an event: SessionHost relays and logs
+    // every event, and whole messages do not belong there.
+    this.onMessage = typeof onMessage === 'function' ? onMessage : null;
+    this.threadContexts = new Map();
     this._listeners = new Set();
     this.threads = new Map();
     this.costTracker = new CostTracker();
@@ -196,17 +258,75 @@ export class ClaudePeerAgent {
     return settings;
   }
 
+  // Starts a thread from an earlier history (card --resume). The history must end on a closed turn
+  // (closeInterruptedHistory).
+  loadThread(threadId, messages) {
+    this._setThread(threadId, Array.isArray(messages) ? [...messages] : []);
+  }
+
+  _storeThread(threadId, messages) {
+    this._setThread(threadId, this.pruneHistory ? pruneThreadHistory(messages, this.maxHistoryMessages) : messages);
+  }
+
+  // The only writer of this.threads. Map order is use order (oldest first): the key moves to the
+  // end, then threads past maxThreads are dropped from the front with their convention context.
+  _setThread(threadId, messages) {
+    this.threads.delete(threadId);
+    this.threads.set(threadId, messages);
+    while (this.threads.size > this.maxThreads) {
+      const oldest = this.threads.keys().next().value;
+      this.threads.delete(oldest);
+      this.threadContexts.delete(oldest);
+    }
+  }
+
+  // Reading a thread counts as a use.
+  _readThread(threadId) {
+    const history = this.threads.get(threadId);
+    if (!history) return [];
+    this._setThread(threadId, history);
+    return history;
+  }
+
   _enqueue(fn) {
     const next = this._queue.then(fn, fn);
     this._queue = next.catch(() => {});
     return next;
   }
 
+  // Built once per thread and reused, so the cached prefix stays byte-identical across tasks.
+  // { prompt, tools }: prompt is the context block (null when empty); tools is the thread's
+  // convention tools object (Skill, read-only folders, `paths` rules, PreToolUse hooks).
+  async _threadContext(threadId, model) {
+    if (!this.contextCwd) return null;
+    if (this.threadContexts.has(threadId)) return this.threadContexts.get(threadId);
+    const built = await buildContext({ cwd: this.contextCwd, sessionId: this.sessionId || randomUUID(), model });
+    const ctx = {
+      prompt: built.stable ? { stable: built.stable, dynamic: built.dynamic } : null,
+      tools: built.tools,
+    };
+    this.threadContexts.set(threadId, ctx);
+    this._emit('context.loaded', {
+      threadId,
+      stableBytes: built.stableBytes,
+      dynamicBytes: built.dynamicBytes,
+      files: built.files.length,
+      skills: built.skills.length,
+      hooks: built.hooks.length,
+    });
+    return ctx;
+  }
+
   runTurn(userText, options = {}) {
     return this._enqueue(() => this._runTurnInternal(userText, options));
   }
 
-  async _runTurnInternal(userText, { threadId = 'default', systemExtra = '', model = null, effort = undefined } = {}) {
+  // readOnly: true runs this task read-only whatever the toolset's (local user's) setting is; it cannot widen that setting.
+  async _runTurnInternal(
+    userText,
+    { threadId = 'default', model = null, effort = undefined, readOnly = false } = {},
+  ) {
+    const taskReadOnly = readOnly === true;
     const prompt = String(userText ?? '').trim();
     if (!prompt) {
       return {
@@ -220,17 +340,26 @@ export class ClaudePeerAgent {
       };
     }
 
-    const baseHistory = this.threads.get(threadId) || [];
+    const baseHistory = this._readThread(threadId);
     const workingMessages = [...baseHistory, { role: 'user', content: prompt }];
-    const effectiveSystem = systemExtra
-      ? `${this.systemPrompt}\n\n${String(systemExtra).trim()}`
-      : this.systemPrompt;
+
+    const threadContext = await this._threadContext(threadId, model ? resolveModel(model) : this.model);
 
     const turnTracker = new CostTracker();
     let finalText = '';
     let lastStopReason = 'end_turn';
+    const stopReasons = new WeakMap();
+    let appended = baseHistory.length;
+    const flushAppended = () => {
+      if (!this.onMessage) return;
+      for (; appended < workingMessages.length; appended++) {
+        const message = workingMessages[appended];
+        this.onMessage({ threadId, message, stopReason: stopReasons.get(message) ?? null });
+      }
+    };
     this._emit('turn.start', { threadId, prompt });
     const endTurn = (result) => {
+      flushAppended();
       this._emit('turn.end', { threadId, ...result });
       return result;
     };
@@ -240,7 +369,7 @@ export class ClaudePeerAgent {
         if (this.maxBudgetUsd > 0 && turnTracker.totalCostUsd >= this.maxBudgetUsd) {
           const msg = `Stopped: task budget limit ($${this.maxBudgetUsd.toFixed(4)}) exceeded (spent $${turnTracker.totalCostUsd.toFixed(4)}).`;
           workingMessages.push({ role: 'assistant', content: msg });
-          this.threads.set(threadId, pruneThreadHistory(workingMessages, this.maxHistoryMessages));
+          this._storeThread(threadId, workingMessages);
           return endTurn({
             text: finalText ? `${finalText}\n\n${msg}` : msg,
             turns: turn - 1,
@@ -252,14 +381,19 @@ export class ClaudePeerAgent {
           });
         }
 
+        flushAppended();
+
         const activeModel = model ? resolveModel(model) : this.model;
         const activeEffort = effort !== undefined ? normalizeEffort(effort) : this.effort;
-        const tools = this.toolset.getDefinitions ? this.toolset.getDefinitions() : this.toolset.definitions;
+        const conventions = threadContext?.tools ?? null;
+        const tools = this.toolset.getDefinitions({ readOnly: taskReadOnly, conventions });
+        const prepared = withThreadContext(workingMessages, threadContext?.prompt ?? null);
         const reqOpts = {
           model: activeModel,
           effort: activeEffort,
-          system: effectiveSystem,
-          messages: workingMessages,
+          system: this.systemPrompt,
+          messages: prepared.messages,
+          contextBreakpoint: prepared.contextBreakpoint,
           tools,
           maxTokens: this.maxTokens,
         };
@@ -276,7 +410,10 @@ export class ClaudePeerAgent {
         turnTracker.record(activeModel, res.usage);
         this.costTracker.record(activeModel, res.usage);
 
-        workingMessages.push({ role: 'assistant', content });
+        const assistantEntry = { role: 'assistant', content };
+        stopReasons.set(assistantEntry, lastStopReason);
+        workingMessages.push(assistantEntry);
+        flushAppended();
         const textChunk = extractTextFromContent(content);
         if (textChunk) finalText = textChunk;
 
@@ -292,7 +429,7 @@ export class ClaudePeerAgent {
               closeSkippedToolUses(workingMessages, toolUses, 'Skipped: response truncated at max_tokens.', warn);
             }
           }
-          this.threads.set(threadId, pruneThreadHistory(workingMessages, this.maxHistoryMessages));
+          this._storeThread(threadId, workingMessages);
           return endTurn({
             text: outText,
             turns: turn,
@@ -308,7 +445,7 @@ export class ClaudePeerAgent {
         if (this.maxBudgetUsd > 0 && turnTracker.totalCostUsd >= this.maxBudgetUsd) {
           const msg = `Stopped: task budget limit ($${this.maxBudgetUsd.toFixed(4)}) exceeded (spent $${turnTracker.totalCostUsd.toFixed(4)}).`;
           closeSkippedToolUses(workingMessages, toolUses, 'Skipped: task budget limit reached.', msg);
-          this.threads.set(threadId, pruneThreadHistory(workingMessages, this.maxHistoryMessages));
+          this._storeThread(threadId, workingMessages);
           return endTurn({
             text: finalText ? `${finalText}\n\n${msg}` : msg,
             turns: turn,
@@ -323,7 +460,11 @@ export class ClaudePeerAgent {
         const toolResults = [];
         for (const tu of toolUses) {
           this._emit('tool.start', { threadId, turn, id: tu.id, name: tu.name, input: tu.input });
-          const result = await this.toolset.execute(tu.name, tu.input);
+          const result = await this.toolset.execute(tu.name, tu.input, {
+            readOnly: taskReadOnly,
+            conventions,
+            toolUseId: tu.id,
+          });
           this._emit('tool.end', {
             threadId,
             turn,
@@ -344,7 +485,7 @@ export class ClaudePeerAgent {
 
       const maxTurnMsg = `Stopped: reached max_turns limit (${this.maxTurns}).`;
       workingMessages.push({ role: 'assistant', content: maxTurnMsg });
-      this.threads.set(threadId, pruneThreadHistory(workingMessages, this.maxHistoryMessages));
+      this._storeThread(threadId, workingMessages);
       return endTurn({
         text: finalText ? `${finalText}\n\n${maxTurnMsg}` : maxTurnMsg,
         turns: this.maxTurns,
@@ -355,6 +496,8 @@ export class ClaudePeerAgent {
         totalCostUsd: this.totalCostUsd,
       });
     } catch (err) {
+      // A thread whose first task failed has no history to evict it by, so its context goes here.
+      if (!this.threads.has(threadId)) this.threadContexts.delete(threadId);
       endTurn({
         error: err?.message || String(err),
         isError: true,

@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { after, before, describe, it } from 'node:test';
 
 import {
@@ -11,11 +13,28 @@ import {
   ClaudePeerAgent,
   PeerBridgeWorker,
   callBrokerRpc,
+  createLineSplitter,
   createToolset,
+  encodeFrame,
   resolveBrokerSockPath,
 } from '../src/index.mjs';
 
-const PBRIDGED_BIN = '/Users/uhd/LOCAL/01-01_Projects/peer-bridge/bin/pbridged.mjs';
+// peer-bridge is a separate program: PBRIDGED_BIN, or the `pbridged` executable on PATH.
+function findPbridged() {
+  if (process.env.PBRIDGED_BIN) return process.env.PBRIDGED_BIN;
+  for (const dir of (process.env.PATH || '').split(path.delimiter).filter(Boolean)) {
+    const candidate = path.join(dir, 'pbridged');
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      return candidate;
+    } catch {
+      // not in this PATH entry
+    }
+  }
+  return null;
+}
+
+const PBRIDGED_BIN = findPbridged();
 
 async function waitForDaemon(sockPath, timeoutMs = 5000) {
   const deadline = Date.now() + timeoutMs;
@@ -30,7 +49,7 @@ async function waitForDaemon(sockPath, timeoutMs = 5000) {
   throw new Error(`Timed out waiting for pbridged at ${sockPath}`);
 }
 
-describe('bridge.mjs — real pbridged integration (register, send, task delegate, cross-review, shutdown)', () => {
+describe('bridge.mjs — real pbridged integration (register, send, task delegate, cross-review, shutdown)', { skip: !PBRIDGED_BIN && 'pbridged not found on PATH' }, () => {
   let tmpHome;
   let wsDir;
   let sockPath;
@@ -41,10 +60,10 @@ describe('bridge.mjs — real pbridged integration (register, send, task delegat
   before(async () => {
     tmpHome = fs.mkdtempSync(path.join('/tmp', 'cp-pb-'));
     wsDir = fs.mkdtempSync(path.join('/tmp', 'cp-ws-'));
-    sockPath = resolveBrokerSockPath({ homeDir: tmpHome });
+    sockPath = resolveBrokerSockPath({ env: { ...process.env, PBRIDGE_HOME: tmpHome } });
 
-    daemonProc = spawn(process.execPath, [PBRIDGED_BIN], {
-      env: { ...process.env, PBRIDGE_HOME: tmpHome, PEER_BRIDGE_HOME: tmpHome },
+    daemonProc = spawn(PBRIDGED_BIN, [], {
+      env: { ...process.env, PBRIDGE_HOME: tmpHome },
       stdio: ['ignore', 'ignore', 'pipe'],
     });
     await waitForDaemon(sockPath);
@@ -146,9 +165,25 @@ describe('bridge.mjs — real pbridged integration (register, send, task delegat
       cwd: wsDir,
       sockPath,
     });
+    // Peer tasks get write tools only with allowWrite and a sender named in acceptFrom;
+    // coder (empty acceptFrom) runs every peer task read-only.
+    const writerAgent = new ClaudePeerAgent({
+      client,
+      model: 'haiku',
+      toolset: createToolset({ cwd: wsDir }),
+    });
+    const writer = new PeerBridgeWorker({
+      name: 'writer',
+      agent: writerAgent,
+      cwd: wsDir,
+      sockPath,
+      allowWrite: true,
+      acceptFrom: ['cli:user'],
+    });
 
     const regCoder = await coder.start();
     const regReviewer = await reviewer.start();
+    await writer.start();
     assert.equal(regCoder.handle, 'custom:coder');
     assert.equal(regReviewer.handle, 'custom:reviewer');
 
@@ -198,7 +233,7 @@ describe('bridge.mjs — real pbridged integration (register, send, task delegat
       const taskRes = await callBrokerRpc(
         'task.create',
         {
-          to: 'custom:coder',
+          to: 'custom:writer',
           cwd: wsDir,
           prompt: 'Please create out.txt with artifact-ok',
           expected_artifacts: ['out.txt'],
@@ -242,6 +277,55 @@ describe('bridge.mjs — real pbridged integration (register, send, task delegat
     } finally {
       await coder.stop({ skipBrokerClose: true });
       await reviewer.stop();
+      await writer.stop();
     }
   });
+});
+
+const CLI_PATH = fileURLToPath(new URL('../bin/claude-peer.mjs', import.meta.url));
+
+describe('bridge.mjs — broker protocol check (stand-in broker)', () => {
+  for (const [label, extra, spoken] of [
+    ['has no protocol_version', {}, 0],
+    ['speaks protocol 2', { protocol_version: 2 }, 2],
+  ]) {
+    it(`serve exits 1 without registering when the broker ${label}`, async () => {
+      const dir = fs.mkdtempSync('/tmp/cp-pv-'); // short path: unix socket length limit
+      const sockPath = path.join(dir, 'broker.sock');
+      const methods = [];
+      const broker = net.createServer((socket) => {
+        socket.on('error', () => {});
+        socket.on('data', createLineSplitter((line) => {
+          const req = JSON.parse(line);
+          methods.push(req.method);
+          socket.write(encodeFrame({ jsonrpc: '2.0', id: req.id, result: { pong: true, pid: 4242, ...extra } }));
+        }));
+      });
+      let child = null;
+      try {
+        await new Promise((resolve) => broker.listen(sockPath, resolve));
+        child = spawn(process.execPath, [CLI_PATH, 'serve', '--name', 'pv', '--sock', sockPath, '--cwd', dir], {
+          env: {
+            ...process.env,
+            CLAUDE_PEER_API_KEY: 'sk-test',
+            CLAUDE_PEER_CONFIG: path.join(dir, 'config.json'),
+            CLAUDE_PEER_SESSION_DIR: path.join(dir, 's'),
+          },
+          stdio: ['ignore', 'ignore', 'pipe'],
+          timeout: 10_000,
+        });
+        let stderr = '';
+        child.stderr.on('data', (c) => (stderr += c));
+        const code = await new Promise((resolve) => child.once('close', resolve));
+        assert.equal(code, 1, stderr);
+        assert.ok(stderr.includes(`pbridged (pid 4242) speaks protocol ${spoken}, this client speaks 1.`), stderr);
+        assert.ok(stderr.includes('pbridge daemon stop && pbridge daemon start'), stderr);
+        assert.deepEqual(methods, ['daemon.ping']);
+      } finally {
+        child?.kill('SIGKILL');
+        await new Promise((resolve) => broker.close(resolve));
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }
 });

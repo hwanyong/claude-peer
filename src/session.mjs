@@ -28,7 +28,6 @@ export class SessionHost {
     cwd = process.cwd(),
     sessionDir = resolveSessionDir(),
     maxRecentEvents = 200,
-    onConfigChanged = null,
   } = {}) {
     if (!agent) throw new Error('SessionHost requires an "agent"');
     this.sessionId = sessionId;
@@ -37,7 +36,6 @@ export class SessionHost {
     this.cwd = cwd;
     this.sessionDir = sessionDir;
     this.maxRecentEvents = Math.max(1, Number(maxRecentEvents) || 200);
-    this.onConfigChanged = typeof onConfigChanged === 'function' ? onConfigChanged : null;
 
     this.sockPath = path.join(sessionDir, `${sessionId}.sock`);
     this.metaPath = path.join(sessionDir, `${sessionId}.json`);
@@ -218,9 +216,8 @@ export class SessionHost {
           if (rawPatch[k] !== undefined) safePatch[k] = rawPatch[k];
         }
         this.agent.updateSettings(safePatch);
-        if (persist === 'dotenv') saveEnvConfig(this.cwd, safePatch);
+        if (persist === 'dotenv') saveEnvConfig(safePatch);
         else if (persist === 'user') saveUserConfig(safePatch);
-        await this.onConfigChanged?.(this.agent.getSettings());
         return { settings: this.agent.getSettings(), persisted: persist };
       }
       case 'session.models': {
