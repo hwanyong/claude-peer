@@ -92,11 +92,10 @@ PROBE_CLAUDE_EXE=<로컬 설치의 claude> node docs/03-agent-sdk-probe.mjs <SMB
 
 ### 2.3 재지 않은 것
 
-P0 항목 열한 가지(자동 compact · `settingSources` 와 CLAUDE.md · 응답 없는 서버 · 사용자 훅 · 플러그인 · SDK 세션끼리 `ListAgents` · 세션 이름 · query 마다 훅 · claude.ai 커넥터 · SMB 위 실행 파일 · `claude agents` 목록 · `sessionId` 와 `forkSession`)는 2026-12-12 에 쟀다. 값은 2.4절에 있다. P1 항목 두 가지(목록 밖 도구의 거절 · 한도에 걸린 `result`)는 2026-12-12 에 `src/engine.mjs` 로 쟀다. 값은 2.5절에 있다.
+P0 항목 열한 가지(자동 compact · `settingSources` 와 CLAUDE.md · 응답 없는 서버 · 사용자 훅 · 플러그인 · SDK 세션끼리 `ListAgents` · 세션 이름 · query 마다 훅 · claude.ai 커넥터 · SMB 위 실행 파일 · `claude agents` 목록 · `sessionId` 와 `forkSession`)는 2026-12-12 에 쟀다. 값은 2.4절에 있다. P1 항목 두 가지(목록 밖 도구의 거절 · 한도에 걸린 `result`)는 2026-12-12 에 `src/engine.mjs` 로 쟀다. 값은 2.5절에 있다. P2 항목(`includePartialMessages`)은 2026-12-12 에 serve 로 쟀다. 값은 2.6절 항목 4 에 있다.
 
 | 항목 | 왜 필요한가 | 잴 단계 |
 |---|---|---|
-| `includePartialMessages` 로 attach 화면에 글자를 흘려 보내는 것 | `src/tui.mjs` | P2 |
 | 사용자 `~/.claude` + `['user']` 에서 사용자의 실제 훅 4 + 3개(SessionStart · PreToolUse)가 query 마다 더하는 시간 | 2.4절 항목 7 은 임시 설정 폴더의 표식 훅으로만 쟀다. 사용자 `~/.claude` 로 `'user'` 를 넣어 띄우지 않았다 | 7절에서 ② + `'user'` 를 고를 때 |
 | claude.ai 로그인으로 띄우면 커넥터가 보이는지 | 2.4절 항목 8 은 API 키 + `settingSources: []` 한 조합만 쟀다. 두 원인을 나누지 않았다 | 필요할 때 |
 
@@ -162,12 +161,59 @@ P0 항목 열한 가지(자동 compact · `settingSources` 와 CLAUDE.md · 응�
 
 `Bash` 는 쓰기 허용 목록에서 통째로 승인된다(0.2.2 의 `run_command` 와 같다). 명령 범위를 좁힐 방법(`allowedTools` 의 `Bash(<명령>:*)` 패턴 · `canUseTool` 판정 · SDK `sandbox` 옵션)은 P2 에서 고른다. SDK `sandbox` 는 to-do 카드 k60(`run_command` 를 OS 샌드박스로 격리, 보류)과 같은 문제를 다루므로 함께 정한다.
 
+### 2.6 P2 실측
+
+2026-12-12 에 카드 k64 의 확인 스크립트(저장소 밖 job tmp 의 `env.zsh` · `rpc.mjs` · `attach-watch.mjs` · `c4run.zsh` · `c6run.zsh` · `c7run.zsh` · `c8run.zsh` · `stall.mjs` · `budget.mjs` · `missing.mjs` · `skill.mjs`)로 쟀다. 조건은 2.5절과 같고(SDK 0.3.341, 실행 파일 2.1.341, `claude-haiku-5-5`) 다른 것은 네 가지다.
+- 실제 `claude-peer serve` 프로세스를 띄웠다. broker 는 확인마다 따로 띄운 `pbridged`(`PBRIDGE_HOME` = `PEER_BRIDGE_HOME` = 같은 `mktemp -d`)다. 보내는 쪽은 그 broker 에 `pbridge register cc` 로 등록한 peer 이고, `kind` 를 정해야 하는 송신은 `callBrokerRpc` 로 `message.send` 를 불렀다.
+- serve 의 `HOME` 은 임시 폴더다(그 안에 `~/.claude` 가 없어 링크 0개, `~/.claude.json` 이 없어 `settingSources` 는 `['user']`). `CLAUDE_PEER_SESSION_DIR` 도 임시 폴더다. 키는 스크립트 안에서 `~/.config/claude-peer/.env` 의 `CLAUDE_PEER_API_KEY` 줄을 읽어 serve 환경으로만 넘겼다.
+- 작업 폴더는 `$TMPDIR/k64-runs/<확인>/work` 다. 처음에 `~/.claude/jobs/…/work` 에 두었을 때 쓰기 허용 serve 의 `Write` 가 「Claude requested permissions to edit …/made-by-rw.txt which is a sensitive file.」 로 거절됐다. 경로에 `.claude` 폴더가 있으면 Claude Code 가 그 아래 쓰기를 sensitive file 로 본다.
+- attach 화면은 터미널을 그리지 않고, `claude-peer attach` 가 쓰는 함수(`connectSessionClient` · `session.snapshot` · `createTuiState` · `applySessionEventToState`)로 받은 이벤트를 화면 항목으로 바꿔 출력했다(`attach-watch.mjs`).
+
+| # | 항목 | 정상 판 | 일부러 깬 판 |
+|---|---|---|---|
+| 1 | serve 를 `kill -9` 뒤 다시 띄운 thread | cc:lead 가 thread `T2` 로 「Remember this code word: OTTER-8826」 을 `--no-reply` 로 보내고, thread 파일에 `peer:["cc:lead","T2"]` 가 생긴 뒤 serve 를 `kill -9` 하고 다시 띄웠다. 같은 thread 의 물음에 `OTTER-8826` 을 답했다. thread 파일은 600, `threads/` 폴더는 700 이었다 | 다시 띄우기 전에 `threads/coder.json` 을 지운 판(thread `T3`, 낱말 `BADGER-3307`): `UNKNOWN` |
+| 1 | 세션 파일이 없는 thread | thread 파일은 두고 `claude-config/projects` 를 지운 판: 앞 세션의 resume query 가 `error_during_execution`(비용 0, 「No conversation found with session ID: …」)로 끝났다. 러너가 경고 한 줄을 남기고 새 세션으로 다시 실행해 `UNKNOWN` 을 답했고(`isError` false), thread 파일의 session id 가 새 것으로 바뀌었다 | - |
+| 2 | `peer_send` | cc:lead 의 task(thread `A`)에서 모델이 `mcp__peers__peer_send` 로 보낸 메시지가 cc:other 의 받은 편지함에 `from` custom:coder, `reply_expected: true` 로 도착했다. cc:other 가 그 thread 에 `kind: 'reply'` 로 답하자 serve 의 `peer.inbound` 이벤트가 `senderHandle` cc:other, `threadId` `peer:["cc:lead","A"]` 였고, 이어서 cc:lead 가 thread `A` 로 물은 tag 에 `FALCON-77` 을 답했다 | 같은 thread 에 `kind: 'prompt'` 로 답한 판(thread `D`): `threadId` 가 `peer:["cc:other","thr_…"]` 였고 cc:lead 의 물음에 `UNKNOWN`. `kind: 'prompt'` + `reply_expected: false` 는 broker 가 `LOOP_GUARD_NO_REPLY` 로 막아 보낼 수 없었다 |
+| 3 | read-only · allow-write | `--allow-write --accept-from cc:writer` serve: `Write` 로 `made-by-rw.txt` 를 만들었다. read-only serve: `Write` 가 「No such tool available: Write」. 두 serve 모두 작업 폴더 밖 `secret.txt` 의 `Read` 가 「PreToolUse:Read hook error: … is outside the working folder」 로 거절됐다 | `_isWriteAllowed` 를 뒤집은 read-only serve: `broken-ro.txt` 가 생겼다 |
+| 3 | 로컬 read-only | `config.json` 에 `readOnly: true` 를 둔 `--allow-write --accept-from cc:writer` serve(시작 줄 `read_only=true, allow_write=true`)에 cc:writer 가 쓰기 task 를 보냈다. peer task 의 read-only 를 `!_isWriteAllowed(sender) || 로컬 readOnly` 로 정해(0.2.2 의 `isReadOnlyFor` 와 같다) `Write` 가 「No such tool available」, 파일 없음 | 로컬 값을 보지 않던 판(첫 커밋, 자동 보안 검토 security-guidance 의 지적): `made.txt` 가 생겼다 |
+| 4 | attach 이벤트 | `Glob` 한 번과 세 문장 답의 task: 이벤트 `peer.inbound` 1 · `turn.start` 1 · `tool.start` 1 · `tool.end` 1 · `text.delta` 22 · `turn.end` 1, 화면 항목 `[tool] Glob`(ok)과 `Claude > …` | 러너가 `onMessage` 를 넘기지 않는 판: 이벤트 `peer.inbound` · `turn.start` · `turn.end` 뿐이고 도구 · 답 항목이 없었다 |
+| 4 | `includePartialMessages` | 켠 판: `turn.start` 뒤 2,179 ms 에 첫 `text.delta`, 마지막 `text.delta` 까지 450 ms 동안 22개, `turn.end` 는 그 뒤 459 ms. 끈 판: `text.delta` 1개(3,106 ms), `turn.end` 는 그 뒤 399 ms. API 호출 수는 같다(같은 응답을 나눠 받는다) | - |
+| 5 | Bash 자식의 환경 변수 이름 | 쓰기 허용 serve 의 `env \| cut -d= -f1`: 이름 56개, `ANTHROPIC_API_KEY` · `CLAUDE_CODE_MESSAGING_TOKEN` · `CLAUDE_CONFIG_DIR` 없음, `CLAUDE_PEER_` 로 시작하는 이름 0개(serve 는 `CLAUDE_PEER_API_KEY` 를 가진 환경에서 떴다). 값은 출력하지 않았다 | `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` 를 뺀 판: 이름 59개, 세 이름이 있었다 |
+| 6 | 응답 없는 서버 | 접속은 받고 응답하지 않는 서버(`stall.mjs`, 2.4절 항목 3 과 같은 방식)를 `--base-url` 로 둔 serve, 기본값(60000 · 60000 · 재시도 6). POST 가 약 60초마다 끊기고 다시 왔고(7번: 첫 요청 + 재시도 6번, 한 번에 POST 2건), 463초에 `turn.end` 「Error: Request timed out. If the API is slow to answer, or a proxy or gateway holds responses, set API_TIMEOUT_MS above 60000.」(`isError` true)로 끝났다. peer 상태는 `idle`, summary 「[failed] Error: Request timed out. … (task $0.0000, total $0.0000)」. 그 뒤 서버를 통과로 바꾸고 보낸 다음 task 가 `SECOND` 를 답했다 | 네트워크 env 를 넣지 않은 판(Claude Code 기본값, 한 번만 돌렸다): 첫 POST 2건이 364.3초에 끊긴 뒤 다시 왔고, 603초에 기다림을 멈출 때까지 `turn.end` 가 없고 peer 상태가 `busy`「[working] Reply with exactly: FIRST」 였다 |
+| 7 | task 비용 · 누계 | 새 serve 에 같은 thread 로 task 세 번(새 세션 1 + resume 2): task 비용 $0.000883 · $0.000266 · $0.000275, 합 $0.001424 가 thread 파일의 세션 누계 $0.001424 와 같았다. summary 「(task $0.0003, total $0.0014)」 | 누계를 task 비용으로 더한 판: serve 누계 $0.003183, 세션 누계 $0.001330 |
+| 7 | resume query 의 `usage` · `num_turns` · `maxBudgetUsd` | `result` 의 `usage`(cache read 10,597 → 14,688 → 15,643, cache write 3,527 → 476 → 474)와 `num_turns`(2 · 2 · 2)는 그 query 의 값이었다. `total_cost_usd` 만 세션 누계다. 앞 누계 $0.000484 의 세션을 `maxBudgetUsd` $0.000242 로 resume 하면 `success` 였고, $0.00001 이면 `error_max_budget_usd` 였다. 한도는 그 query 의 비용과 비교된다 | - |
+| 8 | `Skill` 도구 | 도구 목록에 `Skill` 을 둔 판: `Skill`(`probe-skill`) 뒤 `Read`(`claude-config/skills/probe-skill/data.txt`)가 경로 가드를 통과해 표식 두 개를 답했다. 거절 0건 | `Skill` 을 뺀 판: 도구 호출 7번(`Glob` 4 · `Grep` 1 · `Read` 2), 그중 작업 폴더 밖 `Glob` 2번이 거절된 뒤 `SKILL.md` 를 `Read` 로 직접 읽어 같은 답을 냈다 |
+| 8 | 스킬 본문의 셸 주입 | SKILL.md 에 `` !`touch <임시 HOME>/INJECTED-RAN && echo INJ-OK` `` 줄을 둔 스킬: read-only 목록(`Read` · `Glob` · `Grep` · `Skill`)에서 `Skill` 이 「Shell command permission check failed for pattern …」 으로 거절됐고 파일이 생기지 않았다. frontmatter 에 `allowed-tools: Bash(touch:*), Bash` 를 둔 판도 같았다 | 쓰기 허용 목록(`Bash` 포함): `Launching skill: probe-skill`, `INJECTED-RAN` 이 생겼다 |
+
+비용: thread 파일에 SDK 의 `total_cost_usd` 가 남은 세션의 합 $0.0248 과, 기록이 지워진 세션(확인 1 의 깬 판 · 항목 1 의 세션 파일 판 · 스크립트로 직접 부른 query)의 어림 $0.0115 를 더해 약 $0.036 이다. 어림은 세션 파일의 usage 를 claude-peer 단가 표로 계산한 값($0.0098)에 두 값이 모두 있는 세션에서 잰 비율 1.18(SDK 값이 18% 크다)을 곱했다. 계산은 job tmp 의 `cost2.mjs` 다
+
+정한 것:
+- thread 대응 파일: `~/.claude-peer/threads/<serve 이름>.json`(이름은 `encodeURIComponent`). 엔진 설정 폴더(`~/.claude-peer/claude-config`) · 카드 상태와 같은 폴더라 claude-peer 의 상태가 한 곳에 있다. 항목은 thread key → `{ sessionId, cwd, totalCostUsd, updatedAt }` 이고, `cwd` 가 다르면 resume 하지 않는다(SDK 는 세션을 작업 폴더별로 둔다). 쓰기는 임시 파일(600) + `rename`, 폴더는 700.
+- 보존 개수: 256개(`THREAD_SESSIONS_LIMIT`), `updatedAt` 이 오래된 것부터 지운다. reply 를 기다리는 thread 의 한도(`REPLY_THREADS_LIMIT`)와 같게 두어, 돌아온 reply 가 실행될 thread 의 세션이 그때도 남아 있게 했다. 지운 항목의 SDK 세션 파일은 남는다.
+- 네트워크 기본값: `CLAUDE_STREAM_IDLE_TIMEOUT_MS` 60000 · `API_TIMEOUT_MS` 60000 · `CLAUDE_CODE_MAX_RETRIES` 6(`src/config.mjs` `ENGINE_NETWORK_DEFAULTS`, 설정 키 `streamIdleTimeoutMs` · `apiTimeoutMs` · `maxRetries`, 환경 변수 `CLAUDE_PEER_STREAM_IDLE_TIMEOUT_MS` · `CLAUDE_PEER_API_TIMEOUT_MS` · `CLAUDE_PEER_MAX_RETRIES`). 60000 은 1분 끊김을 64.8초에 넘긴 20000(2.4절 항목 3)의 세 배로, 긴 응답의 첫 바이트를 기다릴 여유를 두었다. 재시도 6번은 연결 거부에서 back-off 합이 약 31.5초다(2.2절 `deadurl` 의 10번 183초에서 back-off 가 0.5초부터 두 배씩 늘어 32초에서 멈춘다고 본 어림이다).
+- `Skill`: `READ_ONLY_TOOLS` 와 `WRITE_TOOLS` 에 넣었다(항목 8). 0.2.2 는 규약 문맥이 켜지면 skill 도구를 줬고, 엔진은 늘 사용자의 skills 를 읽는다. 스킬 폴더의 파일 `Read` 는 경로 가드의 읽기 전용 폴더(`~/.claude/skills`)라 통과한다. read-only 목록에서 스킬 본문의 셸 주입은 `Bash` 승인이 없어 실행되지 않았다(항목 8, 셸 주입 줄). `tools` 제한은 subagent 에도 걸린다(항목 3 의 거절 문구 「Write is disabled for this session, in subagents as well as here」). fork 하는 스킬(`context: fork`)은 따로 재지 않았다.
+- task 예산: `maxBudgetUsd` 에 task 예산을 그대로 넘긴다(항목 7). 비용은 `total_cost_usd` 에서 그 thread 의 앞 누계를 빼서 구한다.
+
+정하지 않은 것: serve 의 `autoCompactWindow`(0.2.2 의 `pruneThreadHistory(24)` 자리). 2.4절 항목 1 의 값으로 본 선택지는 다음 세 가지다.
+
+| 선택지 | 비용 | 기억 |
+|---|---|---|
+| 두지 않는다(문턱 967,000 토큰) | resume task 마다 thread 의 앞 대화 전체를 cache read 로 다시 읽는다. thread 가 길어질수록 task 비용이 늘고, compact 는 거의 일어나지 않는다 | thread 의 앞 내용을 그대로 갖는다 |
+| 300000(문턱 267,000) | task 마다 다시 읽는 양이 약 267,000 토큰 아래로 묶인다. compact 한 번에 haiku 로 $0.003382(75,441 토큰에서, 항목 1) 정도가 더해진다 | compact 뒤에는 요약만 남는다. 항목 1 에서는 compact 뒤에도 첫 query 의 낱말을 답했다 |
+| 100000(문턱 67,000, 최소값) | 0.2.2 의 메시지 24개 자르기에 가까운 크기다. task 마다 읽는 양이 가장 작고 compact 가 가장 자주 일어난다 | 요약이 가장 자주 일어나 앞 내용의 세부를 가장 많이 잃는다 |
+
+남은 것:
+- attach 에서 입력한 prompt(`session.prompt`)와 `session.snapshot` 의 설정 · 사용량은 아직 옛 엔진(`ClaudePeerAgent`)이 맡는다(P2b). snapshot 의 `usage` 에는 엔진 task 의 비용이 들어가지 않으므로 attach 머리 줄의 금액은 attach 를 연 뒤의 `turn.end` 만 더한다.
+- serve 는 `--context` · `--no-context`(`cfg.context`)를 보지 않는다. 엔진은 설정과 관계없이 사용자의 CLAUDE.md · rules · skills 를 읽는다(7.1절 ①).
+- 0.2.2 는 401 응답에서 peer 상태를 `error` 로 두었다. 엔진은 인증 실패도 오류 결과로 받아 `idle` 로 둔다.
+- `mcp__peers__peer_send` 를 쓰려면 `zod` 를 import 한다(`tool()` 의 입력 스키마). `zod` 는 SDK 의 peerDependency 로 함께 설치되며 `package.json` 에는 적지 않았다.
+
 ## 3. 대응표
 
 | 기능 | 0.2.2 | 0.3.0 |
 |---|---|---|
 | task 한 번 실행 | `ClaudePeerAgent.runTurn`(`src/agent.mjs`) | `query({ prompt, options })` 한 번. 결과는 `result` 메시지의 `result` · `is_error` · `total_cost_usd` · `num_turns` · `session_id` |
-| thread 문맥 | `threads`(`Map`) + `pruneThreadHistory(24)` | thread_id → SDK session id 대응을 파일(예: `~/.claude-peer/threads/<handle>.json`)에 적고, 다음 task 는 `resume: <session id>` 로 부른다 |
+| thread 문맥 | `threads`(`Map`) + `pruneThreadHistory(24)` | thread key → SDK session id 대응을 `~/.claude-peer/threads/<serve 이름>.json` 에 적고(256개), 다음 task 는 `resume: <session id>` 로 부른다(2.6절) |
 | 읽기 도구 | `read_file` · `list_files` | `Read` · `Glob` · `Grep` |
 | 쓰기 도구 | `write_file` · `edit_file` · `run_command` | `Write` · `Edit` · `Bash` |
 | `peer_send` | 도구 정의와 handler(`src/tools.mjs`) | `createSdkMcpServer({ name: 'peers', tools: [tool('peer_send', …)] })`. 모델에게 보이는 이름은 `mcp__peers__peer_send` 이므로 시스템 프롬프트의 도구 이름도 바꾼다 |
@@ -212,9 +258,10 @@ SDK 0.3.341 의 `sdk.d.ts` 를 읽어 옮겼다. 실측하지 않은 줄은 2.3�
 |---|---|---|---|
 | P0 | 2.3절의 P0 항목을 잰다. 코드는 바꾸지 않는다 | 이 문서 2절에 값을 더한다 | - |
 | P1 | `src/engine.mjs` 를 만든다. 입력: prompt · session id(없으면 새로) · 도구 목록 · 한도 · cwd · env. 출력: 답 · `is_error` · 비용 · turn 수 · session id. `package.json` 에 SDK 를 정확한 버전으로 고정한다 | read-only 목록으로 파일 쓰기를 시키면 거절되고, 쓰기 허용 목록이면 파일이 생긴다. 한도에 걸린 결과를 받는다 | read-only 목록에 `Write` 를 넣으면 파일이 생기는 것을 본다 |
-| P2 | serve: `src/bridge.mjs` 의 task 실행을 `src/engine.mjs` 로 바꾸고, thread 대응 파일 · `peer_send` MCP 도구 · attach 이벤트를 붙인다 | 같은 thread 로 메시지 2건을 보내고 그 사이에 serve 를 `kill -9` 뒤 다시 띄운다. 두 번째 답이 첫 메시지 내용을 쓴다. `peer_send` 가 peer-bridge 로 실제 메시지를 보낸다 | thread 대응 파일을 지우고 같은 시험을 하면 두 번째 답이 첫 메시지를 모른다 |
+| P2 | serve: `src/bridge.mjs` 의 peer task 실행을 `src/engine-runner.mjs`(`EngineTaskRunner` → `src/engine.mjs`)로 바꾸고, thread 대응 파일 · `peer_send` MCP 도구 · attach 이벤트 · 네트워크 설정을 붙인다. 끝났다(카드 k64, 2.6절) | 같은 thread 로 메시지 2건을 보내고 그 사이에 serve 를 `kill -9` 뒤 다시 띄운다. 두 번째 답이 첫 메시지 내용을 쓴다. `peer_send` 가 peer-bridge 로 실제 메시지를 보낸다 | thread 대응 파일을 지우고 같은 시험을 하면 두 번째 답이 첫 메시지를 모른다 |
+| P2b | tui · ask: `src/session.mjs` 의 `session.prompt`(attach 에서 입력한 prompt 포함) · `session.snapshot` · `session.configure` 와 `bin/claude-peer.mjs` 의 `ask` 를 엔진으로 바꾼다. `PeerBridgeWorker` 의 `agent.runTurn` 분기와 serve 가 attach 를 위해 두는 `ClaudePeerAgent` 를 지운다 | tui 에서 입력한 prompt 와 tui 가 받은 peer task 가 엔진으로 돈다. attach 머리 줄의 금액이 엔진 비용을 보인다 | 엔진 이벤트 변환을 끊으면 tui 화면에 도구 · 답이 없다 |
 | P3 | card: `src/card.mjs` 의 실행을 `src/engine.mjs` 로 바꾸고 `transcriptPath` 를 SDK 세션 파일로 낸다 | 임시 보드에서 `uk run` · 코멘트 · between-turns · idle_timeout · 한도 중단 · `uk recover` 를 한 번씩 돌린다. `uk` 가 마지막 turn 을 읽는다 | `transcriptPath` 를 없는 파일로 내면 `uk recover` 가 `executors.transcriptMissing` 을 낸다 |
-| P4 | 옛 엔진을 지운다: `src/agent.mjs` · `src/tools.mjs` · `src/context.mjs` · `src/anthropic.mjs` 와 그것만 쓰는 `test/` 파일. README 의 의존성 · 설치 크기 · 인증 설명과 `claude-peer doctor` 의 확인 항목(SDK 실행 파일)을 고친다 | `git grep` 으로 지운 모듈을 import 하는 곳이 0건. `claude-peer doctor` 가 실행 파일 버전을 낸다 | 실행 파일 경로를 틀리게 주면 `doctor` 가 실패를 낸다 |
+| P4 | 옛 엔진을 지운다: `src/agent.mjs` · `src/tools.mjs` · `src/context.mjs` · `src/anthropic.mjs` 와 그것만 쓰는 `test/` 파일. engine.mjs 가 `src/tools.mjs` · `src/context.mjs` 의 함수를 import 하므로 그 함수를 옮긴 뒤 지운다. `src/engine-runner.mjs` 가 import 하는 `src/agent.mjs` 의 `DEFAULT_SYSTEM_PROMPT` 와 `src/tools.mjs` 의 `PEER_SEND_DEF` · `callPeerSend` 도 같다. README 의 의존성 · 설치 크기 · 인증 설명과 `claude-peer doctor` 의 확인 항목(SDK 실행 파일)을 고친다 | `git grep` 으로 지운 모듈을 import 하는 곳이 0건. `claude-peer doctor` 가 실행 파일 버전을 낸다 | 실행 파일 경로를 틀리게 주면 `doctor` 가 실패를 낸다 |
 | P5 | 0.3.0 배포(사용자 승인 뒤). 떠 있는 serve 를 새 판으로 다시 띄운다 | `npm view claude-peer version` · `claude-peer --version` | - |
 
 ## 5. 되돌리기
@@ -236,7 +283,7 @@ SDK 0.3.341 의 `sdk.d.ts` 를 읽어 옮겼다. 실측하지 않은 줄은 2.3�
 | 버전 결합 | SDK 0.3.341 이 Claude Code 2.1.341 실행 파일을 함께 가져온다 | SDK 버전을 정확히 고정하고, 올릴 때 2절 시험을 다시 돌린다 |
 | 인증 | API 키만 쓴다. claude.ai 로그인은 다른 제품에서 쓸 수 없다 | 지금과 같다(`CLAUDE_PEER_API_KEY`) |
 | 사용자 훅 · 설정(O-06) | `settingSources` 에 `'user'` 가 있으면 그 설정 폴더의 훅 · 플러그인 훅이 query 마다 실행됐다(2.4절 항목 4 · 7). `[]` 에서는 0번이었다 | 7절 |
-| 응답 없는 네트워크 | 기본값에서 1분 끊김이 361초 지연이 됐다. 그동안 카드는 멈춰 보인다(2.4절 항목 3) | `CLAUDE_STREAM_IDLE_TIMEOUT_MS` · `API_TIMEOUT_MS` 를 claude-peer 가 자식 `env` 로 넣고 설정으로 노출한다. 20초에서 64.8초였다. 너무 낮으면 긴 응답의 첫 바이트 전에 끊길 수 있으므로 값은 P2 에서 정한다 |
+| 응답 없는 네트워크 | 기본값에서 1분 끊김이 361초 지연이 됐다. 그동안 카드는 멈춰 보인다(2.4절 항목 3) | claude-peer 가 `CLAUDE_STREAM_IDLE_TIMEOUT_MS` · `API_TIMEOUT_MS` 60000, `CLAUDE_CODE_MAX_RETRIES` 6 을 자식 `env` 로 넣고 설정으로 노출한다(2.6절). 너무 낮으면 긴 응답의 첫 바이트 전에 끊길 수 있다 |
 | 받는 세션이 떠 있어야 하는 메시지 | `ListAgents` 는 그 시각에 떠 있는 세션만 보였다(2.4절 항목 5). 카드를 turn 마다 resume query 로 돌리면 turn 사이에는 받을 수 없다 | 7절 |
 | SMB 위 설치의 첫 실행 | init 까지 14.8초(2.4절 항목 9) | 첫 실행 한 번이다. 상시 문제가 되면 `pathToClaudeCodeExecutable` 로 로컬 디스크의 실행 파일을 가리킨다 |
 
