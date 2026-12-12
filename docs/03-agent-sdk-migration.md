@@ -14,8 +14,8 @@
 | 의존성 | 0개, npm 패키지 313,526 B | 105개, `node_modules` 372 MB(그중 Claude Code 실행 파일 304 MB) | 2절 실측 |
 | 프로세스 | serve · card 프로세스 하나 | query 하나마다 `claude` 자식 프로세스 하나(자손 RSS 합 176 ~ 187 MB) | 2절 실측 |
 | 다시 띄운 뒤의 thread | 메모리의 `Map` 이라 사라진다(O-16) | SDK 세션 파일에서 `resume` 으로 이어 간다 | 2절 실측 |
-| 긴 thread | 메시지 24개에서 자른다(`pruneThreadHistory`) | SDK 의 자동 compact | 실측하지 않았다(P0) |
-| 네트워크 오류 재시도 | 3번, 약 3.5초 안에 포기(O-23) | `CLAUDE_CODE_MAX_RETRIES`(기본 10번), 연결 거부에서 183초 동안 다시 시도했다 | 2절 실측 |
+| 긴 thread | 메시지 24개에서 자른다(`pruneThreadHistory`) | SDK 의 자동 compact. 문턱은 `autoCompactWindow` 로 정한다(최소 100000, 그때 문턱 67,000 토큰). compact 뒤에도 앞 내용을 답했다 | 2.4절 항목 1 |
+| 네트워크 오류 재시도 | 3번, 약 3.5초 안에 포기(O-23) | `CLAUDE_CODE_MAX_RETRIES`(기본 10번), 연결 거부에서 183초 동안 다시 시도했다. 응답 없는 서버에서는 요청 하나가 약 360초 기다린 뒤 재시도해, 1분 끊김이 361초 지연이 됐다 | 2절 · 2.4절 항목 3 |
 | Claude Code 문맥 읽기 | `src/context.mjs` 가 다시 구현 | `settingSources` · `CLAUDE_CONFIG_DIR` 로 Claude Code 가 직접 읽는다 | 결정 필요(7절) |
 | Claude Code 세션과 메시지 | 없다. peer-bridge 를 거친다 | SDK 세션에 `ListAgents` · `SendMessage` 도구가 있다. 사용자의 설정 폴더로 띄우면 이 Mac 의 Claude Code 세션 8개를 보고 메시지를 보냈다 | 2절 실측 |
 | 남는 코드 | - | `src/bridge.mjs` · `src/card.mjs` · `src/session.mjs` · `src/tui.mjs` · `src/config.mjs` · `bin/claude-peer.mjs`(엔진 호출 자리만 바뀐다) | 평가 10.1절 |
@@ -42,6 +42,24 @@ node docs/03-agent-sdk-probe.mjs /tmp/sdk-probe send <세션 이름>
 node docs/03-agent-sdk-probe.mjs /tmp/sdk-probe deadurl 0    # 그리고 2, 값 없이(기본값)
 node docs/03-agent-sdk-probe.mjs /tmp/sdk-probe remember &   # sleep 90 이 시작되면 그 node 를 kill -9
 node docs/03-agent-sdk-probe.mjs /tmp/sdk-probe resume <session id>
+```
+
+2.4절(P0)을 다시 재는 명령. `sources` 의 `<임시 폴더>` 는 `~/.claude` 밖에 둔다(2.4절 항목 2). 다른 방식의 `<임시 폴더>` 는 아무 곳이나 되지만 `hooks` 는 그 폴더의 설정 폴더에 훅과 플러그인을 설치하므로 따로 둔다.
+
+```sh
+R=$(mktemp -d) && ln -s /tmp/sdk-probe/node_modules $R/node_modules
+node docs/03-agent-sdk-probe.mjs $R sources none          # 그리고 project · user · user,project, 각각 네 번째 값 split
+node docs/03-agent-sdk-probe.mjs $R sources user,project split,nomark
+node docs/03-agent-sdk-probe.mjs $R sources user split,link
+node docs/03-agent-sdk-probe.mjs /tmp/sdk-probe window
+node docs/03-agent-sdk-probe.mjs /tmp/sdk-probe compact
+node docs/03-agent-sdk-probe.mjs /tmp/sdk-probe stall forever 0
+node docs/03-agent-sdk-probe.mjs /tmp/sdk-probe stall 60     # 그리고 stall 60 2, stall 60 CLAUDE_STREAM_IDLE_TIMEOUT_MS=20000,API_TIMEOUT_MS=20000
+node docs/03-agent-sdk-probe.mjs /tmp/hooks-probe hooks none 3   # 그리고 hooks user 3
+node docs/03-agent-sdk-probe.mjs /tmp/sdk-probe pair         # 그리고 pair probe-x
+node docs/03-agent-sdk-probe.mjs /tmp/sdk-probe sessionid    # 그리고 sessionid fresh, sessionid nofork
+node docs/03-agent-sdk-probe.mjs /tmp/sdk-probe usercfg      # 사용자 HOME · ~/.claude 로 띄운다
+PROBE_CLAUDE_EXE=<로컬 설치의 claude> node docs/03-agent-sdk-probe.mjs <SMB 위 설치 폴더> basic
 ```
 
 ### 2.1 설치
@@ -74,22 +92,43 @@ node docs/03-agent-sdk-probe.mjs /tmp/sdk-probe resume <session id>
 
 ### 2.3 재지 않은 것
 
+P0 항목 열한 가지(자동 compact · `settingSources` 와 CLAUDE.md · 응답 없는 서버 · 사용자 훅 · 플러그인 · SDK 세션끼리 `ListAgents` · 세션 이름 · query 마다 훅 · claude.ai 커넥터 · SMB 위 실행 파일 · `claude agents` 목록 · `sessionId` 와 `forkSession`)는 2026-12-12 에 쟀다. 값은 2.4절에 있다.
+
 | 항목 | 왜 필요한가 | 잴 단계 |
 |---|---|---|
-| 자동 compact 가 시작되는 문맥 크기와 그 비용 | 메인 thread 가 이 시험에서 가장 비싼 몫이었다(평가 5절) | P0 |
-| `settingSources: ['project']` 가 사용자 `~/.claude/CLAUDE.md` 를 읽는지 | 7절의 결정이 이 값에 달렸다 | P0 |
-| 인터넷이 1분 끊길 때(연결 거부가 아니라 응답 없음)의 동작 | O-23 의 실제 상황이다 | P0 |
-| `settingSources: []` 로 사용자의 설정 폴더를 쓸 때 사용자 훅 · 플러그인이 실행되지 않는지 | 7절 첫 결정의 ② 가 이 값에 달렸다 | P0 |
-| 같은 임시 설정 폴더를 쓰는 SDK 세션끼리 `ListAgents` 로 서로 보이는지 | ① 을 고르면 메인과 카드 사이의 메시지 수단이 된다 | P0 |
-| SDK 세션의 이름을 호출자가 정하는 방법 | `SendMessage` 의 받는 이름이 된다(지금은 SDK 세션이 스스로 정했다). `sdk.d.ts` 에 `title` 옵션이 있다 | P0 |
-| `settingSources` 에 `'user'` 를 넣을 때 사용자 훅(SessionStart 등)이 query 마다 실행되는지와 그 시간 | query 마다 `claude` 프로세스가 새로 뜬다. 사용자 `~/.claude/settings.json` 에 훅이 있다 | P0 |
-| API 키로 띄운 SDK 세션에 claude.ai 커넥터(MCP)가 보이는지 | 게임 시험의 효과음 피어(cc:shooter-sound)가 claude.ai 의 ElevenLabs 커넥터를 썼다 | P0 |
-| 저장소의 `node_modules`(SMB 공유 `~/LOCAL` 위)에 설치한 SDK 의 `claude` 실행 파일이 실행되는지 | 2절의 실측은 로컬 디스크(`$CLAUDE_JOB_DIR/tmp`)에 설치해서 했다. SMB 위에 새로 쓴 실행 파일은 처음 실행에서 `SIGKILL (Code Signature Invalid)` 로 끝난 사례가 있다. 실패하면 `pathToClaudeCodeExecutable` 로 로컬 디스크의 실행 파일을 가리키는 방법을 잰다 | P0 |
-| SDK 세션이 `claude agents` 목록에 나오는지 | 사용자가 background 세션 목록에서 claude-peer 의 세션을 보고 정리할 수 있는지 정한다 | P0 |
-| `sessionId`(호출자가 정하는 UUID)와 `resume` + `forkSession` | 카드 session id 를 SDK 세션 id 로 그대로 쓰려면 필요하다(3절) | P0 |
 | `permissionMode: 'dontAsk'` 에서 목록 밖 도구가 거절되는지 | read-only 를 `tools` 목록만으로 지키는지 확인 | P1 |
 | `maxBudgetUsd` · `maxTurns` 에 걸렸을 때의 `result` 모양 | 카드 `exitReason`(`budget` · `max_turns`)을 정한다 | P1 |
 | `includePartialMessages` 로 attach 화면에 글자를 흘려 보내는 것 | `src/tui.mjs` | P2 |
+| 사용자 `~/.claude` + `['user']` 에서 사용자의 실제 훅 4 + 3개(SessionStart · PreToolUse)가 query 마다 더하는 시간 | 2.4절 항목 7 은 임시 설정 폴더의 표식 훅으로만 쟀다. 사용자 `~/.claude` 로 `'user'` 를 넣어 띄우지 않았다 | 7절에서 ② + `'user'` 를 고를 때 |
+| claude.ai 로그인으로 띄우면 커넥터가 보이는지 | 2.4절 항목 8 은 API 키 + `settingSources: []` 한 조합만 쟀다. 두 원인을 나누지 않았다 | 필요할 때 |
+
+### 2.4 P0 실측
+
+2026-12-12 에 `docs/03-agent-sdk-probe.mjs` 로 쟀다. 조건은 2절과 같다(SDK 0.3.341, 실행 파일 2.1.341, `claude-haiku-5-5`, `$CLAUDE_JOB_DIR/tmp/sdk` 설치). 다르게 둔 것은 세 가지다.
+- 항목 2 의 `<임시 폴더>` 는 `$TMPDIR/k62-sources.*` 에 두었다. `~/.claude/jobs/…` 아래에 두었을 때는 조상 폴더의 `~/.claude/CLAUDE.md` 가 project CLAUDE.md 로 읽혔다(항목 2).
+- 항목 9 는 SMB 위 `~/LOCAL/01-01_Projects/.sdk-probe-k61` 에 설치했고, 잰 뒤 `rm -rf` 로 지웠다(`du -sh` 380 MB).
+- 사용자 HOME 과 `~/.claude` 로 띄운 것은 `usercfg` 1회(`settingSources: []`)다. 그 세션 기록은 `~/.claude/projects/-Users-uhd--claude-jobs-27d255b8-tmp-proot-work/` 에 남았다.
+
+비용: 출력을 파일로 남긴 세션 48개의 `total_cost_usd` 합 $0.0403 이다. 그 밖에 `stall 0` 2회(각 $0.00004)를 더 돌렸다. resume 한 세션은 `total_cost_usd` 가 그 세션의 누계라 마지막 값만 더했다. 응답 없는 서버 시험은 멈춘 요청이 $0 이고 마지막 성공 1번만 비용이 있다.
+
+| # | 항목 | 잰 값 | 명령 | 일부러 깬 것 |
+|---|---|---|---|---|
+| 1 | 자동 compact 문턱 | `getContextUsage()` 의 `autoCompactThreshold`: 설정 없음 967,000(창 1,000,000), `settings.autoCompactWindow` 300000 → 267,000, 100000 → 67,000. 창에서 33,000 을 뺀 값이다. 50000 은 최소값보다 작아 무시되어 967,000 이었다(실행 파일 문자열 「at least 100000」). `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=20` 은 보고된 문턱을 바꾸지 않았다 | `window` | 50000 판: 설정이 적용되지 않아 기본 문턱으로 돌아간 것을 출력으로 봤다 |
+| 1 | 자동 compact 한 번 | `autoCompactWindow` 100000 으로 resume query 마다 약 14,000 토큰을 더했다. 문맥 77,023 토큰에서 시작한 query 에 `compact_boundary`(`trigger: auto`, `pre_tokens` 75,441 → `post_tokens` 5,960, `duration_ms` 5,295)가 왔다. 그 query 의 비용 증분은 $0.003382(cacheRead +70,650 · 출력 +1,016 · cacheWrite +15,820 토큰, haiku 단가)이고 세션 누계는 $0.0139 였다. compact 뒤 query 가 첫 query 에 준 낱말 `KESTREL-4417` 을 답했다. 문턱 검사는 query 를 시작할 때 하므로 문턱을 넘긴 query 에서 compact 가 일어났다 | `compact` | - |
+| 2 | `settingSources` 와 CLAUDE.md | HOME/.claude 와 `CLAUDE_CONFIG_DIR` 가 같은 폴더일 때: `[]` NONE, `['project']` 작업 폴더 표식만, `['user']` 사용자 표식만, `['user','project']` 둘 다. `CLAUDE_CONFIG_DIR` 을 나눈 판(`split`): `['user']` 는 `CLAUDE_CONFIG_DIR/CLAUDE.md` 만 읽고 `HOME/.claude/CLAUDE.md` 는 어느 조합에서도 읽지 않았다. 설정 폴더의 `CLAUDE.md` 를 `HOME/.claude/CLAUDE.md` 의 심볼릭 링크로 두면 `['user']` 가 그 내용을 읽었다(`split,link`). `['project']` 는 작업 폴더의 조상 폴더 CLAUDE.md 도 읽는다: `<임시 폴더>` 가 `~/.claude/jobs/…` 아래였던 첫 실행에서 `~/.claude/CLAUDE.md`(54,423 B)가 읽혀 cacheWrite 가 26,004 토큰이었다. `systemPrompt` preset 을 주어도 결과는 같았다 | `sources <값> [split · link · preset]` | 표식 파일을 지운 판(`nomark`): `['user','project']` 에서 NONE |
+| 3 | 응답 없는 서버, 재시도 0 | `CLAUDE_CODE_MAX_RETRIES=0`, 끝까지 응답 없음: 360,379 ms 뒤 `is_error: true`, `result` 「Request timed out. No data arrived for more than 5 minutes. … set CLAUDE_STREAM_IDLE_TIMEOUT_MS above the limit in force (300000 by default, up to 1800000), and API_TIMEOUT_MS at least as high.」. 그 뒤 iterator 가 `Error`(`error_result`)를 던졌다 | `stall forever 0` | - |
+| 3 | 1분 끊김, 재시도 기본값 | 60초 동안 받은 요청에 끝까지 응답하지 않았다. 그 사이 보낸 POST 2건이 360,157 ms 에 끊겼고 `api_retry`(attempt 1) 1번 뒤 360,696 ms 의 POST 가 200 을 받아 361,359 ms 에 OK 로 끝났다. 재시도 횟수가 아니라 요청 하나의 대기 시간(약 360초)이 지연을 정했다 | `stall 60` | - |
+| 3 | 1분 끊김, 재시도 2 | `CLAUDE_CODE_MAX_RETRIES=2`: 기본값 판과 같았다. 360,121 ms 에 `api_retry` 1번, 361,301 ms 에 OK | `stall 60 2` | - |
+| 3 | 1분 끊김, 시간 한도 20초 | `CLAUDE_STREAM_IDLE_TIMEOUT_MS=20000` · `API_TIMEOUT_MS=20000`: 20,232 · 40,851 · 62,028 ms 에 `api_retry` 3번, 63,956 ms 의 POST 가 200 을 받아 64,758 ms 에 OK 로 끝났다 | `stall 60 CLAUDE_STREAM_IDLE_TIMEOUT_MS=20000,API_TIMEOUT_MS=20000` | 기본값 판(361,359 ms)과 대조 |
+| 4 | 임시 설정 폴더의 사용자 훅 · 플러그인 | 설정 폴더의 `settings.json` 에 표식 파일을 쓰는 훅(SessionStart · PreToolUse `Bash`)을 두고, 같은 폴더에 SessionStart 훅을 가진 로컬 플러그인 `probe-plugin` 을 `claude plugin install` 로 설치했다. `[]`: query 4번 모두 표식 0줄, init `plugins` 에 `probe-plugin` 없음, `hook_*` 이벤트 0 | `hooks none 3` | `['user']` 판: query 4번 모두 `user-SessionStart` · `plugin-SessionStart` · `user-PreToolUse` 3줄과 `hook_started` 이벤트, init `plugins` 에 `probe-plugin` |
+| 4 · 8 | 사용자 `~/.claude` + `[]` | `includeHookEvents: true` 에서 `hook_*` 이벤트 0. init `plugins` 는 내장 6개(`cc-plugin-agents-md` · `telemetry` · `privacy` · `plugin-authoring` · `verbs` · `easel`, `path: builtin`)뿐이고 사용자 `settings.json` 의 `enabledPlugins` 20개는 0개였다. `mcp_servers` 는 `[]` 로 claude.ai 커넥터 이름이 없었다. init `skills` 는 19개로 사용자 `~/.claude/skills/` 의 15개가 들어 있지 않았다(임시 설정 폴더는 18개, 1개 차이의 이름은 재지 않았다) | `usercfg` | 훅 이벤트가 나오는 판은 위 `hooks user` 판이다 |
+| 5 | 같은 설정 폴더의 SDK 세션끼리 | B 를 streaming input 으로 띄워 두고 A 가 `ListAgents` 를 부르자 「probe-b [5e5dfb] (interactive, idle)」 가 나왔다. A 의 `SendMessage` 가 성공했고 B 가 새 turn 을 시작해 「PING-K62 received from probe-a…」 를 답했다. 같은 설정 폴더에서 앞 실행의 끝난 세션은 목록에 없었다. 받는 세션은 그 시각에 프로세스가 떠 있어야 한다 | `pair` | B 의 이름을 `probe-x` 로 바꾼 판: A 가 「ListAgents does not list a session named "probe-b"」 로 보내지 않았고 B 에 새 turn 이 없었다 |
+| 6 | 세션 이름 | `title` 옵션 값이 `ListAgents` 의 이름이고 `SendMessage` 의 받는 이름이었다(A 자신은 「probe-a [e1991a]」) | `pair` | 위와 같다 |
+| 7 | `'user'` 에서 query 마다 훅 | 같은 세션을 resume 으로 이은 query 4번 모두 SessionStart(사용자 · 플러그인)가 다시 실행됐다. 표식 훅(`echo`)은 `hook_started` → `hook_response` 7 ~ 18 ms, init 까지 216 ~ 250 ms 로 `[]` 의 211 ~ 295 ms(설정 폴더 첫 사용 500 · 517 ms 제외, 두 번 돌린 값)와 차이가 없었다. 더해지는 시간은 그 훅 명령의 실행 시간이다. SessionStart 훅의 stdout 은 문맥에 들어가므로 query 마다 그 토큰도 더해진다 | `hooks user 3` | `hooks none 3` 판: 표식 0줄 |
+| 8 | claude.ai 커넥터 | API 키 + 사용자 `~/.claude` + `[]` 에서 `mcp_servers` 가 `[]` 였다. API 키 인증 때문인지 `[]` 때문인지는 나누지 않았다 | `usercfg` | - |
+| 9 | SMB 위 `node_modules` 의 실행 파일 | `npm install` 70.38 초(로컬 8.5 초). `codesign -v` 종료 코드 0. `basic` 의 init 까지 / 끝까지: 첫 실행 14,834 / 15,946 ms, 두 번째 3,241 / 4,134 ms, 세 번째 751 / 1,800 ms. `PROBE_CLAUDE_EXE` 로 로컬 디스크의 실행 파일을 `pathToClaudeCodeExecutable` 에 주면 728 / 1,791 ms. `SIGKILL` 은 나지 않았다 | `basic`(SMB 위 설치 폴더) | 없는 경로를 준 판: 6 ms 에 `executable_not_found`(「Claude Code native binary not found at /nonexistent/claude」) |
+| 10 | `claude agents` 목록 | 사용자 `~/.claude` 로 띄운 SDK 세션이 도는 동안 `claude agents --json --all` 20개 중에 `name: k62-sdk-probe`, `kind: interactive`, `status: busy`, `sessionId` 가 같은 줄이 있었다. 임시 설정 폴더로 띄운 세션은 사용자의 목록 19개 중에 없었다 | `usercfg` · `pair` | - |
+| 10 | `sessionId` · `forkSession` | `sessionId` 로 준 UUID 가 `result.session_id` 와 같았다. `resume` + `forkSession: true` + `sessionId` 의 새 세션은 그 UUID 로 만들어졌고 앞 세션의 낱말 `HERON-2208` 을 답했다. 두 세션 파일이 모두 남았다 | `sessionid` | `fresh`(resume 없이 새 `sessionId`): UNKNOWN. `nofork`(resume + `sessionId`, fork 없음): 종료 코드 1, stderr 「--session-id with --continue or --resume also needs --fork-session.」 |
 
 ## 3. 대응표
 
@@ -122,7 +161,7 @@ SDK 0.3.341 의 `sdk.d.ts` 를 읽어 옮겼다. 실측하지 않은 줄은 2.3�
 |---|---|
 | 내장 도구 | `tools`: 이름 목록, `[]`(모두 끔), `{ type: 'preset', preset: 'claude_code' }`(Claude Code 기본 도구 전부) |
 | Claude Code 시스템 프롬프트(작업 폴더 · auto memory · git status 포함) | `systemPrompt: { type: 'preset', preset: 'claude_code', append }` |
-| 설정 파일(훅 · 권한 · 플러그인 설정) · CLAUDE.md | `settingSources`: 생략하면 user · project · local 을 모두 읽는다(CLI 기본과 같다). `[]` 는 설정 파일을 읽지 않는다. CLAUDE.md 는 `'project'` 가 있어야 읽는다 |
+| 설정 파일(훅 · 권한 · 플러그인 설정) · CLAUDE.md | `settingSources`: 생략하면 user · project · local 을 모두 읽는다(CLI 기본과 같다). `[]` 는 설정 파일도 CLAUDE.md 도 읽지 않는다. `sdk.d.ts` 는 「Must include `'project'` to load CLAUDE.md files」 라고 적지만, 실측에서 `['user']` 만으로 `CLAUDE_CONFIG_DIR/CLAUDE.md` 를 읽었다. `'project'` 는 작업 폴더와 그 조상 폴더의 CLAUDE.md 를 읽는다(2.4절 항목 2) |
 | 스킬 | `skills`: `'all'` 또는 이름 목록. 생략하면 CLI 기본을 따른다 |
 | 플러그인 | `plugins`: `{ type: 'local', path }` 목록(로컬만) |
 | 서브에이전트 | `agents` |
@@ -164,13 +203,28 @@ SDK 0.3.341 의 `sdk.d.ts` 를 읽어 옮겼다. 실측하지 않은 줄은 2.3�
 | 오류 결과의 모양 | `subtype` 이 `success` 인 오류가 있었다 | `is_error` 로 판정한다 |
 | 버전 결합 | SDK 0.3.341 이 Claude Code 2.1.341 실행 파일을 함께 가져온다 | SDK 버전을 정확히 고정하고, 올릴 때 2절 시험을 다시 돌린다 |
 | 인증 | API 키만 쓴다. claude.ai 로그인은 다른 제품에서 쓸 수 없다 | 지금과 같다(`CLAUDE_PEER_API_KEY`) |
-| 사용자 훅 · 설정(O-06) | `settingSources` 를 비우지 않으면 사용자 훅이 claude-peer 의 도구 호출에도 걸린다 | 7절 |
+| 사용자 훅 · 설정(O-06) | `settingSources` 에 `'user'` 가 있으면 그 설정 폴더의 훅 · 플러그인 훅이 query 마다 실행됐다(2.4절 항목 4 · 7). `[]` 에서는 0번이었다 | 7절 |
+| 응답 없는 네트워크 | 기본값에서 1분 끊김이 361초 지연이 됐다. 그동안 카드는 멈춰 보인다(2.4절 항목 3) | `CLAUDE_STREAM_IDLE_TIMEOUT_MS` · `API_TIMEOUT_MS` 를 claude-peer 가 자식 `env` 로 넣고 설정으로 노출한다. 20초에서 64.8초였다. 너무 낮으면 긴 응답의 첫 바이트 전에 끊길 수 있으므로 값은 P2 에서 정한다 |
+| 받는 세션이 떠 있어야 하는 메시지 | `ListAgents` 는 그 시각에 떠 있는 세션만 보였다(2.4절 항목 5). 카드를 turn 마다 resume query 로 돌리면 turn 사이에는 받을 수 없다 | 7절 |
+| SMB 위 설치의 첫 실행 | init 까지 14.8초(2.4절 항목 9) | 첫 실행 한 번이다. 상시 문제가 되면 `pathToClaudeCodeExecutable` 로 로컬 디스크의 실행 파일을 가리킨다 |
 
 ## 7. 결정해 줄 것
 
 | 결정 | 선택지 | 권장 |
 |---|---|---|
-| SDK 의 설정 폴더 | ① `CLAUDE_CONFIG_DIR` 을 claude-peer 전용 폴더로 둔다: 사용자의 `claude --resume` 목록과 섞이지 않는다. 대신 사용자의 Claude Code 세션이 `ListAgents` 에 보이지 않아 `SendMessage` 로 그 세션과 주고받을 수 없다 ② 사용자의 `~/.claude` 를 `settingSources: []` 로 쓴다: Claude Code 세션과 `SendMessage` 로 주고받는다(실측). 대화 기록이 `~/.claude/projects/` 에 섞인다 | ②. 이 시험에서 메인과 모니터 · 카드 사이의 메시지가 늦거나 빠진 문제(O-05 · O-25)를 peer-bridge 없이도 줄일 수 있다. 단 P0 에서 사용자 훅 · 플러그인이 실행되지 않는 것을 확인한 뒤 정한다(O-06) |
-| `settingSources` 기본값 | `[]` / `['project']` / `['user', 'project', 'local']`(SDK 기본) | P0 에서 `['project']` 가 무엇을 읽는지 잰 뒤 정한다. 프로젝트 CLAUDE.md 는 카드 작업에 필요하다 |
-| 카드의 turn 사이 | ① turn 마다 `resume` 으로 새 query ② 하나의 query 에 prompt 를 이어 넣는다(streaming input) | ①. 상태가 세션 파일 하나에 있어 이어 가기와 같은 길로 처리된다. 비용은 init 까지 79 ~ 731 ms 다 |
+| SDK 의 설정 폴더 · `settingSources` 기본값 | 아래 「7.1 설정 폴더와 `settingSources`」 표의 네 가지 | ① + `['user', 'project']`. 이유는 7.1 |
+| 카드의 turn 사이 | ① turn 마다 `resume` 으로 새 query ② 하나의 query 에 prompt 를 이어 넣는다(streaming input) | ①. 상태가 세션 파일 하나에 있어 이어 가기와 같은 길로 처리된다. 비용은 init 까지 79 ~ 731 ms 다. 단 ① 이면 turn 사이에 카드 프로세스가 없어 `SendMessage` 를 받을 수 없다(2.4절 항목 5). 카드에 직접 메시지를 보내야 하면 ② 다 |
 | 구현을 맡길 곳 | claude-peer 세션(`decide-repo-policy-issues`)에 P0 ~ P4 를 카드로 / 이 세션이 직접 | claude-peer 세션. 그 저장소의 커밋은 그 세션이 해 왔다 |
+
+### 7.1 설정 폴더와 `settingSources`
+
+근거는 2.4절 항목 2 · 4 · 5 · 7 · 10 이다. 사용자 `~/.claude/settings.json` 에는 2026-12-12 에 SessionStart 훅 4개 · PreToolUse 훅 3개 · `enabledPlugins` 20개가 있었다(파일을 읽어 셌다).
+
+| 선택지 | 결과 | 대가 |
+|---|---|---|
+| ① claude-peer 전용 `CLAUDE_CONFIG_DIR` + `['user', 'project']`. 그 폴더의 `CLAUDE.md` 는 `~/.claude/CLAUDE.md` 의 심볼릭 링크 | 사용자 전역 CLAUDE.md 와 프로젝트 CLAUDE.md 를 읽는다(항목 2 의 `split,link` · `user,project`). 훅 · 플러그인은 그 폴더의 `settings.json` 에서만 왔으므로 사용자의 훅 7개 · 플러그인 20개는 실행되지 않는다(항목 4). claude-peer 세션끼리는 `title` 이름으로 `ListAgents` · `SendMessage` 가 된다(항목 5 · 6) | 사용자의 Claude Code 세션과 `SendMessage` 로 주고받을 수 없어 그 메시지는 peer-bridge 로 보낸다. 사용자의 `claude agents` 목록에 나오지 않는다(항목 10). `'project'` 는 프로젝트의 `.claude/settings.json`(훅 포함)도 읽는다(`sdk.d.ts`, 재지 않았다. claude-peer 저장소에는 그 파일이 없다). CLAUDE.md 의 `@import` 는 재지 않았다 |
+| ② 사용자 `~/.claude` + `[]` | 사용자 훅 · 플러그인 · MCP 서버가 0개였다(항목 4 · 8). 사용자의 Claude Code 세션과 `SendMessage` 로 주고받는다(2.2절). `claude agents` 에 나온다(항목 10) | CLAUDE.md 를 하나도 읽지 않는다(항목 2). 대화 기록이 `~/.claude/projects/` 에 섞인다 |
+| ②' 사용자 `~/.claude` + `['project']` | ② 에 더해 프로젝트 CLAUDE.md 를 읽는다 | 사용자 전역 CLAUDE.md(`~/.claude/CLAUDE.md`)는 `'user'` 로만 읽히므로 읽지 않는다(항목 2). 전역 규약을 넣으려면 claude-peer 가 그 파일을 `systemPrompt.append` 로 넣어야 한다(재지 않았다) |
+| ②'' 사용자 `~/.claude` + `['user', 'project']` | 전역 · 프로젝트 CLAUDE.md 를 읽는다 | 사용자의 SessionStart 훅 4개 · PreToolUse 훅 3개 · 플러그인 20개가 query 마다 실행된다(항목 7 의 표식 훅은 resume query 4번 모두 다시 실행됐다). 더해지는 시간은 그 훅들의 실행 시간이고 재지 않았다. SessionStart 훅의 stdout(예: `~/wiki/DIGEST.md` 를 `cat` 하는 훅)이 query 마다 문맥에 들어간다. O-06 이 그대로 남는다 |
+
+권장: ①. 카드 작업에 필요한 두 가지(전역 규약 `~/.claude/CLAUDE.md` 와 프로젝트 CLAUDE.md)를 읽으면서 사용자 훅 · 플러그인을 0개로 둘 수 있는 것은 ① 뿐이었다. ② 계열에서 둘 다 읽으려면 ②'' 가 되어 사용자 훅 7개가 query 마다 돈다. ② 의 이점인 사용자 세션과의 직접 메시지는 받는 쪽이 그 시각에 떠 있어야 하고(항목 5), 카드를 turn 마다 resume 하는 지금의 권장(위 표 「카드의 turn 사이」 ①)에서는 turn 사이의 카드가 받지 못하므로 O-05 · O-25 를 줄이는 효과도 그만큼 작다. 메인과 카드 사이의 직접 메시지를 꼭 써야 한다면 ②' + 전역 규약 `systemPrompt.append` + streaming input 카드가 대안이고, 그 조합은 재지 않았다.
