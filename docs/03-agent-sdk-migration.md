@@ -191,6 +191,7 @@ P0 항목 열한 가지(자동 compact · `settingSources` 와 CLAUDE.md · 응�
 - thread 대응 파일: `~/.claude-peer/threads/<serve 이름>.json`(이름은 `encodeURIComponent`). 엔진 설정 폴더(`~/.claude-peer/claude-config`) · 카드 상태와 같은 폴더라 claude-peer 의 상태가 한 곳에 있다. 항목은 thread key → `{ sessionId, cwd, totalCostUsd, updatedAt }` 이고, `cwd` 가 다르면 resume 하지 않는다(SDK 는 세션을 작업 폴더별로 둔다). 쓰기는 임시 파일(600) + `rename`, 폴더는 700.
 - 보존 개수: 256개(`THREAD_SESSIONS_LIMIT`), `updatedAt` 이 오래된 것부터 지운다. reply 를 기다리는 thread 의 한도(`REPLY_THREADS_LIMIT`)와 같게 두어, 돌아온 reply 가 실행될 thread 의 세션이 그때도 남아 있게 했다. 지운 항목의 SDK 세션 파일은 남는다.
 - 네트워크 기본값: `CLAUDE_STREAM_IDLE_TIMEOUT_MS` 60000 · `API_TIMEOUT_MS` 60000 · `CLAUDE_CODE_MAX_RETRIES` 6(`src/config.mjs` `ENGINE_NETWORK_DEFAULTS`, 설정 키 `streamIdleTimeoutMs` · `apiTimeoutMs` · `maxRetries`, 환경 변수 `CLAUDE_PEER_STREAM_IDLE_TIMEOUT_MS` · `CLAUDE_PEER_API_TIMEOUT_MS` · `CLAUDE_PEER_MAX_RETRIES`). 60000 은 1분 끊김을 64.8초에 넘긴 20000(2.4절 항목 3)의 세 배로, 긴 응답의 첫 바이트를 기다릴 여유를 두었다. 재시도 6번은 연결 거부에서 back-off 합이 약 31.5초다(2.2절 `deadurl` 의 10번 183초에서 back-off 가 0.5초부터 두 배씩 늘어 32초에서 멈춘다고 본 어림이다).
+- `zod`: `src/engine-runner.mjs` 가 `tool()` 의 입력 스키마로 `zod/v4` 를 import 하므로 `package.json` 의 `dependencies` 에 설치된 4.6.7 로 고정했다(SDK 의 peer 범위 ^4.0.0 안).
 - `Skill`: `READ_ONLY_TOOLS` 와 `WRITE_TOOLS` 에 넣었다(항목 8). 0.2.2 는 규약 문맥이 켜지면 skill 도구를 줬고, 엔진은 늘 사용자의 skills 를 읽는다. 스킬 폴더의 파일 `Read` 는 경로 가드의 읽기 전용 폴더(`~/.claude/skills`)라 통과한다. read-only 목록에서 스킬 본문의 셸 주입은 `Bash` 승인이 없어 실행되지 않았다(항목 8, 셸 주입 줄). `tools` 제한은 subagent 에도 걸린다(항목 3 의 거절 문구 「Write is disabled for this session, in subagents as well as here」). fork 하는 스킬(`context: fork`)은 따로 재지 않았다.
 - task 예산: `maxBudgetUsd` 에 task 예산을 그대로 넘긴다(항목 7). 비용은 `total_cost_usd` 에서 그 thread 의 앞 누계를 빼서 구한다.
 
@@ -206,7 +207,6 @@ P0 항목 열한 가지(자동 compact · `settingSources` 와 CLAUDE.md · 응�
 - attach 에서 입력한 prompt(`session.prompt`)와 `session.snapshot` 의 설정 · 사용량은 아직 옛 엔진(`ClaudePeerAgent`)이 맡는다(P2b). snapshot 의 `usage` 에는 엔진 task 의 비용이 들어가지 않으므로 attach 머리 줄의 금액은 attach 를 연 뒤의 `turn.end` 만 더한다.
 - serve 는 `--context` · `--no-context`(`cfg.context`)를 보지 않는다. 엔진은 설정과 관계없이 사용자의 CLAUDE.md · rules · skills 를 읽는다(7.1절 ①).
 - 0.2.2 는 401 응답에서 peer 상태를 `error` 로 두었다. 엔진은 인증 실패도 오류 결과로 받아 `idle` 로 둔다.
-- `mcp__peers__peer_send` 를 쓰려면 `zod` 를 import 한다(`tool()` 의 입력 스키마). `zod` 는 SDK 의 peerDependency 로 함께 설치되며 `package.json` 에는 적지 않았다.
 
 ## 3. 대응표
 
