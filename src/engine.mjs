@@ -6,7 +6,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { query } from '@anthropic-ai/claude-agent-sdk';
-import { buildSanitizedCommandEnv, dropParentSessionEnv } from './tools.mjs';
+import { collectSkills, createConventionTools, isTrustedFolder, memoryDirFor, resolveProjectRoot } from './context.mjs';
+import { buildSanitizedCommandEnv, dropParentSessionEnv, isPathInside, resolveSafePath } from './tools.mjs';
 
 // Tool lists for the `tools` option. `tools` decides which built-in tools the model has at all;
 // `allowedTools` would only approve them without a prompt (section 3), so the limit is set here.
@@ -18,9 +19,107 @@ export const WRITE_TOOLS = Object.freeze([...READ_ONLY_TOOLS, 'Write', 'Edit', '
 // CLAUDE.md names rules/code-style.md (loaded by its paths frontmatter) and skills, so those follow.
 export const CONFIG_DIR_LINKS = Object.freeze(['CLAUDE.md', 'rules', 'skills']);
 
-// Both sources are read: 'user' reads CLAUDE_CONFIG_DIR/CLAUDE.md, 'project' the CLAUDE.md of the
-// working folder and its ancestors (2.4, item 2).
+// 'user' reads CLAUDE_CONFIG_DIR/CLAUDE.md, 'project' the CLAUDE.md of the working folder and its
+// ancestors (2.4, item 2) and the folder's .claude/settings.json. Claude Code in SDK mode ran that
+// file's hooks whether or not the folder was trusted (2.5, item 10), so the engine judges trust itself
+// the way 0.2.2 did (src/context.mjs isTrustedFolder) and reads nothing of an untrusted project.
 export const ENGINE_SETTING_SOURCES = Object.freeze(['user', 'project']);
+export const UNTRUSTED_SETTING_SOURCES = Object.freeze(['user']);
+
+export function settingSourcesFor(cwd, homeDir = os.homedir()) {
+  return [...(isTrustedFolder(cwd, homeDir) ? ENGINE_SETTING_SOURCES : UNTRUSTED_SETTING_SOURCES)];
+}
+
+// The user's auto memory folder of the project that holds cwd (the main repository for a worktree),
+// named as 0.2.2 named it (src/context.mjs memoryDirFor). Null when the folder does not exist, so
+// Claude Code is never pointed at a folder it would create in the user's ~/.claude.
+export function projectMemoryDir(cwd, homeDir = os.homedir()) {
+  const dir = memoryDirFor(resolveProjectRoot(cwd), homeDir);
+  return fs.existsSync(dir) ? dir : null;
+}
+
+// The input fields that name a path, by tool. Glob and Grep search `path` (cwd when absent); an
+// absolute `pattern` (Glob) or `glob` (Grep) names a folder too, up to its first wildcard.
+const READ_PATH_FIELDS = Object.freeze({ Read: ['file_path'], Glob: ['path'], Grep: ['path'], NotebookRead: ['notebook_path'] });
+const READ_PATTERN_FIELDS = Object.freeze({ Glob: ['pattern'], Grep: ['glob'] });
+const WRITE_PATH_FIELDS = Object.freeze({ Write: ['file_path'], Edit: ['file_path'], MultiEdit: ['file_path'], NotebookEdit: ['notebook_path'] });
+
+function patternFolder(pattern) {
+  if (typeof pattern !== 'string' || !path.isAbsolute(pattern)) return null;
+  const wildcard = pattern.search(/[*?[{]/);
+  return wildcard < 0 ? pattern : path.dirname(pattern.slice(0, wildcard + 1));
+}
+
+// The path limits of 0.2.2 (src/tools.mjs createToolset): reading tools read inside cwd and in the
+// convention context's read-only folders (~/.claude/skills, ~/.claude/plugins/cache, ~/.claude/memory,
+// ~/wiki, ~/.claude/projects/*/memory, judged by real path, src/context.mjs readOnlyFolders), writing
+// tools write inside cwd only and never in a memory folder. Returns (toolName, input) => null when the
+// call may go ahead, or the reason it may not. Bash is not judged: like 0.2.2's run_command it runs
+// any command in cwd (docs/03-agent-sdk-migration.md 2.5, item 9).
+export function createPathGuard({ cwd, homeDir = os.homedir(), memoryDir = null }) {
+  const cwdReal = fs.existsSync(cwd) ? fs.realpathSync(cwd) : path.resolve(cwd);
+  const conventions = createConventionTools({
+    workspace: cwd,
+    homeDir,
+    settings: { user: {}, project: {} },
+    skills: collectSkills({ cwd, homeDir }),
+  });
+  const memoryReal = memoryDir && fs.existsSync(memoryDir) ? fs.realpathSync(memoryDir) : memoryDir;
+  const readable = (target) => {
+    let real;
+    try {
+      real = resolveSafePath(cwdReal, target, { allowOutsideCwd: true });
+    } catch (error) {
+      return error.message;
+    }
+    if (isPathInside(cwdReal, real) || conventions.canReadOutsideWorkspace(real)) return null;
+    return `"${target}" is outside the working folder ${cwdReal} and the read-only folders`;
+  };
+  const writable = (target) => {
+    let real;
+    try {
+      real = resolveSafePath(cwdReal, target);
+    } catch (error) {
+      return error.message;
+    }
+    if (memoryReal && isPathInside(memoryReal, real)) return `"${target}" is in the auto memory folder, which is read-only`;
+    return null;
+  };
+  return (toolName, input = {}) => {
+    for (const field of WRITE_PATH_FIELDS[toolName] ?? []) {
+      if (input[field] !== undefined) {
+        const reason = writable(input[field]);
+        if (reason) return reason;
+      }
+    }
+    for (const field of READ_PATH_FIELDS[toolName] ?? []) {
+      if (input[field] !== undefined) {
+        const reason = readable(input[field]);
+        if (reason) return reason;
+      }
+    }
+    for (const field of READ_PATTERN_FIELDS[toolName] ?? []) {
+      const folder = patternFolder(input[field]);
+      if (folder) {
+        const reason = readable(folder);
+        if (reason) return reason;
+      }
+    }
+    return null;
+  };
+}
+
+// The guard as an SDK PreToolUse hook. A code hook runs for every tool call, also one allowedTools
+// approves (2.5, item 9), and its deny wins over that approval. onFailure 'block': if the guard
+// throws, the call does not run.
+function pathGuardHooks(guard) {
+  const preToolUse = async (input) => {
+    const reason = guard(input.tool_name, input.tool_input ?? {});
+    if (!reason) return {};
+    return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } };
+  };
+  return { PreToolUse: [{ hooks: [preToolUse], onFailure: 'block' }] };
+}
 
 // 'default': a tool outside allowedTools asks for permission, and with no canUseTool to answer, the
 // SDK refuses it (a permission_denials entry). 'dontAsk' is not used: with CLAUDE_CODE_SUBPROCESS_ENV_SCRUB
@@ -128,6 +227,8 @@ function endReason(result) {
 //   model, systemPromptAppend, title   optional
 //   onMessage        called with every SDK message as it arrives (the attach screen, P2)
 //   abortController, pathToClaudeCodeExecutable   passed to the SDK when given
+//   homeDir          the user's home: trust (~/.claude.json), the read-only folders and the project
+//                    memory folder are read from it (os.homedir() unless given)
 // Returns { reason: 'success' | 'error' | 'max_turns' | 'budget', result, isError, subtype,
 //   terminalReason, totalCostUsd, numTurns, sessionId, errors, permissionDenials, thrown, stderr }.
 // totalCostUsd is the SDK's total_cost_usd: on a resumed or forked session it carries the cost the
@@ -148,22 +249,28 @@ export async function runEngineQuery({
   onMessage,
   abortController,
   pathToClaudeCodeExecutable,
+  homeDir = os.homedir(),
 } = {}) {
   if (typeof prompt !== 'string' || !prompt) throw new Error('runEngineQuery requires a "prompt"');
   if (!cwd) throw new Error('runEngineQuery requires "cwd"');
   if (!env?.CLAUDE_CONFIG_DIR || !env.ANTHROPIC_API_KEY) throw new Error('runEngineQuery requires "env" from buildEngineEnv');
+  const memoryDir = projectMemoryDir(cwd, homeDir);
   const options = {
     cwd,
     env,
     tools: [...tools],
     allowedTools: [...tools, ...mcpTools],
     permissionMode: ENGINE_PERMISSION_MODE,
-    settingSources: [...ENGINE_SETTING_SOURCES],
+    settingSources: settingSourcesFor(cwd, homeDir),
     systemPrompt: { type: 'preset', preset: 'claude_code', ...(systemPromptAppend ? { append: systemPromptAppend } : {}) },
+    hooks: pathGuardHooks(createPathGuard({ cwd, homeDir, memoryDir })),
     includeHookEvents: true,
     strictMcpConfig: true,
     ...sessionOptions(session),
   };
+  // The user's project memory, read-only: Claude Code reads its MEMORY.md, the path guard refuses
+  // Write and Edit in it (2.5, item 11).
+  if (memoryDir) options.settings = { autoMemoryDirectory: memoryDir };
   if (mcpServers) options.mcpServers = mcpServers;
   if (maxBudgetUsd !== undefined) options.maxBudgetUsd = maxBudgetUsd;
   if (maxTurns !== undefined) options.maxTurns = maxTurns;
