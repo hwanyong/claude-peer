@@ -206,7 +206,7 @@ describe('bridge.mjs — real pbridged integration (register, send, task delegat
       await new Promise((r) => setTimeout(r, 250));
       const afterCli = await callBrokerRpc('peer.list', { cwd: wsDir }, { sockPath });
       const coderPeer = afterCli.peers.find((p) => p.handle === 'custom:coder');
-      assert.match(coderPeer.metadata?.summary || '', /\(\$\d+\.\d{4}\)/);
+      assert.match(coderPeer.metadata?.summary || '', /\(task \$\d+\.\d{4}, total \$\d+\.\d{4}\)/);
 
       // 3. Direct peer-to-peer message from registered agy:lead receives automatic reply
       const lead = await callBrokerRpc(

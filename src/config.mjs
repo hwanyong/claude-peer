@@ -257,6 +257,15 @@ export function parseHandleList(val) {
 // Limits of one card session (claude-peer card) when no setting is given (user decision 2026-12-09: $1 a card).
 export const CARD_DEFAULTS = Object.freeze({ maxBudgetUsd: 1, maxTurns: 100 });
 
+// Network limits of the engine's `claude` child (src/engine-runner.mjs puts them in its env as
+// CLAUDE_STREAM_IDLE_TIMEOUT_MS, API_TIMEOUT_MS and CLAUDE_CODE_MAX_RETRIES). Measured with Claude Code
+// 2.1.341 (docs/03-agent-sdk-migration.md 2.4, item 3, and the P2 section): with its own defaults
+// (300000 ms idle, 10 retries) one request to a server that never answered waited about 360 s before
+// its retry, so a 1-minute outage held a task for 361 s, and a dead server would hold it for about
+// 11 such waits. 60000 ms is three times the 20000 ms that measured a 1-minute outage at 64.8 s, and
+// 6 retries keep a refused connection retrying for about half a minute of back-off.
+export const ENGINE_NETWORK_DEFAULTS = Object.freeze({ streamIdleTimeoutMs: 60_000, apiTimeoutMs: 60_000, maxRetries: 6 });
+
 export function loadConfig(overrides = {}) {
   const env = overrides.env || process.env;
   const cwd = path.resolve(overrides.cwd || process.cwd());
@@ -387,6 +396,28 @@ export function loadConfig(overrides = {}) {
     ),
   );
 
+  const streamIdleTimeoutMs = Math.floor(
+    parsePositiveNumber(
+      overrides.streamIdleTimeoutMs ??
+        env.CLAUDE_PEER_STREAM_IDLE_TIMEOUT_MS ??
+        dotEnv.CLAUDE_PEER_STREAM_IDLE_TIMEOUT_MS ??
+        userCfg.streamIdleTimeoutMs,
+      ENGINE_NETWORK_DEFAULTS.streamIdleTimeoutMs,
+    ),
+  );
+  const apiTimeoutMs = Math.floor(
+    parsePositiveNumber(
+      overrides.apiTimeoutMs ?? env.CLAUDE_PEER_API_TIMEOUT_MS ?? dotEnv.CLAUDE_PEER_API_TIMEOUT_MS ?? userCfg.apiTimeoutMs,
+      ENGINE_NETWORK_DEFAULTS.apiTimeoutMs,
+    ),
+  );
+  const maxRetries = Math.floor(
+    parsePositiveNumber(
+      overrides.maxRetries ?? env.CLAUDE_PEER_MAX_RETRIES ?? dotEnv.CLAUDE_PEER_MAX_RETRIES ?? userCfg.maxRetries,
+      ENGINE_NETWORK_DEFAULTS.maxRetries,
+    ),
+  );
+
   // Only an explicit path is set here: ask, card and models need no broker, so loadConfig does not run
   // pbridge. Commands that connect pass this to resolveBrokerSockPath().
   const sockPath = overrides.sockPath || userCfg.sockPath || null;
@@ -405,6 +436,9 @@ export function loadConfig(overrides = {}) {
     cardMaxBudgetUsd,
     cardMaxTurns,
     maxTokens,
+    streamIdleTimeoutMs,
+    apiTimeoutMs,
+    maxRetries,
     cwd,
     dotEnvPath,
     sockPath,

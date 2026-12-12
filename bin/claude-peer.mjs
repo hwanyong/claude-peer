@@ -22,6 +22,7 @@ import {
   runInteractiveTui,
 } from '../src/index.mjs';
 import { buildContext } from '../src/context.mjs';
+import { EngineTaskRunner } from '../src/engine-runner.mjs';
 import {
   RESUME_DEFAULT_PROMPT,
   applyEnvFile,
@@ -599,6 +600,23 @@ async function runServe(flags) {
   const sessionHost = new SessionHost({ sessionId, name, agent, cwd: cfg.cwd });
   await sessionHost.start();
   const openCommand = buildOpenCommand(sessionHost.sessionId);
+  // Peer tasks run on the Agent SDK engine and their events go to the attach screen. The agent above
+  // stays for what attach itself does (settings, a prompt typed in attach) until P2b
+  // (docs/03-agent-sdk-migration.md 4).
+  const engine = new EngineTaskRunner({
+    name,
+    apiKey: cfg.apiKey,
+    baseUrl: cfg.baseUrl,
+    model: cfg.model,
+    effort: cfg.effort,
+    cwd: cfg.cwd,
+    maxBudgetUsd: cfg.maxBudgetUsd,
+    maxTurns: cfg.maxTurns,
+    streamIdleTimeoutMs: cfg.streamIdleTimeoutMs,
+    apiTimeoutMs: cfg.apiTimeoutMs,
+    maxRetries: cfg.maxRetries,
+    onEvent: (evt) => sessionHost.recordEvent(evt),
+  });
 
   let shuttingDown = false;
   const stopAll = async (exitCode = 0) => {
@@ -630,6 +648,7 @@ async function runServe(flags) {
     openCommand,
     acceptFrom: cfg.acceptFrom,
     allowWrite: cfg.allowWrite,
+    engine,
     onShutdown: (reason) => {
       process.stderr.write(`[claude-peer] shutdown (${reason})\n`);
       stopAll(0);

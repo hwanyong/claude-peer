@@ -252,7 +252,8 @@ const SKILL_DEF = Object.freeze({
   },
 });
 
-const PEER_SEND_DEF = Object.freeze({
+// Exported for the engine's peers MCP server (src/engine-runner.mjs), which shows the model the same text.
+export const PEER_SEND_DEF = Object.freeze({
   name: 'peer_send',
   description:
     'Send a message to another peer-bridge agent (e.g. agy:lead, cc:reviewer). Set expect_reply to true when you need ' +
@@ -279,6 +280,23 @@ const PEER_SEND_DEF = Object.freeze({
     required: ['to', 'message'],
   },
 });
+
+// One peer_send call: checks the model's arguments and passes them to handler (PeerBridgeWorker.sendPeerMessage).
+// localThread is the thread of the task that called it. Returns { content, is_error } as a tool result.
+// The old toolset and the engine's peers MCP server (src/engine-runner.mjs) both call it.
+export async function callPeerSend(handler, args = {}, localThread = null) {
+  if (typeof handler !== 'function') {
+    return { content: 'Error: peer_send is unavailable (not connected to peer-bridge).', is_error: true };
+  }
+  const to = String(args.to || '').trim();
+  const message = String(args.message || '').trim();
+  if (!to || !message) {
+    return { content: 'Error: peer_send requires non-empty "to" and "message".', is_error: true };
+  }
+  const threadId = String(args.thread_id || '').trim() || null;
+  const out = await handler({ to, message, threadId, expectReply: args.expect_reply === true, localThread });
+  return { content: typeof out === 'string' ? out : JSON.stringify(out), is_error: false };
+}
 
 export function createToolset({
   cwd = process.cwd(),
@@ -506,28 +524,7 @@ export function createToolset({
         return conventions.invokeSkill(args);
       }
 
-      if (name === 'peer_send') {
-        if (!peerSendHandler) {
-          return { content: 'Error: peer_send is unavailable (not connected to peer-bridge).', is_error: true };
-        }
-        const to = String(args.to || '').trim();
-        const message = String(args.message || '').trim();
-        if (!to || !message) {
-          return { content: 'Error: peer_send requires non-empty "to" and "message".', is_error: true };
-        }
-        const threadId = String(args.thread_id || '').trim() || null;
-        const out = await peerSendHandler({
-          to,
-          message,
-          threadId,
-          expectReply: args.expect_reply === true,
-          localThread,
-        });
-        return {
-          content: typeof out === 'string' ? out : JSON.stringify(out),
-          is_error: false,
-        };
-      }
+      if (name === 'peer_send') return await callPeerSend(peerSendHandler, args, localThread);
 
       return { content: `Error: unknown tool "${name}"`, is_error: true };
     } catch (err) {

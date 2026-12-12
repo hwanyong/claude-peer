@@ -11,7 +11,10 @@ import { buildSanitizedCommandEnv, dropParentSessionEnv, isPathInside, resolveSa
 
 // Tool lists for the `tools` option. `tools` decides which built-in tools the model has at all;
 // `allowedTools` would only approve them without a prompt (section 3), so the limit is set here.
-export const READ_ONLY_TOOLS = Object.freeze(['Read', 'Glob', 'Grep']);
+// Skill loads a skill's instructions and writes nothing. 0.2.2 gave its skill tool whenever the
+// convention context was on, and the engine always reads the user's skills (CONFIG_DIR_LINKS); without
+// it the model looked for SKILL.md with Glob and Read (docs/03-agent-sdk-migration.md, P2 section).
+export const READ_ONLY_TOOLS = Object.freeze(['Read', 'Glob', 'Grep', 'Skill']);
 export const WRITE_TOOLS = Object.freeze([...READ_ONLY_TOOLS, 'Write', 'Edit', 'Bash']);
 
 // What the engine's config folder links to in the user's ~/.claude. settings.json and plugins/ are
@@ -233,13 +236,14 @@ function endReason(result) {
 //   mcpTools         full names of the MCP tools to allow (mcp__peers__peer_send), optional
 //   maxBudgetUsd, maxTurns   limits of this one query
 //   session          { resume, sessionId, forkSession } (sessionOptions)
-//   model, systemPromptAppend, title   optional
+//   model, effort, systemPromptAppend, title   optional
+//   includePartialMessages   also pass the SDK's stream_event messages to onMessage (text as it streams)
 //   onMessage        called with every SDK message as it arrives (the attach screen, P2)
 //   abortController, pathToClaudeCodeExecutable   passed to the SDK when given
 //   homeDir          the user's home: trust (~/.claude.json), the read-only folders and the project
 //                    memory folder are read from it (os.homedir() unless given)
 // Returns { reason: 'success' | 'error' | 'max_turns' | 'budget', result, isError, subtype,
-//   terminalReason, totalCostUsd, numTurns, sessionId, errors, permissionDenials, thrown, stderr }.
+//   terminalReason, totalCostUsd, numTurns, usage, sessionId, errors, permissionDenials, thrown, stderr }.
 // totalCostUsd is the SDK's total_cost_usd: on a resumed or forked session it carries the cost the
 // session's transcript saved before this query too (sdk.d.ts SDKResultError.total_cost_usd).
 export async function runEngineQuery({
@@ -253,8 +257,10 @@ export async function runEngineQuery({
   maxTurns,
   session,
   model,
+  effort,
   systemPromptAppend,
   title,
+  includePartialMessages = false,
   onMessage,
   abortController,
   pathToClaudeCodeExecutable,
@@ -284,6 +290,8 @@ export async function runEngineQuery({
   if (maxBudgetUsd !== undefined) options.maxBudgetUsd = maxBudgetUsd;
   if (maxTurns !== undefined) options.maxTurns = maxTurns;
   if (model) options.model = model;
+  if (effort) options.effort = effort;
+  if (includePartialMessages) options.includePartialMessages = true;
   if (title) options.title = title;
   if (abortController) options.abortController = abortController;
   if (pathToClaudeCodeExecutable) options.pathToClaudeCodeExecutable = pathToClaudeCodeExecutable;
@@ -313,6 +321,7 @@ export async function runEngineQuery({
     terminalReason: result?.terminal_reason ?? null,
     totalCostUsd: result?.total_cost_usd ?? 0,
     numTurns: result?.num_turns ?? 0,
+    usage: result?.usage ?? null,
     sessionId,
     errors: result?.errors ?? [],
     permissionDenials: result?.permission_denials ?? [],

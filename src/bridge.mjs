@@ -198,7 +198,7 @@ const oneLine = (text) => String(text).replace(/[\u0000-\u001f\u007f-\u009f\u202
 // The first lines of every peer task: who sent it, on which thread, when, and where the final answer goes.
 // The model sees nothing else of the envelope; without them it cannot answer on the same thread, does not
 // know the time, and cannot tell that its final answer of a message without reply_expected reaches no one.
-function buildMessageHeader(envelope, senderHandle, receivedAt) {
+function buildMessageHeader(envelope, senderHandle, receivedAt, peerSendTool) {
   const sender = senderHandle ? oneLine(senderHandle) : null;
   const threadId = oneLine(envelope?.thread_id || '');
   const hop =
@@ -210,13 +210,14 @@ function buildMessageHeader(envelope, senderHandle, receivedAt) {
     resolveOutcomeRoute(envelope),
     sender,
     envelope?.kind,
+    peerSendTool,
   )}`;
 }
 
 // The sentences follow two rules of the broker (peer-bridge src/daemon/broker.mjs sendMessage): a message
 // without reply_expected lets only its own sender send next on that thread (LOOP_GUARD_NO_REPLY), and a reply
-// is always sent without reply_expected.
-function describeOutcomeRoute(route, senderHandle, kind) {
+// is always sent without reply_expected. peerSendTool is the name the model calls peer_send by.
+function describeOutcomeRoute(route, senderHandle, kind, peerSendTool) {
   if (route?.kind === 'task') {
     return 'Your final answer is reported to the sender with task.complete when you finish; reply concisely.';
   }
@@ -227,16 +228,16 @@ function describeOutcomeRoute(route, senderHandle, kind) {
   if (senderHandle && !senderHandle.startsWith('cli:')) {
     return (
       `Your final answer is not sent to anyone. ${senderHandle} did not ask for a reply, and peer-bridge blocks ` +
-      `your messages on this thread; to reach ${senderHandle}, call peer_send without thread_id.`
+      `your messages on this thread; to reach ${senderHandle}, call ${peerSendTool} without thread_id.`
     );
   }
   return 'Your final answer is not sent to anyone, and the sender is a command-line client that cannot receive messages.';
 }
 
-function buildInboundPrompt(envelope, cwd, senderHandle, receivedAt) {
+function buildInboundPrompt(envelope, cwd, senderHandle, receivedAt, peerSendTool) {
   const contract = envelope?.contract;
   const body = String(envelope?.body ?? '').trim();
-  const header = buildMessageHeader(envelope, senderHandle, receivedAt);
+  const header = buildMessageHeader(envelope, senderHandle, receivedAt, peerSendTool);
   if (!contract?.request_id) {
     return `${header}\n\n${body}`;
   }
@@ -323,6 +324,7 @@ export class PeerBridgeWorker {
     openCommand = null,
     acceptFrom = [],
     allowWrite = false,
+    engine = null,
   } = {}) {
     if (!name) throw new Error('PeerBridgeWorker requires a "name"');
     if (!agent) throw new Error('PeerBridgeWorker requires an "agent"');
@@ -343,6 +345,11 @@ export class PeerBridgeWorker {
     this.acceptFrom = parseHandleList(acceptFrom);
     // Peer tasks get write tools only when allowWrite is set and the sender is named in acceptFrom.
     this.allowWrite = Boolean(allowWrite);
+    // serve runs peer tasks on the Agent SDK engine (src/engine-runner.mjs EngineTaskRunner); tui still
+    // runs them with agent.runTurn until it moves too (docs/03-agent-sdk-migration.md, P2b).
+    this.engine = engine;
+    this.peerSendTool = engine?.peerSendToolName ?? 'peer_send';
+    this.sendPeerMessage = this.sendPeerMessage.bind(this);
 
     this.peerId = null;
     this.handle = null;
@@ -433,32 +440,7 @@ export class PeerBridgeWorker {
     });
 
     if (typeof this.agent.toolset?.setPeerSendHandler === 'function') {
-      // threadId continues a thread: the receiver keeps one history per sender and thread_id.
-      // expectReply makes the receiver's final answer come back as a reply on that thread.
-      // localThread is the thread of the task that called peer_send (see _awaitReply).
-      this.agent.toolset.setPeerSendHandler(async ({ to, message, threadId, expectReply, localThread }) => {
-        const res = await this._rpc('message.send', {
-          to,
-          from: this.peerId,
-          cwd: this.cwd,
-          body: message,
-          ...(threadId ? { thread_id: threadId } : {}),
-          reply_expected: expectReply === true,
-        });
-        if (res.ok && expectReply === true && localThread?.startsWith('peer:')) {
-          this._awaitReply(res.resolved_to, res.thread_id, localThread);
-        }
-        return {
-          ok: res.ok,
-          msg_id: res.msg_id,
-          thread_id: res.thread_id,
-          resolved_to: res.resolved_to,
-          delivery_status: res.delivery_status,
-          hop_count: res.hop_count,
-          max_hops: res.max_hops,
-          ...(res.message ? { message: res.message } : {}),
-        };
-      });
+      this.agent.toolset.setPeerSendHandler(this.sendPeerMessage);
     }
 
     try {
@@ -484,6 +466,34 @@ export class PeerBridgeWorker {
     this.heartbeatTimer.unref?.();
 
     return { peer_id: this.peerId, handle: this.handle };
+  }
+
+  // Sends a peer_send call to peer-bridge (src/tools.mjs callPeerSend checks the arguments first).
+  // threadId continues a thread: the receiver keeps one history per sender and thread_id.
+  // expectReply makes the receiver's final answer come back as a reply on that thread.
+  // localThread is the thread of the task that called peer_send (see _awaitReply).
+  async sendPeerMessage({ to, message, threadId, expectReply, localThread }) {
+    const res = await this._rpc('message.send', {
+      to,
+      from: this.peerId,
+      cwd: this.cwd,
+      body: message,
+      ...(threadId ? { thread_id: threadId } : {}),
+      reply_expected: expectReply === true,
+    });
+    if (res.ok && expectReply === true && localThread?.startsWith('peer:')) {
+      this._awaitReply(res.resolved_to, res.thread_id, localThread);
+    }
+    return {
+      ok: res.ok,
+      msg_id: res.msg_id,
+      thread_id: res.thread_id,
+      resolved_to: res.resolved_to,
+      delivery_status: res.delivery_status,
+      hop_count: res.hop_count,
+      max_hops: res.max_hops,
+      ...(res.message ? { message: res.message } : {}),
+    };
   }
 
   _handlePush(payload) {
@@ -594,7 +604,7 @@ export class PeerBridgeWorker {
     }
     const contract = envelope.contract || null;
     const receivedAt = new Date().toISOString();
-    const promptText = buildInboundPrompt(envelope, this.cwd, senderHandle, receivedAt);
+    const promptText = buildInboundPrompt(envelope, this.cwd, senderHandle, receivedAt, this.peerSendTool);
     const workSnippet = shortSnippet(contract?.title || envelope.body, 70);
     const threadId = this._taskThread(senderHandle, envelope);
     this.sessionHost?.recordEvent({
@@ -609,24 +619,26 @@ export class PeerBridgeWorker {
     this.sessionHost?.setPeerInfo({ state: 'busy' });
     await this._sendHeartbeat('busy', `[working] ${workSnippet}`);
 
+    const readOnly = !this._isWriteAllowed(senderHandle);
     let res;
     let fatalAuthError = false;
     try {
-      res = await this.agent.runTurn(promptText, {
-        threadId,
-        readOnly: !this._isWriteAllowed(senderHandle),
-      });
+      res = this.engine
+        ? await this.engine.runTask(promptText, { threadId, readOnly, sendPeerMessage: this.sendPeerMessage })
+        : await this.agent.runTurn(promptText, { threadId, readOnly });
     } catch (err) {
       fatalAuthError = err?.status === 401;
       res = {
         text: `Error: ${err?.message || String(err)}`,
         isError: true,
         costUsd: 0,
-        totalCostUsd: this.agent.totalCostUsd,
+        totalCostUsd: this.engine ? this.engine.totalCostUsd : this.agent.totalCostUsd,
       };
     }
 
-    const costTag = `($${this.agent.totalCostUsd.toFixed(4)})`;
+    // The task's own cost and the total of this process, apart (O-22): an engine session's
+    // total_cost_usd carries its earlier tasks, so EngineTaskRunner works the task's cost out.
+    const costTag = `(task $${Number(res.costUsd || 0).toFixed(4)}, total $${Number(res.totalCostUsd || 0).toFixed(4)})`;
     const prefix = res.isError ? '[failed] ' : '';
     const finalSummary = `${prefix}${shortSnippet(res.text, 78)} ${costTag}`;
 
