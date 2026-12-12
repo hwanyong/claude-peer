@@ -1,0 +1,206 @@
+// The execution engine on the Claude Agent SDK (docs/03-agent-sdk-migration.md, P1). runEngineQuery
+// wraps one SDK query(): one prompt, run to its result message. prepareEngineConfigDir makes the
+// CLAUDE_CONFIG_DIR that claude-peer gives every query (section 7.1, choice ①: the user's global
+// CLAUDE.md, rules and skills through symbolic links, none of the user's settings.json or plugins).
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { query } from '@anthropic-ai/claude-agent-sdk';
+import { buildSanitizedCommandEnv, dropParentSessionEnv } from './tools.mjs';
+
+// Tool lists for the `tools` option. `tools` decides which built-in tools the model has at all;
+// `allowedTools` would only approve them without a prompt (section 3), so the limit is set here.
+export const READ_ONLY_TOOLS = Object.freeze(['Read', 'Glob', 'Grep']);
+export const WRITE_TOOLS = Object.freeze([...READ_ONLY_TOOLS, 'Write', 'Edit', 'Bash']);
+
+// What the engine's config folder links to in the user's ~/.claude. settings.json and plugins/ are
+// left out on purpose: they would run the user's hooks and plugins on every query (2.4, item 4).
+// CLAUDE.md names rules/code-style.md (loaded by its paths frontmatter) and skills, so those follow.
+export const CONFIG_DIR_LINKS = Object.freeze(['CLAUDE.md', 'rules', 'skills']);
+
+// Both sources are read: 'user' reads CLAUDE_CONFIG_DIR/CLAUDE.md, 'project' the CLAUDE.md of the
+// working folder and its ancestors (2.4, item 2).
+export const ENGINE_SETTING_SOURCES = Object.freeze(['user', 'project']);
+
+// 'default': a tool outside allowedTools asks for permission, and with no canUseTool to answer, the
+// SDK refuses it (a permission_denials entry). 'dontAsk' is not used: with CLAUDE_CODE_SUBPROCESS_ENV_SCRUB
+// set, Claude Code 2.1.341 runs it as 'default' anyway and writes "Permission mode forced to default"
+// to stderr on every query (docs/03-agent-sdk-migration.md 2.5).
+export const ENGINE_PERMISSION_MODE = 'default';
+
+// Next to the card state (~/.claude-peer/cards, src/card.mjs), so all of claude-peer's state stays
+// in one folder the user can find, back up or delete.
+export function defaultEngineConfigDir(home = os.homedir()) {
+  return path.join(home, '.claude-peer', 'claude-config');
+}
+
+function lstatOrNull(p) {
+  try {
+    return fs.lstatSync(p);
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+// Creates dir (mode 700) and points dir/<name> at <claudeHome>/<name> for each CONFIG_DIR_LINKS name.
+// A name the user does not have gets no link, and a link left from an earlier run is removed. A real
+// file or folder under that name is not claude-peer's, so it is left alone and reported.
+// Returns { dir, linked: [names], skipped: [names the user lacks], kept: [real entries left alone] }.
+export function prepareEngineConfigDir({ dir = defaultEngineConfigDir(), claudeHome = path.join(os.homedir(), '.claude') } = {}) {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.chmodSync(dir, 0o700);
+  const linked = [];
+  const skipped = [];
+  const kept = [];
+  for (const name of CONFIG_DIR_LINKS) {
+    const target = path.join(claudeHome, name);
+    const link = path.join(dir, name);
+    const current = lstatOrNull(link);
+    if (current && !current.isSymbolicLink()) {
+      kept.push(name);
+      continue;
+    }
+    if (!lstatOrNull(target)) {
+      if (current) fs.unlinkSync(link);
+      skipped.push(name);
+      continue;
+    }
+    linked.push(name);
+    if (current && fs.readlinkSync(link) === target) continue;
+    if (current) fs.unlinkSync(link);
+    fs.symlinkSync(target, link);
+  }
+  return { dir, linked, skipped, kept };
+}
+
+// The whole environment of the SDK's `claude` child (the SDK's `env` replaces it). Starts from base
+// without the parent Claude Code session's variables, claude-peer's own settings and Anthropic
+// credentials, then sets the API key, the config folder, and CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 so
+// the child's Bash commands do not see the key (2.2, env scrub). extra is added last.
+export function buildEngineEnv({ apiKey, configDir, base = process.env, extra = {} } = {}) {
+  if (!apiKey) throw new Error('buildEngineEnv requires "apiKey"');
+  if (!configDir) throw new Error('buildEngineEnv requires "configDir"');
+  const env = dropParentSessionEnv(buildSanitizedCommandEnv(base));
+  return {
+    ...env,
+    ...extra,
+    ANTHROPIC_API_KEY: apiKey,
+    CLAUDE_CONFIG_DIR: configDir,
+    CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1',
+  };
+}
+
+// The `resume` / `sessionId` / `forkSession` options of one query. The CLI refuses a new session id
+// on a resumed session unless it forks (2.4, item 10: "--session-id with --continue or --resume also
+// needs --fork-session."), so that combination is refused here before a process starts.
+export function sessionOptions({ resume, sessionId, forkSession = false } = {}) {
+  if (forkSession && !resume) throw new Error('forkSession needs "resume": there is no session to fork');
+  if (resume && sessionId && !forkSession) {
+    throw new Error('a new "sessionId" on a resumed session needs "forkSession: true"');
+  }
+  const options = {};
+  if (resume) options.resume = resume;
+  if (sessionId) options.sessionId = sessionId;
+  if (forkSession) options.forkSession = true;
+  return options;
+}
+
+// Why a query ended. 'budget' and 'max_turns' are the card's exitReason values.
+function endReason(result) {
+  if (!result) return 'error';
+  if (result.subtype === 'error_max_budget_usd') return 'budget';
+  if (result.subtype === 'error_max_turns') return 'max_turns';
+  if (result.is_error || result.subtype !== 'success') return 'error';
+  return 'success';
+}
+
+// Runs one SDK query to its end and returns its outcome. It never throws for a failed query: an
+// Error from the SDK's iterator (it throws one after an error result, 2.2) becomes reason 'error'.
+//   prompt           the user message
+//   cwd              working folder of the query
+//   env              the whole child environment (buildEngineEnv)
+//   tools            built-in tool names (READ_ONLY_TOOLS or WRITE_TOOLS)
+//   mcpServers       SDK MCP servers by name ({ peers: createSdkMcpServer(...) }), optional
+//   mcpTools         full names of the MCP tools to allow (mcp__peers__peer_send), optional
+//   maxBudgetUsd, maxTurns   limits of this one query
+//   session          { resume, sessionId, forkSession } (sessionOptions)
+//   model, systemPromptAppend, title   optional
+//   onMessage        called with every SDK message as it arrives (the attach screen, P2)
+//   abortController, pathToClaudeCodeExecutable   passed to the SDK when given
+// Returns { reason: 'success' | 'error' | 'max_turns' | 'budget', result, isError, subtype,
+//   terminalReason, totalCostUsd, numTurns, sessionId, errors, permissionDenials, thrown, stderr }.
+// totalCostUsd is the SDK's total_cost_usd: on a resumed or forked session it carries the cost the
+// session's transcript saved before this query too (sdk.d.ts SDKResultError.total_cost_usd).
+export async function runEngineQuery({
+  prompt,
+  cwd,
+  env,
+  tools = READ_ONLY_TOOLS,
+  mcpServers,
+  mcpTools = [],
+  maxBudgetUsd,
+  maxTurns,
+  session,
+  model,
+  systemPromptAppend,
+  title,
+  onMessage,
+  abortController,
+  pathToClaudeCodeExecutable,
+} = {}) {
+  if (typeof prompt !== 'string' || !prompt) throw new Error('runEngineQuery requires a "prompt"');
+  if (!cwd) throw new Error('runEngineQuery requires "cwd"');
+  if (!env?.CLAUDE_CONFIG_DIR || !env.ANTHROPIC_API_KEY) throw new Error('runEngineQuery requires "env" from buildEngineEnv');
+  const options = {
+    cwd,
+    env,
+    tools: [...tools],
+    allowedTools: [...tools, ...mcpTools],
+    permissionMode: ENGINE_PERMISSION_MODE,
+    settingSources: [...ENGINE_SETTING_SOURCES],
+    systemPrompt: { type: 'preset', preset: 'claude_code', ...(systemPromptAppend ? { append: systemPromptAppend } : {}) },
+    includeHookEvents: true,
+    strictMcpConfig: true,
+    ...sessionOptions(session),
+  };
+  if (mcpServers) options.mcpServers = mcpServers;
+  if (maxBudgetUsd !== undefined) options.maxBudgetUsd = maxBudgetUsd;
+  if (maxTurns !== undefined) options.maxTurns = maxTurns;
+  if (model) options.model = model;
+  if (title) options.title = title;
+  if (abortController) options.abortController = abortController;
+  if (pathToClaudeCodeExecutable) options.pathToClaudeCodeExecutable = pathToClaudeCodeExecutable;
+  const stderrLines = [];
+  options.stderr = (text) => {
+    stderrLines.push(String(text));
+    if (stderrLines.length > 50) stderrLines.shift();
+  };
+
+  let result = null;
+  let sessionId = options.sessionId ?? null;
+  let thrown = null;
+  try {
+    for await (const message of query({ prompt, options })) {
+      if (message.session_id) sessionId = message.session_id;
+      if (message.type === 'result') result = message;
+      if (onMessage) onMessage(message);
+    }
+  } catch (error) {
+    thrown = error;
+  }
+  return {
+    reason: endReason(result),
+    result: result?.result ?? null,
+    isError: result ? Boolean(result.is_error) : true,
+    subtype: result?.subtype ?? null,
+    terminalReason: result?.terminal_reason ?? null,
+    totalCostUsd: result?.total_cost_usd ?? 0,
+    numTurns: result?.num_turns ?? 0,
+    sessionId,
+    errors: result?.errors ?? [],
+    permissionDenials: result?.permission_denials ?? [],
+    thrown: thrown ? String(thrown.message ?? thrown) : null,
+    stderr: stderrLines.join('').trim(),
+  };
+}

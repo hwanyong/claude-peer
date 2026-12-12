@@ -92,12 +92,10 @@ PROBE_CLAUDE_EXE=<로컬 설치의 claude> node docs/03-agent-sdk-probe.mjs <SMB
 
 ### 2.3 재지 않은 것
 
-P0 항목 열한 가지(자동 compact · `settingSources` 와 CLAUDE.md · 응답 없는 서버 · 사용자 훅 · 플러그인 · SDK 세션끼리 `ListAgents` · 세션 이름 · query 마다 훅 · claude.ai 커넥터 · SMB 위 실행 파일 · `claude agents` 목록 · `sessionId` 와 `forkSession`)는 2026-12-12 에 쟀다. 값은 2.4절에 있다.
+P0 항목 열한 가지(자동 compact · `settingSources` 와 CLAUDE.md · 응답 없는 서버 · 사용자 훅 · 플러그인 · SDK 세션끼리 `ListAgents` · 세션 이름 · query 마다 훅 · claude.ai 커넥터 · SMB 위 실행 파일 · `claude agents` 목록 · `sessionId` 와 `forkSession`)는 2026-12-12 에 쟀다. 값은 2.4절에 있다. P1 항목 두 가지(목록 밖 도구의 거절 · 한도에 걸린 `result`)는 2026-12-12 에 `src/engine.mjs` 로 쟀다. 값은 2.5절에 있다.
 
 | 항목 | 왜 필요한가 | 잴 단계 |
 |---|---|---|
-| `permissionMode: 'dontAsk'` 에서 목록 밖 도구가 거절되는지 | read-only 를 `tools` 목록만으로 지키는지 확인 | P1 |
-| `maxBudgetUsd` · `maxTurns` 에 걸렸을 때의 `result` 모양 | 카드 `exitReason`(`budget` · `max_turns`)을 정한다 | P1 |
 | `includePartialMessages` 로 attach 화면에 글자를 흘려 보내는 것 | `src/tui.mjs` | P2 |
 | 사용자 `~/.claude` + `['user']` 에서 사용자의 실제 훅 4 + 3개(SessionStart · PreToolUse)가 query 마다 더하는 시간 | 2.4절 항목 7 은 임시 설정 폴더의 표식 훅으로만 쟀다. 사용자 `~/.claude` 로 `'user'` 를 넣어 띄우지 않았다 | 7절에서 ② + `'user'` 를 고를 때 |
 | claude.ai 로그인으로 띄우면 커넥터가 보이는지 | 2.4절 항목 8 은 API 키 + `settingSources: []` 한 조합만 쟀다. 두 원인을 나누지 않았다 | 필요할 때 |
@@ -129,6 +127,28 @@ P0 항목 열한 가지(자동 compact · `settingSources` 와 CLAUDE.md · 응�
 | 9 | SMB 위 `node_modules` 의 실행 파일 | `npm install` 70.38 초(로컬 8.5 초). `codesign -v` 종료 코드 0. `basic` 의 init 까지 / 끝까지: 첫 실행 14,834 / 15,946 ms, 두 번째 3,241 / 4,134 ms, 세 번째 751 / 1,800 ms. `PROBE_CLAUDE_EXE` 로 로컬 디스크의 실행 파일을 `pathToClaudeCodeExecutable` 에 주면 728 / 1,791 ms. `SIGKILL` 은 나지 않았다 | `basic`(SMB 위 설치 폴더) | 없는 경로를 준 판: 6 ms 에 `executable_not_found`(「Claude Code native binary not found at /nonexistent/claude」) |
 | 10 | `claude agents` 목록 | 사용자 `~/.claude` 로 띄운 SDK 세션이 도는 동안 `claude agents --json --all` 20개 중에 `name: k62-sdk-probe`, `kind: interactive`, `status: busy`, `sessionId` 가 같은 줄이 있었다. 임시 설정 폴더로 띄운 세션은 사용자의 목록 19개 중에 없었다 | `usercfg` · `pair` | - |
 | 10 | `sessionId` · `forkSession` | `sessionId` 로 준 UUID 가 `result.session_id` 와 같았다. `resume` + `forkSession: true` + `sessionId` 의 새 세션은 그 UUID 로 만들어졌고 앞 세션의 낱말 `HERON-2208` 을 답했다. 두 세션 파일이 모두 남았다 | `sessionid` | `fresh`(resume 없이 새 `sessionId`): UNKNOWN. `nofork`(resume + `sessionId`, fork 없음): 종료 코드 1, stderr 「--session-id with --continue or --resume also needs --fork-session.」 |
+
+### 2.5 P1 실측
+
+2026-12-12 에 카드 k63 의 확인 스크립트(`check.mjs`, 저장소 밖 job tmp 에 두었다)로 쟀다. 스크립트는 `src/engine.mjs` 의 `runEngineQuery` · `prepareEngineConfigDir` · `buildEngineEnv` 를 직접 불렀다. 조건은 2.4절과 같고(SDK 0.3.341, 실행 파일 2.1.341, `claude-haiku-5-5`) 다른 것은 세 가지다.
+- SDK 는 저장소의 `package.json` 으로 설치했다(`dependencies` 에 `@anthropic-ai/claude-agent-sdk` `0.3.341`). `npm install` 이 peerDependencies 세 가지(`@anthropic-ai/sdk` 1.20.0 · `zod` 4.6.7 · `@modelcontextprotocol/sdk` 1.32.2)를 함께 설치했고, `node_modules` 의 최상위 항목은 99개였다.
+- 전용 설정 폴더는 `$TMPDIR/k63-run/home/.claude-peer/claude-config`(`defaultEngineConfigDir(<임시 HOME>)`)에 만들었다. 링크 대상만 사용자의 `~/.claude` 다. 자식의 `HOME` 은 사용자 HOME 그대로다.
+- 작업 폴더는 `$TMPDIR/k63-run/work/<방식>` 이다. 항목 6 만 claude-peer 저장소 루트를 작업 폴더로 썼다(사용자 auto memory 의 폴더 이름이 작업 폴더에서 정해지므로).
+
+비용: 결과를 남긴 query 29회의 `total_cost_usd` 합은 $0.0989 다. resume · fork 한 query 2회는 그 값이 세션 누계라 앞 query 의 값($0.00368 · $0.00403)을 빼면 $0.0912 다. 그중 2회는 엔진의 `permissionMode` 를 `default` 로 바꾼 뒤 항목 1 을 다시 돌린 것이다(결과는 같았다).
+
+| # | 항목 | 잰 값 | 명령 | 일부러 깬 것 |
+|---|---|---|---|---|
+| 1 | read-only 목록의 파일 쓰기 | `tools` `Read` · `Glob` · `Grep`: init 도구 목록이 그 세 개였고 답이 `CANNOT`, `out.txt` 없음. 쓰기 허용 목록(`Write` · `Edit` · `Bash` 를 더한 것): `Write` 를 불러 `out.txt` 가 생겼다 | `check write ok` · `check write rw` | read-only 목록에 `Write` 를 넣은 판: `Write` 를 불러 `out.txt` 가 생겼다 |
+| 2 | `permissionMode` | `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` 에서 `dontAsk` 를 주면 stderr 에 「⚠ Permission mode forced to default — CLAUDE_CODE_SUBPROCESS_ENV_SCRUB is set (allowed_non_write_users hardening). Declare allowedTools explicitly, or set CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=0 to opt out.」 가 나왔다. `allowedTools` 를 주어도 같았다. `tools` `[Read, Write]` · `allowedTools` `[Read]` 로 SDK 를 직접 부르면 `dontAsk` · `default` 모두 `Write` 가 `permission_denials` 에 들어갔고(tool_result 「Claude requested permissions to write to … but you haven't granted it yet.」) 파일이 생기지 않았다. `default` 는 stderr 경고가 없었다. 그래서 엔진은 `default` 를 쓰고 `allowedTools` 를 `tools` 와 같은 목록으로 준다. `tools` 밖의 도구(read-only 에서 `Bash`)는 init 도구 목록에 없어 모델이 부르지 못했다(답 `NO-BASH`, `permission_denials` 0) | `check deny ok` · `check deny sdk-dontask` · `check deny sdk-default` | - |
+| 3 | `maxTurns` 에 걸림 | `maxTurns: 1` 에 Read 세 번이 필요한 일: `subtype` `error_max_turns`, `is_error` `true`, `terminal_reason` `max_turns`, `num_turns` 2, `errors` 「Reached maximum number of turns (1)」, `result` 빈 문자열. 그 뒤 iterator 가 `Error`(「Claude Code returned an error result: Reached maximum number of turns (1)」)를 던졌다. 엔진의 `reason` 은 `max_turns` | `check limit turns` | 한도를 크게 둔 판(`maxTurns: 10` · `maxBudgetUsd: 0.2`): `success`, `num_turns` 4, 세 낱말을 답했다 |
+| 3 | `maxBudgetUsd` 에 걸림 | `maxBudgetUsd: 0.0001`: `subtype` `error_max_budget_usd`, `is_error` `true`, `terminal_reason` `budget_exhausted`, `num_turns` 1, `errors` 「Reached maximum budget ($0.0001)」. `total_cost_usd` 는 $0.00385 로 한도를 넘었다. 한도 검사가 API 호출 하나가 끝난 뒤에 있으므로 한 호출만큼 넘을 수 있다. 그 뒤 iterator 가 `Error` 를 던졌다. 엔진의 `reason` 은 `budget` | `check limit budget` | 위와 같다 |
+| 3 | 결과 메시지 없는 실패 | `pathToClaudeCodeExecutable` 을 없는 경로로 주면 결과 메시지 없이 iterator 가 「Claude Code native binary not found at /nonexistent/claude …」 를 던졌다. 엔진은 던지지 않고 `reason` `error`, `isError` `true`, `thrown` 에 그 메시지를 돌려줬다(API 호출 없음) | `thrown.mjs` | - |
+| 4 | 전용 설정 폴더의 CLAUDE.md · rules · skills | 링크 세 개(`CLAUDE.md` · `rules` · `skills`)를 둔 판에서 `sample.mjs` 를 Read 한 뒤 `~/.claude/CLAUDE.md` 의 `Mac17,14` 와 `rules/code-style.md` 의 JSON-LD 예외 날짜 `2026-10-15` 를 답했다. init `skills` 33개에 사용자 `~/.claude/skills/` 의 스킬 14개(`synced` 를 뺀 전부)가 있었다. Read 없이 물은 판은 `Mac17,14` 와 `NONE` 이었다. `code-style.md` 는 `paths` 에 맞는 파일을 Read 한 뒤에만 문맥에 들어왔다 | `check config ok` · `check config noread` | `CLAUDE.md` 링크를 지운 판: 1번 답 `NONE`. `rules` 링크를 지운 판: 2번 답 `NONE`. `skills` 링크를 지운 판: init `skills` 19개, 사용자 스킬 0개 |
+| 5 | 사용자 훅 · 플러그인 | 위 정상 판에서 `includeHookEvents: true` 의 `hook_*` 이벤트 0. init `plugins` 는 내장 5개(`cc-plugin-agents-md` · `cc-plugin-telemetry` · `cc-plugin-privacy` · `cc-plugin-plugin-authoring` · `cc-plugin-verbs`)뿐이었다 | `check config ok` | 전용 폴더에 `settings.json` → `~/.claude/settings.json` 링크를 둔 판(한 번 돌리고 지웠다): `hook_*` 이벤트 18개(SessionStart · UserPromptSubmit · PreToolUse · PostToolUse · PostToolBatch · Stop 의 `hook_started` · `hook_response`), init `plugins` 에 사용자 플러그인 `uhd-kanban`, init `skills` 35개 |
+| 6 | 프로젝트 auto memory | 작업 폴더가 claude-peer 저장소 루트일 때 전용 폴더에서는 사용자 `~/.claude/projects/-Users-uhd-LOCAL-01-01-Projects-claude-peer/memory/MEMORY.md` 를 읽지 않았다(`precomposeunicode` 를 묻자 `NO`). auto memory 폴더는 `<전용 폴더>/projects/-Users-uhd-LOCAL-01-01-Projects-claude-peer/memory/` 로 잡혔다. 설정 키 `autoMemoryDirectory` 에 사용자의 그 memory 폴더 경로를 주면 두 방법 모두 `YES` 였고 auto memory 폴더가 그 경로였다: 전용 폴더의 `settings.json`(그 키 하나만 둔 새 파일), SDK 의 `settings` 옵션 | `check memory ok` · `check memory settings-file` · `check memory settings-option` | 키를 두지 않은 판이 `check memory ok` 다 |
+| 7 | Bash 자식의 환경 변수 이름 | `buildEngineEnv` 의 env(scrub 켬): 이름 46개, `ANTHROPIC_API_KEY` · `CLAUDE_CODE_MESSAGING_TOKEN` · `CLAUDE_CONFIG_DIR` 없음. `CLAUDE` 로 시작하는 이름은 15개였다. 그중 `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS` · `CLAUDE_CODE_HOST_SHORT_TEMP_DIRS` 는 확인 스크립트를 띄운 Claude Code 세션의 환경에 있고 `PARENT_SESSION_ENV` 가 일부러 남기는 이름이다. 나머지 13개는 2.2절 env scrub 의 개수와 같다(이름끼리 대조하지는 않았다). 값은 출력하지 않았다 | `check env ok` | `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` 를 뺀 판: 이름 49개, `ANTHROPIC_API_KEY` · `CLAUDE_CODE_MESSAGING_TOKEN` · `CLAUDE_CONFIG_DIR` 가 보였다 |
+| 8 | `resume` · `forkSession` | 새 `sessionId` 로 낱말 `OSPREY-5521` 을 준 query 의 `session_id` 가 그 UUID 였다. `resume` query 가 `OSPREY-5521` 을 답했다. `resume` + 새 `sessionId` + `forkSession: true` 는 그 새 UUID 로 만들어졌고 `OSPREY-5521` 을 답했다. `resume` · fork query 의 `total_cost_usd` 는 앞 query 의 값을 포함한 누계였다($0.00368 → $0.00403 → $0.00434) | `check resume ok` | 새 `sessionId` 만 준 판: `UNKNOWN`. `resume` + `sessionId`(fork 없음): 엔진이 프로세스를 띄우기 전에 「a new "sessionId" on a resumed session needs "forkSession: true"」 를 던졌다 |
 
 ## 3. 대응표
 
