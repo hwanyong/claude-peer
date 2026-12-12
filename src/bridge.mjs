@@ -619,7 +619,9 @@ export class PeerBridgeWorker {
     this.sessionHost?.setPeerInfo({ state: 'busy' });
     await this._sendHeartbeat('busy', `[working] ${workSnippet}`);
 
-    const readOnly = !this._isWriteAllowed(senderHandle);
+    // A task's own setting can only narrow the local one (src/tools.mjs isReadOnlyFor): with the local
+    // user read-only (config.json readOnly, or /readonly on in attach), every peer task is read-only too.
+    const readOnly = !this._isWriteAllowed(senderHandle) || this.agent.toolset?.getReadOnly?.() === true;
     let res;
     let fatalAuthError = false;
     try {
