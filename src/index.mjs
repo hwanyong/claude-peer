@@ -42,6 +42,7 @@ export {
 export {
   EngineTaskRunner,
   ThreadSessionStore,
+  createEngineRunner,
   threadSessionsPath,
 } from './engine-runner.mjs';
 export {

@@ -1,4 +1,6 @@
 // claude-peer card --between-turns: the real CLI and worker against a local mock of the Messages API.
+// The worker's engine (src/engine-runner.mjs) runs Claude Code, which gets the mock as
+// ANTHROPIC_BASE_URL (--base-url) with a made-up key, so no request reaches the real API.
 // The between-turns command is a node script that answers each call from a plan file.
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
@@ -30,7 +32,24 @@ process.exitCode = step.code;
 `,
 );
 
-// Messages API mock: each request body is kept; the answer is a text-only end_turn after delayMs.
+// Claude Code streams every request, so the mock answers in server-sent events.
+function writeTextEvents(res, id, model, text) {
+  res.writeHead(200, { 'content-type': 'text/event-stream' });
+  const events = [
+    { type: 'message_start', message: { id, type: 'message', role: 'assistant', model, content: [], stop_reason: null, usage: { input_tokens: 1, output_tokens: 1 } } },
+    { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+    { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } },
+    { type: 'content_block_stop', index: 0 },
+    { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 1 } },
+    { type: 'message_stop' },
+  ];
+  for (const evt of events) res.write(`event: ${evt.type}\ndata: ${JSON.stringify(evt)}\n\n`);
+  res.end();
+}
+
+// Messages API mock: each task request body is kept; the answer is a text-only end_turn after delayMs.
+// Claude Code also asks for a session title, in a request without tools: that one is answered at once
+// and not kept.
 let requests = [];
 let delayMs = 0;
 let baseUrl = '';
@@ -38,18 +57,12 @@ const server = http.createServer((req, res) => {
   const chunks = [];
   req.on('data', (c) => chunks.push(c));
   req.on('end', () => {
-    requests.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-    setTimeout(() => {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({
-        id: `m${requests.length}`,
-        type: 'message',
-        role: 'assistant',
-        content: [{ type: 'text', text: `answer ${requests.length}` }],
-        stop_reason: 'end_turn',
-        usage: { input_tokens: 1, output_tokens: 1 },
-      }));
-    }, delayMs);
+    if (req.method !== 'POST') return res.end();
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+    if (!body.tools?.length) return writeTextEvents(res, 'title', body.model, 'title');
+    requests.push(body);
+    const n = requests.length;
+    setTimeout(() => writeTextEvents(res, `m${n}`, body.model, `answer ${n}`), delayMs);
   });
 });
 
@@ -108,10 +121,16 @@ async function watch(c, sessionId, done, timeoutMs = 20_000) {
 const ended = (e) => !['working', 'idle'].includes(e.state);
 const calls = (c) => fs.readFileSync(path.join(c.cwd, 'calls.log'), 'utf8').split('\n').filter(Boolean).length;
 
+// The text of the last user message, without the system reminders Claude Code adds to it. Claude Code
+// puts its environment text in a system-role message after it.
 function lastUserText(body) {
-  const last = body.messages.at(-1);
-  assert.equal(last.role, 'user');
-  return typeof last.content === 'string' ? last.content : last.content.map((b) => b.text).join('');
+  const last = [...body.messages].reverse().find((m) => m.role === 'user');
+  assert.ok(last, 'the request has a user message');
+  if (typeof last.content === 'string') return last.content;
+  return last.content
+    .filter((b) => b.type === 'text' && !b.text.startsWith('<system-reminder>'))
+    .map((b) => b.text)
+    .join('');
 }
 
 describe('card --between-turns', () => {
@@ -378,7 +397,9 @@ setInterval(() => {}, 1000);
 
     requests = [];
     const b = caseDirs('budget');
-    const bid = await launch(b, [{ code: 0, stdout: 'more' }], ['--max-budget-usd', '0.000001']);
+    // The SDK's budget also counts Claude Code's title request ($0.000012 with this mock), which comes
+    // first: below that no task request is sent at all.
+    const bid = await launch(b, [{ code: 0, stdout: 'more' }], ['--max-budget-usd', '0.00002']);
     const { entry: be } = await watch(b, bid, ended);
     assert.equal(be.state, 'blocked');
     assert.equal(be.exitReason, 'budget');

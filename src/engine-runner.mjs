@@ -220,6 +220,27 @@ const ZERO_USAGE = Object.freeze({
 
 const MISSING_API_KEY = 'Missing API key. Set CLAUDE_PEER_API_KEY in the environment or in ~/.config/claude-peer/.env, or enter one in Settings.';
 
+// The runner of a claude-peer command from loadConfig's result (src/config.mjs). overrides wins over
+// cfg: serve and tui give name and readOnly, a card gives its state file's values.
+export function createEngineRunner(cfg, overrides = {}) {
+  return new EngineTaskRunner({
+    apiKey: cfg.apiKey || '',
+    baseUrl: cfg.baseUrl,
+    model: cfg.model,
+    effort: cfg.effort,
+    cwd: cfg.cwd,
+    readOnly: cfg.readOnly,
+    context: cfg.context,
+    maxBudgetUsd: cfg.maxBudgetUsd,
+    maxTurns: cfg.maxTurns,
+    maxTokens: cfg.maxTokens,
+    streamIdleTimeoutMs: cfg.streamIdleTimeoutMs,
+    apiTimeoutMs: cfg.apiTimeoutMs,
+    maxRetries: cfg.maxRetries,
+    ...overrides,
+  });
+}
+
 // The engine of one claude-peer process: `serve`, `tui` and `ask` (docs/03-agent-sdk-migration.md P2,
 // P2b). It holds the settings attach and tui change (model, effort, key, limits, read-only), runs each
 // task as one runEngineQuery in its thread's SDK session, and gives the attach screen its events.
@@ -383,7 +404,8 @@ export class EngineTaskRunner {
     return buildEngineEnv({ apiKey: this.apiKey, configDir: this.configDir, extra });
   }
 
-  _query(prompt, { threadId, readOnly, known }) {
+  // session is the query's sessionOptions value (src/engine.mjs).
+  _query(prompt, { threadId, readOnly, session, onTranscriptPath }) {
     // maxBudgetUsd is checked against what this query spends, not against total_cost_usd: a resumed
     // query with a budget below the session's earlier total still ran (docs/03-agent-sdk-migration.md,
     // P2 section). So it is the task's budget as it is.
@@ -398,12 +420,13 @@ export class EngineTaskRunner {
         : {}),
       maxBudgetUsd,
       maxTurns: this.maxTurns,
-      session: known ? { resume: known.sessionId } : { sessionId: crypto.randomUUID() },
+      session,
       model: this.model,
       effort: this.effort,
       systemPromptAppend: DEFAULT_SYSTEM_PROMPT,
       includePartialMessages: this.includePartialMessages,
       onMessage: createEventMapper({ threadId, emit: (evt) => this._emit(evt), partial: this.includePartialMessages }),
+      onTranscriptPath,
       homeDir: this.homeDir,
       context: this.context,
     });
@@ -411,23 +434,31 @@ export class EngineTaskRunner {
 
   // Runs one task in the SDK session of threadId, after the tasks asked before it. readOnly narrows
   // the local setting for this task (the bridge decides it from allowWrite and acceptFrom); it cannot
-  // widen it. Returns { text, isError, authFailed, turns, stopReason, usage, costUsd (this task),
-  // totalCostUsd (this process), sessionCostUsd (the session), sessionId }.
-  runTask(prompt, { threadId, readOnly = false } = {}) {
+  // widen it. A card (src/card.mjs) names the SDK session itself:
+  //   session                 { resume, sessionId, forkSession } (src/engine.mjs sessionOptions); the
+  //                           thread file is then neither read nor written
+  //   previousSessionCostUsd  the session's total_cost_usd before this task (the cost a resumed or
+  //                           forked session carries, docs/03-agent-sdk-migration.md 2.5 item 8)
+  //   onTranscriptPath        gets the SDK session file when the query starts
+  // Returns { text, isError, authFailed, apiError, turns, stopReason, usage, costUsd (this task),
+  // totalCostUsd (this process), sessionCostUsd (the session), sessionId, transcriptPath }.
+  runTask(prompt, { threadId, readOnly = false, session = null, previousSessionCostUsd = 0, onTranscriptPath } = {}) {
     if (!threadId) throw new Error('runTask requires a "threadId"');
-    const run = () => this._runTask(prompt, { threadId, readOnly: readOnly === true || this.readOnly });
+    const run = () =>
+      this._runTask(prompt, { threadId, readOnly: readOnly === true || this.readOnly, session, previousSessionCostUsd, onTranscriptPath });
     const next = this._queue.then(run, run);
     this._queue = next.catch(() => {});
     return next;
   }
 
-  async _runTask(prompt, { threadId, readOnly }) {
+  async _runTask(prompt, { threadId, readOnly, session, previousSessionCostUsd, onTranscriptPath }) {
     this._emit({ type: 'turn.start', threadId, prompt });
     if (!this.apiKey) {
       const result = {
         text: `Error: ${MISSING_API_KEY}`,
         isError: true,
         authFailed: false,
+        apiError: null,
         turns: 0,
         stopReason: 'error',
         usage: { ...ZERO_USAGE },
@@ -435,23 +466,26 @@ export class EngineTaskRunner {
         totalCostUsd: this.totalCostUsd,
         sessionCostUsd: 0,
         sessionId: null,
+        transcriptPath: null,
       };
       this._emit({ type: 'turn.end', threadId, ...result, error: result.text });
       return result;
     }
-    let known = this.store?.get(threadId, this.cwd) ?? null;
-    let out = await this._query(prompt, { threadId, readOnly, known });
+    let known = session ? null : this.store?.get(threadId, this.cwd) ?? null;
+    const threadSession = () => (known ? { resume: known.sessionId } : { sessionId: crypto.randomUUID() });
+    let out = await this._query(prompt, { threadId, readOnly, session: session ?? threadSession(), onTranscriptPath });
     // A session file can be gone (the config folder was cleared): the resumed query then ends with
     // error_during_execution, cost 0 and "No conversation found with session ID: <id>" (measured with
     // Claude Code 2.1.341), and the task starts the thread again in a new session.
     if (known && out.subtype === 'error_during_execution' && NO_CONVERSATION.test(out.thrown ?? '')) {
       this.logger?.warn?.(`[claude-peer] session ${known.sessionId} of thread ${threadId} did not resume (${out.thrown}); starting a new session.`);
       known = null;
-      out = await this._query(prompt, { threadId, readOnly, known });
+      out = await this._query(prompt, { threadId, readOnly, session: threadSession(), onTranscriptPath });
     }
     // total_cost_usd of a resumed session carries its earlier tasks (2.5, item 8): the task's own
     // cost is what it added to the session.
-    const previousCost = known && out.sessionId === known.sessionId ? known.totalCostUsd ?? 0 : 0;
+    let previousCost = known && out.sessionId === known.sessionId ? known.totalCostUsd ?? 0 : 0;
+    if (session) previousCost = previousSessionCostUsd;
     const costUsd = Math.max(0, out.totalCostUsd - previousCost);
     this.totalCostUsd += costUsd;
     // A query with a result message wrote its session file; one that ended without one may not have.
@@ -464,6 +498,7 @@ export class EngineTaskRunner {
       text: outcomeText(out, { maxBudgetUsd: this.maxBudgetUsd, maxTurns: this.maxTurns }),
       isError: out.isError,
       authFailed: out.apiError === 'authentication_failed',
+      apiError: out.apiError,
       turns: out.numTurns,
       stopReason: STOP_REASONS[out.reason],
       usage,
@@ -471,6 +506,7 @@ export class EngineTaskRunner {
       totalCostUsd: this.totalCostUsd,
       sessionCostUsd: out.totalCostUsd,
       sessionId: out.sessionId,
+      transcriptPath: out.transcriptPath,
     };
     this._emit({
       type: 'turn.end',

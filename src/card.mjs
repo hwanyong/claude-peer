@@ -1,10 +1,11 @@
-// Card mode: one uhd-kanban card run as a detached background process (claude-peer card).
-// Each session leaves two files in the cards folder that stay after the process ends:
+// Card mode: one uhd-kanban card run as a detached background process (claude-peer card) on the Agent
+// SDK engine (src/engine-runner.mjs, docs/03-agent-sdk-migration.md P3). The card's session id is its
+// SDK session id, and each task is one query in that session. Each session leaves two files in the
+// cards folder that stay after the process ends:
 //   <sessionId>.json   state file (state, pid, limits, cost), written to a temp file and renamed
-//   <sessionId>.jsonl  transcript, one line per message, with the field names of Claude Code's
-//                      transcripts ({type, cwd, timestamp, sessionId, message}) so uhd-kanban's
-//                      lastTurn (lib/sessions.mjs) reads both executors
-// and <sessionId>.log, the worker's stdout and stderr.
+//   <sessionId>.log    the worker's stdout and stderr
+// The transcript is the SDK session file Claude Code writes (<engine config folder>/projects/<folder
+// name of cwd>/<sessionId>.jsonl, the state's transcriptPath), whose lines uhd-kanban's lastTurn reads.
 // These hold command output and file contents of the session, so only the user may read them: every
 // file is 0600 and the default folder and folders made here are 0700, whatever the umask. A folder
 // the user already has and names in CLAUDE_PEER_CARDS_DIR keeps its mode (cardsDirWarning).
@@ -13,9 +14,8 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { AnthropicApiError, AnthropicClient } from './anthropic.mjs';
-import { ClaudePeerAgent, closeInterruptedHistory } from './agent.mjs';
-import { createToolset, dropParentSessionEnv } from './tools.mjs';
+import { createEngineRunner } from './engine-runner.mjs';
+import { dropParentSessionEnv } from './tools.mjs';
 
 export const CARD_EXECUTOR = 'claude-peer';
 // Executor state contract 1 v1 (the document belongs to skill-kanban). exitReason is null while the
@@ -164,10 +164,6 @@ export function shortIdOf(sessionId) {
 
 export function cardStatePath(dir, sessionId) {
   return path.join(dir, `${sessionId}.json`);
-}
-
-export function cardTranscriptPath(dir, sessionId) {
-  return path.join(dir, `${sessionId}.jsonl`);
 }
 
 export function cardLogPath(dir, sessionId) {
@@ -357,33 +353,6 @@ export function findCard(dir, id) {
   return matches[0];
 }
 
-// Messages of a transcript in order, as the API takes them.
-export function readTranscriptMessages(transcriptPath) {
-  const messages = [];
-  for (const line of fs.readFileSync(transcriptPath, 'utf8').split('\n')) {
-    if (!line.trim()) continue;
-    const entry = JSON.parse(line);
-    if (entry.type !== 'user' && entry.type !== 'assistant') continue;
-    messages.push({ role: entry.message.role, content: entry.message.content });
-  }
-  return messages;
-}
-
-function transcriptLine({ sessionId, cwd, message, stopReason }) {
-  const record = {
-    type: message.role,
-    cwd,
-    timestamp: new Date().toISOString(),
-    sessionId,
-    message: {
-      role: message.role,
-      content: message.content,
-      ...(message.role === 'assistant' ? { stop_reason: stopReason } : {}),
-    },
-  };
-  return `${JSON.stringify(record)}\n`;
-}
-
 function newSessionId(dir) {
   const taken = new Set(readAllStates(dir).map((s) => s.shortId));
   for (;;) {
@@ -430,11 +399,14 @@ export async function launchCard({
     throw new Error(`--cwd "${cwd}" is not a directory.`);
   }
   let resumedFrom = null;
-  let previous = null;
   if (resume) {
-    previous = findCard(dir, resume);
-    if (!fs.existsSync(previous.transcriptPath)) {
+    const previous = findCard(dir, resume);
+    if (!previous.transcriptPath || !fs.existsSync(previous.transcriptPath)) {
       throw new Error(`Transcript of ${previous.sessionId} not found: ${previous.transcriptPath}`);
+    }
+    // claude-peer 0.2.2 wrote its own transcript into the cards folder; the SDK cannot resume it.
+    if (path.dirname(path.resolve(previous.transcriptPath)) === path.resolve(dir)) {
+      throw new Error(`Card session ${previous.shortId} was run by claude-peer 0.2.2, whose transcript ${previous.transcriptPath} the Agent SDK cannot resume.`);
     }
     resumedFrom = previous.sessionId;
   }
@@ -459,9 +431,13 @@ export async function launchCard({
     exitReason: null,
     model: cfg.model,
     effort: cfg.effort,
-    transcriptPath: cardTranscriptPath(dir, sessionId),
+    // the SDK session file, written once the first query starts (runCardWorker)
+    transcriptPath: null,
     resumedFrom,
     costUsd: 0,
+    // total_cost_usd of the SDK session after its last query: it carries the cost of the session this
+    // one was forked from, so the card's own cost is what its queries add to it (runCardWorker)
+    sessionCostUsd: 0,
     detail: null,
     maxBudgetUsd: cfg.cardMaxBudgetUsd,
     maxTurns: cfg.cardMaxTurns,
@@ -518,24 +494,19 @@ export async function launchCard({
   };
 }
 
+// The state a task result ends the session with, from the engine's end reason (stopReason) and the
+// SDK's error kind of the last failed API response (apiError 'rate_limit' after Claude Code's retries).
 function finalState(result) {
   if (result.stopReason === 'budget_exceeded') return { state: 'blocked', exitReason: 'budget' };
   if (result.stopReason === 'max_turns') return { state: 'blocked', exitReason: 'turns' };
-  if (result.isError) return { state: 'failed', exitReason: 'error', detail: result.stopReason || null };
+  if (result.isError) {
+    return {
+      state: 'failed',
+      exitReason: result.apiError === 'rate_limit' ? 'rate_limited' : 'error',
+      detail: result.text || result.stopReason || null,
+    };
+  }
   return { state: 'done', exitReason: 'finished' };
-}
-
-// A thrown task error. A 429 that is still there after the client's retries, or a rate_limit_error
-// event in a stream that began with 200, is rate_limited. detail keeps the original values.
-function failedState(err) {
-  const message = err?.message || String(err);
-  if (!(err instanceof AnthropicApiError)) return { state: 'failed', exitReason: 'error', detail: message };
-  const rateLimited = err.status === 429 || err.errorType === 'rate_limit_error';
-  return {
-    state: 'failed',
-    exitReason: rateLimited ? 'rate_limited' : 'error',
-    detail: `${err.errorType} (HTTP ${err.status}): ${message}`,
-  };
 }
 
 // The command leads its own process group, so a signal reaches what it started too. Windows has no
@@ -648,8 +619,12 @@ function remainingLimits(state, usedTurns, spentUsd) {
 
 // The card session itself (`claude-peer card-worker <sessionId>`, started by launchCard).
 // Its own environment carries UK_SESSION_ID and UK_EXECUTOR and none of PARENT_SESSION_ENV (launchCard
-// and bin/claude-peer.mjs delete them), so run_command, SessionStart, PreToolUse hooks and the
-// --between-turns command get the same values.
+// and bin/claude-peer.mjs delete them), so Bash commands, the project's hooks and the --between-turns
+// command get the same values; the engine's `claude` child starts from it too (buildEngineEnv).
+// Each task is one SDK query in the card's own SDK session, whose id is the card's session id: the
+// first task starts it (sessionId), or for a --resume forks the earlier card's session into it
+// (resume + sessionId + forkSession), and every later task resumes it (docs/03-agent-sdk-migration.md 7,
+// card turns ①). The convention context is always on, as in 0.2.2.
 // Without betweenTurns the session ends after its first task. With it, each task that ends without a
 // limit or an error is followed by the command (runBetweenTurns): its output is the next task's
 // prompt; while it prints nothing the session is idle and runs it again every idlePollSec, up to
@@ -681,42 +656,32 @@ export async function runCardWorker({ sessionId, prompt, cfg, dir = resolveCards
     });
   }
 
-  let agent = null;
+  const engine = createEngineRunner(cfg, {
+    baseUrl: state.baseUrl,
+    model: state.model,
+    effort: state.effort,
+    cwd: state.cwd,
+    readOnly: false,
+    context: true,
+    maxBudgetUsd: state.maxBudgetUsd,
+    maxTurns: state.maxTurns,
+    includePartialMessages: false,
+  });
+  const onTranscriptPath = (file) => {
+    if (state.transcriptPath === file) return;
+    state.transcriptPath = file;
+    writeCardState(dir, state);
+  };
+
   try {
-    let history = [];
+    // The earlier card's SDK session total is where a fork's total_cost_usd starts.
+    let previousSessionCostUsd = 0;
+    let session = { sessionId };
     if (state.resumedFrom) {
-      const previousTranscript = cardTranscriptPath(dir, state.resumedFrom);
-      const previous = readTranscriptMessages(previousTranscript);
-      history = closeInterruptedHistory(previous);
-      // The new transcript starts with the old one, so it alone is enough for a later --resume.
-      // Not copyFileSync, which gives the copy the mode of the source.
-      writeCardFile(state.transcriptPath, fs.readFileSync(previousTranscript));
-      for (const message of history.slice(previous.length)) {
-        writeCardFile(state.transcriptPath, transcriptLine({ sessionId, cwd: state.cwd, message, stopReason: null }), 'a');
-      }
+      const previous = readCardState(dir, state.resumedFrom);
+      previousSessionCostUsd = previous.sessionCostUsd ?? previous.costUsd ?? 0;
+      session = { resume: previous.serviceSessionId ?? previous.sessionId, sessionId, forkSession: true };
     }
-
-    const client = new AnthropicClient({ apiKey: cfg.apiKey, baseUrl: state.baseUrl });
-    const toolset = createToolset({ cwd: state.cwd, readOnly: false });
-    agent = new ClaudePeerAgent({
-      client,
-      model: state.model,
-      effort: state.effort,
-      toolset,
-      maxTurns: state.maxTurns,
-      maxTokens: cfg.maxTokens,
-      maxBudgetUsd: state.maxBudgetUsd,
-      contextCwd: state.cwd,
-      sessionId,
-      pruneHistory: false,
-      onMessage: ({ message, stopReason }) => {
-        writeCardFile(state.transcriptPath, transcriptLine({ sessionId, cwd: state.cwd, message, stopReason }), 'a');
-        state.costUsd = agent.totalCostUsd;
-        writeCardState(dir, state);
-      },
-    });
-    agent.loadThread(THREAD_ID, history);
-
     const setStatus = (runState, status) => {
       if (state.state === runState && state.status === status) return;
       Object.assign(state, { state: runState, status });
@@ -725,18 +690,23 @@ export async function runCardWorker({ sessionId, prompt, cfg, dir = resolveCards
     let nextPrompt = prompt;
     let usedTurns = 0;
     for (;;) {
-      const limits = remainingLimits(state, usedTurns, agent.totalCostUsd);
+      const limits = remainingLimits(state, usedTurns, engine.totalCostUsd);
       if (limits.blocked) {
-        finish({ ...limits.blocked, costUsd: agent.totalCostUsd });
+        finish({ ...limits.blocked, costUsd: engine.totalCostUsd });
         return 1;
       }
-      agent.updateSettings({ maxTurns: limits.maxTurns, maxBudgetUsd: limits.maxBudgetUsd });
+      engine.updateSettings({ maxTurns: limits.maxTurns, maxBudgetUsd: limits.maxBudgetUsd });
       setStatus('working', 'busy');
-      const result = await agent.runTurn(nextPrompt, { threadId: THREAD_ID });
+      const result = await engine.runTask(nextPrompt, { threadId: THREAD_ID, session, previousSessionCostUsd, onTranscriptPath });
       usedTurns += result.turns;
+      // Once Claude Code took a prompt, the session file exists and the next task resumes it.
+      if (result.transcriptPath) session = { resume: sessionId };
+      if (result.sessionCostUsd > 0) previousSessionCostUsd = result.sessionCostUsd;
+      Object.assign(state, { costUsd: engine.totalCostUsd, sessionCostUsd: previousSessionCostUsd });
+      writeCardState(dir, state);
       const ended = finalState(result);
       if (ended.state !== 'done' || !state.betweenTurns) {
-        finish({ ...ended, costUsd: agent.totalCostUsd });
+        finish({ ...ended, costUsd: engine.totalCostUsd });
         return result.isError ? 1 : 0;
       }
 
@@ -765,16 +735,14 @@ export async function runCardWorker({ sessionId, prompt, cfg, dir = resolveCards
         next = await betweenTurns();
       }
       if (next.prompt === undefined) {
-        finish({ ...next, costUsd: agent.totalCostUsd });
+        finish({ ...next, costUsd: engine.totalCostUsd });
         return next.state === 'done' ? 0 : 1;
       }
-      nextPrompt = next.prompt;
+      // trimmed as 0.2.2's runTurn trimmed every prompt (the command's output ends with a newline)
+      nextPrompt = next.prompt.trim();
     }
   } catch (err) {
-    finish({
-      ...failedState(err),
-      costUsd: agent ? agent.totalCostUsd : state.costUsd,
-    });
+    finish({ state: 'failed', exitReason: 'error', detail: err?.message || String(err), costUsd: engine.totalCostUsd });
     return 1;
   }
 }

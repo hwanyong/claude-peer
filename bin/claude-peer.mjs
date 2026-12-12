@@ -5,13 +5,13 @@ import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import {
   AnthropicClient,
-  EngineTaskRunner,
   KNOWN_MODELS,
   PeerBridgeWorker,
   SessionHost,
   callBrokerRpc,
   checkBrokerProtocol,
   connectSessionClient,
+  createEngineRunner,
   dropParentSessionEnv,
   getModelPricing,
   listActiveSessions,
@@ -250,22 +250,7 @@ function buildConfigOverrides(flags) {
 // tui (~/.claude-peer/threads/<name>.json); ask has none, so each ask starts a new SDK session.
 // readOnly is the local user's setting.
 function buildEngine(cfg, { name = null, readOnly = cfg.readOnly } = {}) {
-  return new EngineTaskRunner({
-    name,
-    apiKey: cfg.apiKey || '',
-    baseUrl: cfg.baseUrl,
-    model: cfg.model,
-    effort: cfg.effort,
-    cwd: cfg.cwd,
-    readOnly,
-    context: cfg.context,
-    maxBudgetUsd: cfg.maxBudgetUsd,
-    maxTurns: cfg.maxTurns,
-    maxTokens: cfg.maxTokens,
-    streamIdleTimeoutMs: cfg.streamIdleTimeoutMs,
-    apiTimeoutMs: cfg.apiTimeoutMs,
-    maxRetries: cfg.maxRetries,
-  });
+  return createEngineRunner(cfg, { name, readOnly });
 }
 
 async function runDoctor(flags) {

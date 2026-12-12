@@ -148,6 +148,18 @@ function pathGuardHooks(guard) {
   return { PreToolUse: [{ hooks: [preToolUse], onFailure: 'block' }] };
 }
 
+// The SDK session file of a query, as Claude Code names it: every hook input carries it as
+// transcript_path (sdk.d.ts BaseHookInput). UserPromptSubmit runs once at the start of each query,
+// before the model is asked, so the path is known while the query runs. Claude Code picks the folder
+// name from the working folder itself (long paths get a hash), so the path is taken and not worked out.
+function transcriptPathHooks(record) {
+  const userPromptSubmit = async (input) => {
+    if (input.transcript_path) record(input.transcript_path);
+    return {};
+  };
+  return { UserPromptSubmit: [{ hooks: [userPromptSubmit] }] };
+}
+
 // 'default': a tool outside allowedTools asks for permission, and with no canUseTool to answer, the
 // SDK refuses it (a permission_denials entry). 'dontAsk' is not used: with CLAUDE_CODE_SUBPROCESS_ENV_SCRUB
 // set, Claude Code 2.1.341 runs it as 'default' anyway and writes "Permission mode forced to default"
@@ -269,6 +281,8 @@ function endReason(result) {
 //   model, effort, systemPromptAppend, title   optional
 //   includePartialMessages   also pass the SDK's stream_event messages to onMessage (text as it streams)
 //   onMessage        called with every SDK message as it arrives (the attach screen, P2)
+//   onTranscriptPath called once with the query's SDK session file when the query starts (the card's
+//                    transcriptPath, P3)
 //   abortController, pathToClaudeCodeExecutable   passed to the SDK when given
 //   homeDir          the user's home: trust (~/.claude.json), the read-only folders and the project
 //                    memory folder are read from it (os.homedir() unless given)
@@ -276,8 +290,9 @@ function endReason(result) {
 //                    or CLAUDE.md (settingSources []), no auto memory, and leaves the git status and git
 //                    instructions out of the system prompt, as 0.2.2 left out its whole context block
 // Returns { reason: 'success' | 'error' | 'max_turns' | 'budget', result, isError, subtype,
-//   terminalReason, totalCostUsd, numTurns, usage, sessionId, errors, permissionDenials, apiError,
-//   thrown, stderr }. apiError is the SDK's error kind of the last failed API response
+//   terminalReason, totalCostUsd, numTurns, usage, sessionId, transcriptPath, errors, permissionDenials,
+//   apiError, thrown, stderr }. transcriptPath is null when the query ended before Claude Code took
+//   the prompt. apiError is the SDK's error kind of the last failed API response
 //   ('authentication_failed' for a key the API refused), null when no response failed.
 // totalCostUsd is the SDK's total_cost_usd: on a resumed or forked session it carries the cost the
 // session's transcript saved before this query too (sdk.d.ts SDKResultError.total_cost_usd).
@@ -297,6 +312,7 @@ export async function runEngineQuery({
   title,
   includePartialMessages = false,
   onMessage,
+  onTranscriptPath,
   abortController,
   pathToClaudeCodeExecutable,
   homeDir = os.homedir(),
@@ -306,6 +322,12 @@ export async function runEngineQuery({
   if (!cwd) throw new Error('runEngineQuery requires "cwd"');
   if (!env?.CLAUDE_CONFIG_DIR || !env.ANTHROPIC_API_KEY) throw new Error('runEngineQuery requires "env" from buildEngineEnv');
   const memoryDir = context ? projectMemoryDir(cwd, homeDir) : null;
+  let transcriptPath = null;
+  const recordTranscriptPath = (file) => {
+    if (transcriptPath === file) return;
+    transcriptPath = file;
+    if (onTranscriptPath) onTranscriptPath(file);
+  };
   const options = {
     cwd,
     env,
@@ -314,7 +336,10 @@ export async function runEngineQuery({
     permissionMode: ENGINE_PERMISSION_MODE,
     settingSources: context ? settingSourcesFor(cwd, homeDir) : [],
     systemPrompt: { type: 'preset', preset: 'claude_code', ...(systemPromptAppend ? { append: systemPromptAppend } : {}) },
-    hooks: pathGuardHooks(createPathGuard({ cwd, homeDir, memoryDir, context })),
+    hooks: {
+      ...pathGuardHooks(createPathGuard({ cwd, homeDir, memoryDir, context })),
+      ...transcriptPathHooks(recordTranscriptPath),
+    },
     includeHookEvents: true,
     strictMcpConfig: true,
     settings: engineSettings({ context, memoryDir }),
@@ -361,6 +386,7 @@ export async function runEngineQuery({
     numTurns: result?.num_turns ?? 0,
     usage: result?.usage ?? null,
     sessionId,
+    transcriptPath,
     errors: result?.errors ?? [],
     permissionDenials: result?.permission_denials ?? [],
     apiError,
