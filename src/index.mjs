@@ -40,6 +40,11 @@ export {
   subscribeBrokerChannel,
 } from './bridge.mjs';
 export {
+  EngineTaskRunner,
+  ThreadSessionStore,
+  threadSessionsPath,
+} from './engine-runner.mjs';
+export {
   SessionHost,
   connectSessionClient,
   listActiveSessions,

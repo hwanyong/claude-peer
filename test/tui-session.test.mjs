@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,11 +9,10 @@ import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { AnthropicClient } from '../src/anthropic.mjs';
-import { ClaudePeerAgent } from '../src/agent.mjs';
 import { PeerBridgeWorker, createLineSplitter, encodeFrame } from '../src/bridge.mjs';
 import { calculateUsageCostUsd, resolveModel } from '../src/config.mjs';
+import { EngineTaskRunner } from '../src/engine-runner.mjs';
 import { SessionHost, connectSessionClient } from '../src/session.mjs';
-import { createToolset } from '../src/tools.mjs';
 import {
   applySessionEventToState,
   createTuiState,
@@ -129,8 +129,28 @@ describe('3) effort parameter & legacy 400 fallback', () => {
   });
 });
 
-describe('4) SessionHost <-> connectSessionClient live IPC', () => {
-  let wsDir, cfgDir, prevConfigEnv, sessionDir, host, conn, requests;
+// A Messages API message as the server-sent events Claude Code reads (it streams every request).
+function writeMessageEvents(res, message) {
+  res.writeHead(200, { 'content-type': 'text/event-stream' });
+  const events = [{ type: 'message_start', message: { ...message, content: [], stop_reason: null, usage: { input_tokens: message.usage.input_tokens, output_tokens: 1 } } }];
+  message.content.forEach((block, index) => {
+    if (block.type === 'text') {
+      events.push({ type: 'content_block_start', index, content_block: { type: 'text', text: '' } });
+      events.push({ type: 'content_block_delta', index, delta: { type: 'text_delta', text: block.text } });
+    } else {
+      events.push({ type: 'content_block_start', index, content_block: { ...block, input: {} } });
+      events.push({ type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: JSON.stringify(block.input) } });
+    }
+    events.push({ type: 'content_block_stop', index });
+  });
+  events.push({ type: 'message_delta', delta: { stop_reason: message.stop_reason }, usage: { output_tokens: message.usage.output_tokens } });
+  events.push({ type: 'message_stop' });
+  for (const evt of events) res.write(`event: ${evt.type}\ndata: ${JSON.stringify(evt)}\n\n`);
+  res.end();
+}
+
+describe('4) SessionHost <-> connectSessionClient live IPC', { timeout: 120_000 }, () => {
+  let wsDir, cfgDir, prevConfigEnv, sessionDir, host, conn, requests, mockServer;
   const events = [];
 
   before(async () => {
@@ -148,22 +168,41 @@ describe('4) SessionHost <-> connectSessionClient live IPC', () => {
         stop_reason: 'tool_use',
         content: [
           { type: 'text', text: 'Reading file.' },
-          { type: 'tool_use', id: 'tu_1', name: 'read_file', input: { path: 'note.txt' } },
+          { type: 'tool_use', id: 'tu_1', name: 'Read', input: { file_path: path.join(wsDir, 'note.txt') } },
         ],
         usage: { input_tokens: 100, output_tokens: 20 },
       },
       { id: 'm2', stop_reason: 'end_turn', content: [{ type: 'text', text: 'Done reading.' }], usage: { input_tokens: 120, output_tokens: 10 } },
     ];
-    const client = new AnthropicClient({
-      apiKey: 'sk-ant-test-1234567890abcd',
-      sleepImpl: async () => {},
-      fetchImpl: async (_url, init) => {
-        requests.push(JSON.parse(init.body));
-        return jsonResponse(200, queue.shift());
-      },
+    // The engine's claude child gets this stand-in as ANTHROPIC_BASE_URL with a made-up key, so no
+    // request reaches the real API.
+    mockServer = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (c) => (body += c));
+      req.on('end', () => {
+        if (req.method !== 'POST') return res.end();
+        const parsed = JSON.parse(body);
+        // Claude Code also asks for a session title, in a request without tools: it does not take
+        // an answer from the queue.
+        if (!parsed.tools?.length) {
+          writeMessageEvents(res, { type: 'message', role: 'assistant', model: parsed.model, stop_reason: 'end_turn', content: [{ type: 'text', text: 'title' }], usage: { input_tokens: 1, output_tokens: 1 } });
+          return;
+        }
+        requests.push(parsed);
+        writeMessageEvents(res, { type: 'message', role: 'assistant', model: parsed.model, ...queue.shift() });
+      });
     });
-    const agent = new ClaudePeerAgent({ client, model: 'sonnet', toolset: createToolset({ cwd: wsDir }) });
-    host = new SessionHost({ sessionId: 'cp_test1', name: 'tst', agent, cwd: wsDir, sessionDir });
+    await new Promise((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+    const engine = new EngineTaskRunner({
+      name: 'tst',
+      apiKey: 'sk-ant-test-1234567890abcd',
+      baseUrl: `http://127.0.0.1:${mockServer.address().port}`,
+      model: 'sonnet',
+      cwd: wsDir,
+      homeDir: cfgDir,
+      maxRetries: 0,
+    });
+    host = new SessionHost({ sessionId: 'cp_test1', name: 'tst', engine, cwd: wsDir, sessionDir });
     await host.start();
     conn = await connectSessionClient({ target: 'cp_test1', sessionDir, onEvent: (e) => events.push(e) });
   });
@@ -171,6 +210,7 @@ describe('4) SessionHost <-> connectSessionClient live IPC', () => {
   after(async () => {
     try { conn?.close(); } catch {}
     try { await host?.stop(); } catch {}
+    if (mockServer) await new Promise((resolve) => mockServer.close(resolve));
     if (prevConfigEnv === undefined) delete process.env.CLAUDE_PEER_CONFIG;
     else process.env.CLAUDE_PEER_CONFIG = prevConfigEnv;
     fs.rmSync(wsDir, { recursive: true, force: true });
@@ -199,7 +239,7 @@ describe('4) SessionHost <-> connectSessionClient live IPC', () => {
     assert.ok(types.includes('turn.start'));
     assert.ok(types.includes('text.delta'));
     const ts = events.find((e) => e.type === 'tool.start');
-    assert.equal(ts.name, 'read_file');
+    assert.equal(ts.name, 'Read');
     assert.equal(ts.id, 'tu_1');
     assert.ok(types.includes('tool.end'));
     assert.ok(events.filter((e) => e.type === 'text.delta').map((e) => e.text).join('').includes('Done reading.'));
@@ -221,7 +261,7 @@ describe('4) SessionHost <-> connectSessionClient live IPC', () => {
     assert.equal(out.settings.model, 'claude-opus-5-5');
     assert.equal(out.settings.effort, 'high');
     assert.equal(out.settings.readOnly, true);
-    assert.equal(host.agent.model, 'claude-opus-5-5');
+    assert.equal(host.engine.model, 'claude-opus-5-5');
     await waitFor(() => events.some((e) => e.type === 'config.updated'));
 
     assert.equal(fs.existsSync(path.join(wsDir, '.env')), false);
@@ -277,7 +317,7 @@ describe('4) SessionHost <-> connectSessionClient live IPC', () => {
     await new Promise((resolve) => broker.listen(brokerSock, resolve));
     const errors = [];
     const worker = new PeerBridgeWorker({
-      name: 'tst', agent: host.agent, sockPath: brokerSock, sessionHost: host,
+      name: 'tst', engine: host.engine, sockPath: brokerSock, sessionHost: host,
       logger: { error: (m) => errors.push(m) },
     });
     try {

@@ -1,5 +1,5 @@
-// Peer tasks of `claude-peer serve` on the Agent SDK engine (docs/03-agent-sdk-migration.md, P2).
-// EngineTaskRunner runs one task as one runEngineQuery (src/engine.mjs): it resumes the SDK session of
+// Tasks of `claude-peer serve`, `tui` and `ask` on the Agent SDK engine (docs/03-agent-sdk-migration.md,
+// P2 and P2b). EngineTaskRunner runs one task as one runEngineQuery (src/engine.mjs): it resumes the SDK session of
 // the task's thread (ThreadSessionStore), gives the model peer_send through an SDK MCP server, turns
 // the SDK's messages into the attach screen's events, and works out what the task cost.
 import crypto from 'node:crypto';
@@ -9,11 +9,12 @@ import path from 'node:path';
 import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod/v4';
 import { DEFAULT_SYSTEM_PROMPT } from './agent.mjs';
+import { AnthropicClient } from './anthropic.mjs';
+import { maskApiKey, normalizeEffort, resolveModel } from './config.mjs';
 import { PEER_SEND_DEF, callPeerSend } from './tools.mjs';
 import {
-  READ_ONLY_TOOLS,
-  WRITE_TOOLS,
   buildEngineEnv,
+  engineTools,
   defaultEngineConfigDir,
   prepareEngineConfigDir,
   runEngineQuery,
@@ -205,60 +206,165 @@ function outcomeText(out, { maxBudgetUsd, maxTurns }) {
   return `Error: ${detail}`;
 }
 
+// stopReason of a task result, in the old engine's words (src/agent.mjs runTurn): `ask` prints it and
+// the attach screen and the card read it.
+const STOP_REASONS = Object.freeze({ success: 'end_turn', budget: 'budget_exceeded', max_turns: 'max_turns', error: 'error' });
+
+const ZERO_USAGE = Object.freeze({
+  turns: 0,
+  input_tokens: 0,
+  output_tokens: 0,
+  cache_creation_input_tokens: 0,
+  cache_read_input_tokens: 0,
+});
+
+const MISSING_API_KEY = 'Missing API key. Set CLAUDE_PEER_API_KEY in the environment or in ~/.config/claude-peer/.env, or enter one in Settings.';
+
+// The engine of one claude-peer process: `serve`, `tui` and `ask` (docs/03-agent-sdk-migration.md P2,
+// P2b). It holds the settings attach and tui change (model, effort, key, limits, read-only), runs each
+// task as one runEngineQuery in its thread's SDK session, and gives the attach screen its events.
+// Tasks run one at a time, in the order they were asked: a prompt typed in attach and a peer task
+// share the process (the old engine queued them the same way).
 export class EngineTaskRunner {
-  //   name            the serve's --name: names the thread file
-  //   apiKey, baseUrl, model, effort, cwd   from loadConfig
+  //   name            the serve's or tui's --name: names the thread file. Without one (ask) every task
+  //                   starts a new SDK session and no thread file is written
+  //   apiKey, baseUrl, model, effort, cwd, maxTokens, context   from loadConfig. An empty apiKey is
+  //                   allowed (tui asks for one in Settings); a task without one fails at once
+  //   readOnly        the local user's setting: every task of this process is read-only when it is set
   //   maxBudgetUsd, maxTurns   limits of one task (0 budget: no limit)
   //   streamIdleTimeoutMs, apiTimeoutMs, maxRetries   network limits of the `claude` child (src/config.mjs)
-  //   onEvent         gets every attach event (SessionHost.recordEvent)
   //   homeDir         the user's home: ~/.claude-peer and ~/.claude are read from it
   //   includePartialMessages   stream the answer's text to the attach screen as it arrives
   constructor({
-    name,
-    apiKey,
-    baseUrl,
+    name = null,
+    apiKey = '',
+    baseUrl = '',
     model,
     effort = null,
     cwd,
+    readOnly = false,
+    context = false,
     maxBudgetUsd = 0,
     maxTurns,
+    maxTokens,
     streamIdleTimeoutMs,
     apiTimeoutMs,
     maxRetries,
-    onEvent = null,
     homeDir = os.homedir(),
     includePartialMessages = true,
     logger = console,
   } = {}) {
-    if (!name) throw new Error('EngineTaskRunner requires a "name"');
-    if (!apiKey) throw new Error('EngineTaskRunner requires an "apiKey"');
     if (!cwd) throw new Error('EngineTaskRunner requires a "cwd"');
-    this.apiKey = apiKey;
-    this.baseUrl = baseUrl;
-    this.model = model;
-    this.effort = effort;
+    this.apiKey = apiKey || '';
+    this.baseUrl = baseUrl || '';
+    this.model = resolveModel(model);
+    this.effort = normalizeEffort(effort);
     this.cwd = cwd;
-    this.maxBudgetUsd = Number(maxBudgetUsd) || 0;
+    this.readOnly = Boolean(readOnly);
+    this.context = Boolean(context);
+    this.maxBudgetUsd = Math.max(0, Number(maxBudgetUsd) || 0);
     this.maxTurns = maxTurns;
+    this.maxTokens = maxTokens;
     this.network = { streamIdleTimeoutMs, apiTimeoutMs, maxRetries };
-    this.onEvent = typeof onEvent === 'function' ? onEvent : null;
     this.homeDir = homeDir;
     this.includePartialMessages = Boolean(includePartialMessages);
     this.logger = logger;
-    this.store = new ThreadSessionStore({ file: threadSessionsPath(name, homeDir), logger });
+    this.store = name ? new ThreadSessionStore({ file: threadSessionsPath(name, homeDir), logger }) : null;
     this.peerSendToolName = PEER_SEND_TOOL;
-    // What this serve's tasks have cost, summed task by task.
+    // PeerBridgeWorker.sendPeerMessage once the process is on peer-bridge, so every task has peer_send.
+    this.peerSend = null;
+    // What this process's tasks have cost, summed task by task, and their token usage.
     this.totalCostUsd = 0;
+    this.usage = { ...ZERO_USAGE };
     this.configDir = null;
+    this._listeners = new Set();
+    this._queue = Promise.resolve();
+  }
+
+  // listener gets every attach event (SessionHost.recordEvent) and config.updated (PeerBridgeWorker).
+  // Returns the function that removes it.
+  onEvent(listener) {
+    if (typeof listener !== 'function') return () => {};
+    this._listeners.add(listener);
+    return () => {
+      this._listeners.delete(listener);
+    };
   }
 
   _emit(evt) {
-    if (!this.onEvent) return;
-    try {
-      this.onEvent({ ts: Date.now(), ...evt });
-    } catch {
-      // an attach listener must not break the task
+    const full = { ts: Date.now(), ...evt };
+    for (const listener of [...this._listeners]) {
+      try {
+        listener(full);
+      } catch {
+        // a listener must not break the task
+      }
     }
+  }
+
+  setPeerSendHandler(send) {
+    this.peerSend = typeof send === 'function' ? send : null;
+  }
+
+  getSettings() {
+    return {
+      model: this.model,
+      effort: this.effort,
+      readOnly: this.readOnly,
+      maxBudgetUsd: this.maxBudgetUsd,
+      maxTurns: this.maxTurns,
+      maxTokens: this.maxTokens,
+      baseUrl: this.baseUrl,
+      apiKeyMasked: maskApiKey(this.apiKey),
+      hasApiKey: Boolean(this.apiKey),
+    };
+  }
+
+  // A patch from attach or tui Settings (src/session.mjs session.configure). A value that does not
+  // parse is left as it was. Emits config.updated with the names changed.
+  updateSettings(patch = {}) {
+    const p = patch && typeof patch === 'object' ? patch : {};
+    const changed = [];
+    if (p.model !== undefined && String(p.model || '').trim()) {
+      this.model = resolveModel(p.model);
+      changed.push('model');
+    }
+    if (p.effort !== undefined) {
+      this.effort = normalizeEffort(p.effort);
+      changed.push('effort');
+    }
+    for (const [key, min] of [['maxBudgetUsd', 0], ['maxTurns', 1], ['maxTokens', 64]]) {
+      if (p[key] === undefined) continue;
+      const n = Number(p[key]);
+      if (!Number.isFinite(n) || n < min) continue;
+      this[key] = key === 'maxBudgetUsd' ? n : Math.floor(n);
+      changed.push(key);
+    }
+    if (p.readOnly !== undefined) {
+      this.readOnly = Boolean(p.readOnly);
+      changed.push('readOnly');
+    }
+    if (p.apiKey !== undefined) {
+      this.apiKey = String(p.apiKey || '');
+      changed.push('apiKey');
+    }
+    if (p.baseUrl !== undefined && String(p.baseUrl || '').trim()) {
+      this.baseUrl = String(p.baseUrl).trim();
+      changed.push('baseUrl');
+    }
+    const settings = this.getSettings();
+    this._emit({ type: 'config.updated', changed, settings });
+    return settings;
+  }
+
+  getUsageSnapshot() {
+    return { ...this.usage, total_cost_usd: Number(this.totalCostUsd.toFixed(6)) };
+  }
+
+  // The models the key can use (attach and tui /models). The Models API is not part of the SDK.
+  listModels({ limit = 20 } = {}) {
+    const client = new AnthropicClient({ apiKey: this.apiKey, baseUrl: this.baseUrl || undefined, enableCaching: false, maxRetries: 0 });
+    return client.listModels({ limit });
   }
 
   _env() {
@@ -270,13 +376,14 @@ export class EngineTaskRunner {
     }
     const extra = {};
     if (this.baseUrl) extra.ANTHROPIC_BASE_URL = this.baseUrl;
+    if (this.maxTokens) extra.CLAUDE_CODE_MAX_OUTPUT_TOKENS = String(this.maxTokens);
     if (this.network.streamIdleTimeoutMs) extra.CLAUDE_STREAM_IDLE_TIMEOUT_MS = String(this.network.streamIdleTimeoutMs);
     if (this.network.apiTimeoutMs) extra.API_TIMEOUT_MS = String(this.network.apiTimeoutMs);
     if (this.network.maxRetries !== undefined) extra.CLAUDE_CODE_MAX_RETRIES = String(this.network.maxRetries);
     return buildEngineEnv({ apiKey: this.apiKey, configDir: this.configDir, extra });
   }
 
-  _query(prompt, { threadId, readOnly, sendPeerMessage, known }) {
+  _query(prompt, { threadId, readOnly, known }) {
     // maxBudgetUsd is checked against what this query spends, not against total_cost_usd: a resumed
     // query with a budget below the session's earlier total still ran (docs/03-agent-sdk-migration.md,
     // P2 section). So it is the task's budget as it is.
@@ -285,9 +392,9 @@ export class EngineTaskRunner {
       prompt,
       cwd: this.cwd,
       env: this._env(),
-      tools: readOnly ? READ_ONLY_TOOLS : WRITE_TOOLS,
-      ...(sendPeerMessage
-        ? { mcpServers: { [PEERS_MCP_SERVER]: createPeersMcpServer(sendPeerMessage, threadId) }, mcpTools: [PEER_SEND_TOOL] }
+      tools: engineTools({ readOnly, context: this.context }),
+      ...(this.peerSend
+        ? { mcpServers: { [PEERS_MCP_SERVER]: createPeersMcpServer(this.peerSend, threadId) }, mcpTools: [PEER_SEND_TOOL] }
         : {}),
       maxBudgetUsd,
       maxTurns: this.maxTurns,
@@ -298,38 +405,68 @@ export class EngineTaskRunner {
       includePartialMessages: this.includePartialMessages,
       onMessage: createEventMapper({ threadId, emit: (evt) => this._emit(evt), partial: this.includePartialMessages }),
       homeDir: this.homeDir,
+      context: this.context,
     });
   }
 
-  // Runs one peer task in the SDK session of threadId. readOnly picks the tool list (the bridge
-  // decides it from allowWrite and acceptFrom). Returns { text, isError, turns, stopReason, usage,
-  // costUsd (this task), totalCostUsd (this serve), sessionCostUsd (the session), sessionId }.
-  async runTask(prompt, { threadId, readOnly = true, sendPeerMessage = null } = {}) {
+  // Runs one task in the SDK session of threadId, after the tasks asked before it. readOnly narrows
+  // the local setting for this task (the bridge decides it from allowWrite and acceptFrom); it cannot
+  // widen it. Returns { text, isError, authFailed, turns, stopReason, usage, costUsd (this task),
+  // totalCostUsd (this process), sessionCostUsd (the session), sessionId }.
+  runTask(prompt, { threadId, readOnly = false } = {}) {
     if (!threadId) throw new Error('runTask requires a "threadId"');
+    const run = () => this._runTask(prompt, { threadId, readOnly: readOnly === true || this.readOnly });
+    const next = this._queue.then(run, run);
+    this._queue = next.catch(() => {});
+    return next;
+  }
+
+  async _runTask(prompt, { threadId, readOnly }) {
     this._emit({ type: 'turn.start', threadId, prompt });
-    let known = this.store.get(threadId, this.cwd);
-    let out = await this._query(prompt, { threadId, readOnly, sendPeerMessage, known });
+    if (!this.apiKey) {
+      const result = {
+        text: `Error: ${MISSING_API_KEY}`,
+        isError: true,
+        authFailed: false,
+        turns: 0,
+        stopReason: 'error',
+        usage: { ...ZERO_USAGE },
+        costUsd: 0,
+        totalCostUsd: this.totalCostUsd,
+        sessionCostUsd: 0,
+        sessionId: null,
+      };
+      this._emit({ type: 'turn.end', threadId, ...result, error: result.text });
+      return result;
+    }
+    let known = this.store?.get(threadId, this.cwd) ?? null;
+    let out = await this._query(prompt, { threadId, readOnly, known });
     // A session file can be gone (the config folder was cleared): the resumed query then ends with
     // error_during_execution, cost 0 and "No conversation found with session ID: <id>" (measured with
     // Claude Code 2.1.341), and the task starts the thread again in a new session.
     if (known && out.subtype === 'error_during_execution' && NO_CONVERSATION.test(out.thrown ?? '')) {
       this.logger?.warn?.(`[claude-peer] session ${known.sessionId} of thread ${threadId} did not resume (${out.thrown}); starting a new session.`);
       known = null;
-      out = await this._query(prompt, { threadId, readOnly, sendPeerMessage, known });
+      out = await this._query(prompt, { threadId, readOnly, known });
     }
+    // total_cost_usd of a resumed session carries its earlier tasks (2.5, item 8): the task's own
+    // cost is what it added to the session.
     const previousCost = known && out.sessionId === known.sessionId ? known.totalCostUsd ?? 0 : 0;
     const costUsd = Math.max(0, out.totalCostUsd - previousCost);
     this.totalCostUsd += costUsd;
-    if (out.subtype && out.sessionId) {
+    // A query with a result message wrote its session file; one that ended without one may not have.
+    if (this.store && out.subtype && out.sessionId) {
       this.store.set(threadId, { sessionId: out.sessionId, cwd: this.cwd, totalCostUsd: out.totalCostUsd });
     }
-    const maxBudgetUsd = this.maxBudgetUsd;
+    const usage = usageSnapshot(out.usage, out.numTurns);
+    for (const key of Object.keys(ZERO_USAGE)) this.usage[key] += usage[key];
     const result = {
-      text: outcomeText(out, { maxBudgetUsd, maxTurns: this.maxTurns }),
+      text: outcomeText(out, { maxBudgetUsd: this.maxBudgetUsd, maxTurns: this.maxTurns }),
       isError: out.isError,
+      authFailed: out.apiError === 'authentication_failed',
       turns: out.numTurns,
-      stopReason: out.reason,
-      usage: usageSnapshot(out.usage, out.numTurns),
+      stopReason: STOP_REASONS[out.reason],
+      usage,
       costUsd,
       totalCostUsd: this.totalCostUsd,
       sessionCostUsd: out.totalCostUsd,

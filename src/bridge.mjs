@@ -308,9 +308,11 @@ export function resolveProvider(baseUrl) {
 }
 
 export class PeerBridgeWorker {
+  // engine is the process's EngineTaskRunner (src/engine-runner.mjs): it runs the peer tasks, holds the
+  // local read-only setting, and reports setting changes the broker should know (config.updated).
   constructor({
     name,
-    agent,
+    engine,
     cwd = process.cwd(),
     model = null,
     effort = null,
@@ -324,16 +326,15 @@ export class PeerBridgeWorker {
     openCommand = null,
     acceptFrom = [],
     allowWrite = false,
-    engine = null,
   } = {}) {
     if (!name) throw new Error('PeerBridgeWorker requires a "name"');
-    if (!agent) throw new Error('PeerBridgeWorker requires an "agent"');
+    if (!engine) throw new Error('PeerBridgeWorker requires an "engine"');
     this.name = String(name).trim();
-    this.agent = agent;
+    this.engine = engine;
     this.cwd = cwd;
-    this.model = model || agent.model;
-    this.effort = effort || agent.effort || null;
-    this.provider = resolveProvider(baseUrl || agent.client?.baseUrl);
+    this.model = model || engine.model;
+    this.effort = effort || engine.effort || null;
+    this.provider = resolveProvider(baseUrl || engine.baseUrl);
     this.sockPath = resolveBrokerSockPath({ sockPath });
     this.origin = origin === 'attached' ? 'attached' : 'spawned';
     this.heartbeatIntervalMs = Math.max(1000, Number(heartbeatIntervalMs || 25_000));
@@ -345,10 +346,7 @@ export class PeerBridgeWorker {
     this.acceptFrom = parseHandleList(acceptFrom);
     // Peer tasks get write tools only when allowWrite is set and the sender is named in acceptFrom.
     this.allowWrite = Boolean(allowWrite);
-    // serve runs peer tasks on the Agent SDK engine (src/engine-runner.mjs EngineTaskRunner); tui still
-    // runs them with agent.runTurn until it moves too (docs/03-agent-sdk-migration.md, P2b).
-    this.engine = engine;
-    this.peerSendTool = engine?.peerSendToolName ?? 'peer_send';
+    this.peerSendTool = engine.peerSendToolName;
     this.sendPeerMessage = this.sendPeerMessage.bind(this);
 
     this.peerId = null;
@@ -433,15 +431,14 @@ export class PeerBridgeWorker {
     this.sessionHost?.setPeerInfo({ peerId: this.peerId, handle: this.handle, state: 'idle' });
 
     // One report at a time, so the broker gets the changes in the order they were made.
-    this.unsubscribeConfig = this.agent.onEvent((evt) => {
+    this.unsubscribeConfig = this.engine.onEvent((evt) => {
       if (evt.type !== 'config.updated') return;
       if (!evt.changed.some((key) => key === 'model' || key === 'effort' || key === 'baseUrl')) return;
       this._configQueue = this._configQueue.then(() => this._reportConfig(evt.settings));
     });
 
-    if (typeof this.agent.toolset?.setPeerSendHandler === 'function') {
-      this.agent.toolset.setPeerSendHandler(this.sendPeerMessage);
-    }
+    // Every task of this process, a local prompt too, gets peer_send from now on.
+    this.engine.setPeerSendHandler(this.sendPeerMessage);
 
     try {
       this.subscription = subscribeBrokerChannel({
@@ -619,23 +616,14 @@ export class PeerBridgeWorker {
     this.sessionHost?.setPeerInfo({ state: 'busy' });
     await this._sendHeartbeat('busy', `[working] ${workSnippet}`);
 
-    // A task's own setting can only narrow the local one (src/tools.mjs isReadOnlyFor): with the local
+    // A task's own setting can only narrow the local one (EngineTaskRunner.runTask): with the local
     // user read-only (config.json readOnly, or /readonly on in attach), every peer task is read-only too.
-    const readOnly = !this._isWriteAllowed(senderHandle) || this.agent.toolset?.getReadOnly?.() === true;
+    const readOnly = !this._isWriteAllowed(senderHandle);
     let res;
-    let fatalAuthError = false;
     try {
-      res = this.engine
-        ? await this.engine.runTask(promptText, { threadId, readOnly, sendPeerMessage: this.sendPeerMessage })
-        : await this.agent.runTurn(promptText, { threadId, readOnly });
+      res = await this.engine.runTask(promptText, { threadId, readOnly });
     } catch (err) {
-      fatalAuthError = err?.status === 401;
-      res = {
-        text: `Error: ${err?.message || String(err)}`,
-        isError: true,
-        costUsd: 0,
-        totalCostUsd: this.engine ? this.engine.totalCostUsd : this.agent.totalCostUsd,
-      };
+      res = { text: `Error: ${err?.message || String(err)}`, isError: true, costUsd: 0, totalCostUsd: this.engine.totalCostUsd };
     }
 
     // The task's own cost and the total of this process, apart (O-22): an engine session's
@@ -646,8 +634,9 @@ export class PeerBridgeWorker {
 
     await this._reportOutcome(envelope, res);
 
-    // Keep worker online (idle) after non-fatal task errors so subsequent tasks can still route to it
-    const nextState = fatalAuthError ? 'error' : 'idle';
+    // Keep worker online (idle) after non-fatal task errors so subsequent tasks can still route to it.
+    // A key the API refused fails every later task too, so the peer shows error (as 0.2.2 did on a 401).
+    const nextState = res.authFailed ? 'error' : 'idle';
     this.sessionHost?.setPeerInfo({ state: nextState });
     await this._sendHeartbeat(nextState, finalSummary);
   }
@@ -665,9 +654,7 @@ export class PeerBridgeWorker {
       this.subscription.close();
       this.subscription = null;
     }
-    if (typeof this.agent.toolset?.setPeerSendHandler === 'function') {
-      this.agent.toolset.setPeerSendHandler(null);
-    }
+    this.engine.setPeerSendHandler(null);
     if (!skipBrokerClose && this.peerId) {
       try {
         await this._rpc(

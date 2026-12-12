@@ -9,16 +9,15 @@ import { fileURLToPath } from 'node:url';
 import { after, before, describe, it } from 'node:test';
 
 import {
-  AnthropicClient,
-  ClaudePeerAgent,
+  EngineTaskRunner,
   PeerBridgeWorker,
   SessionHost,
   callBrokerRpc,
   connectSessionClient,
   createLineSplitter,
-  createToolset,
   encodeFrame,
   resolveBrokerSockPath,
+  threadSessionsPath,
 } from '../src/index.mjs';
 
 // peer-bridge is a separate program: PBRIDGED_BIN, or the `pbridged` executable on PATH.
@@ -37,6 +36,47 @@ function findPbridged() {
 }
 
 const PBRIDGED_BIN = findPbridged();
+
+// The model side is a stand-in Messages API on 127.0.0.1: the engine's claude child gets it as
+// ANTHROPIC_BASE_URL (EngineTaskRunner baseUrl) with a made-up key, so no request reaches the real API.
+// Claude Code streams every request, so the stand-in answers in server-sent events.
+function writeMessageEvents(res, message) {
+  res.writeHead(200, { 'content-type': 'text/event-stream' });
+  const events = [{ type: 'message_start', message: { ...message, content: [], stop_reason: null, usage: { input_tokens: message.usage?.input_tokens ?? 1, output_tokens: 1 } } }];
+  message.content.forEach((block, index) => {
+    if (block.type === 'text') {
+      events.push({ type: 'content_block_start', index, content_block: { type: 'text', text: '' } });
+      events.push({ type: 'content_block_delta', index, delta: { type: 'text_delta', text: block.text } });
+    } else {
+      events.push({ type: 'content_block_start', index, content_block: { ...block, input: {} } });
+      events.push({ type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: JSON.stringify(block.input) } });
+    }
+    events.push({ type: 'content_block_stop', index });
+  });
+  events.push({ type: 'message_delta', delta: { stop_reason: message.stop_reason }, usage: { output_tokens: message.usage?.output_tokens ?? 1 } });
+  events.push({ type: 'message_stop' });
+  for (const evt of events) res.write(`event: ${evt.type}\ndata: ${JSON.stringify(evt)}\n\n`);
+  res.end();
+}
+
+// The prompt of a request: the text of its last user message, without Claude Code's system reminders.
+function lastUserMessage(messages = []) {
+  return [...messages].reverse().find((m) => m.role === 'user');
+}
+
+function engineFor(name, { home, cwd, baseUrl }) {
+  return new EngineTaskRunner({ name, apiKey: 'sk-mock', baseUrl, model: 'haiku', cwd, homeDir: home, maxRetries: 0 });
+}
+
+async function waitUntil(pred, timeoutMs = 60_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const value = await pred();
+    if (value) return value;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error('waitUntil timeout');
+}
 
 async function waitForDaemon(sockPath, timeoutMs = 5000) {
   const deadline = Date.now() + timeoutMs;
@@ -74,14 +114,22 @@ describe('bridge.mjs — real pbridged integration (register, send, task delegat
       let body = '';
       req.on('data', (c) => (body += c));
       req.on('end', () => {
+        if (req.method !== 'POST') return res.end();
         const parsed = JSON.parse(body || '{}');
-        const msgs = parsed.messages || [];
-        const lastMsg = msgs[msgs.length - 1];
+        // Claude Code also asks for a session title, in a request without tools.
+        if (!parsed.tools?.length) {
+          writeMessageEvents(res, { type: 'message', role: 'assistant', model: parsed.model, stop_reason: 'end_turn', content: [{ type: 'text', text: 'title' }] });
+          return;
+        }
+        const lastMsg = lastUserMessage(parsed.messages);
         const lastText =
           typeof lastMsg?.content === 'string'
             ? lastMsg.content
             : Array.isArray(lastMsg?.content)
-              ? lastMsg.content.map((b) => b.text || b.content || '').join('\n')
+              ? lastMsg.content
+                  .filter((b) => b.type === 'text' && !b.text.startsWith('<system-reminder>'))
+                  .map((b) => b.text)
+                  .join('\n')
               : '';
 
         const hasToolResult =
@@ -96,8 +144,8 @@ describe('bridge.mjs — real pbridged integration (register, send, task delegat
               {
                 type: 'tool_use',
                 id: 'tu_write_out',
-                name: 'write_file',
-                input: { path: 'out.txt', content: 'artifact-ok\n' },
+                name: 'Write',
+                input: { file_path: path.join(wsDir, 'out.txt'), content: 'artifact-ok\n' },
               },
             ],
             usage: { input_tokens: 120, output_tokens: 40 },
@@ -118,8 +166,7 @@ describe('bridge.mjs — real pbridged integration (register, send, task delegat
           };
         }
 
-        res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify(responsePayload));
+        writeMessageEvents(res, { type: 'message', role: 'assistant', model: parsed.model, ...responsePayload });
       });
     });
     await new Promise((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
@@ -139,22 +186,15 @@ describe('bridge.mjs — real pbridged integration (register, send, task delegat
   });
 
   it('registers custom peers, handles cli:external, peer replies, artifact task.delegate, cross-review, and shutdown', async () => {
-    const client = new AnthropicClient({ apiKey: 'sk-mock', baseUrl: mockBaseUrl });
-    const coderAgent = new ClaudePeerAgent({
-      client,
-      model: 'haiku',
-      toolset: createToolset({ cwd: wsDir }),
-    });
-    const reviewerAgent = new ClaudePeerAgent({
-      client,
-      model: 'haiku',
-      toolset: createToolset({ cwd: wsDir, readOnly: true }),
-    });
+    const engineHome = path.join(tmpHome, 'home');
+    const coderEngine = engineFor('coder', { home: engineHome, cwd: wsDir, baseUrl: mockBaseUrl });
+    const reviewerEngine = engineFor('reviewer', { home: engineHome, cwd: wsDir, baseUrl: mockBaseUrl });
+    reviewerEngine.readOnly = true;
 
     let shutdownReason = null;
     const coder = new PeerBridgeWorker({
       name: 'coder',
-      agent: coderAgent,
+      engine: coderEngine,
       cwd: wsDir,
       sockPath,
       onShutdown: (reason) => {
@@ -163,20 +203,15 @@ describe('bridge.mjs — real pbridged integration (register, send, task delegat
     });
     const reviewer = new PeerBridgeWorker({
       name: 'reviewer',
-      agent: reviewerAgent,
+      engine: reviewerEngine,
       cwd: wsDir,
       sockPath,
     });
     // Peer tasks get write tools only with allowWrite and a sender named in acceptFrom;
     // coder (empty acceptFrom) runs every peer task read-only.
-    const writerAgent = new ClaudePeerAgent({
-      client,
-      model: 'haiku',
-      toolset: createToolset({ cwd: wsDir }),
-    });
     const writer = new PeerBridgeWorker({
       name: 'writer',
-      agent: writerAgent,
+      engine: engineFor('writer', { home: engineHome, cwd: wsDir, baseUrl: mockBaseUrl }),
       cwd: wsDir,
       sockPath,
       allowWrite: true,
@@ -203,9 +238,12 @@ describe('bridge.mjs — real pbridged integration (register, send, task delegat
         { sockPath },
       );
       assert.equal(cliSend.ok, true);
-      await new Promise((r) => setTimeout(r, 250));
-      const afterCli = await callBrokerRpc('peer.list', { cwd: wsDir }, { sockPath });
-      const coderPeer = afterCli.peers.find((p) => p.handle === 'custom:coder');
+      // The task ends when the summary carries its cost; the engine's claude child takes seconds.
+      const coderPeer = await waitUntil(async () => {
+        const afterCli = await callBrokerRpc('peer.list', { cwd: wsDir }, { sockPath });
+        const peer = afterCli.peers.find((p) => p.handle === 'custom:coder');
+        return peer?.state === 'idle' && /\(task /.test(peer.metadata?.summary || '') ? peer : null;
+      });
       assert.match(coderPeer.metadata?.summary || '', /\(task \$\d+\.\d{4}, total \$\d+\.\d{4}\)/);
 
       // 3. Direct peer-to-peer message from registered agy:lead receives automatic reply
@@ -225,8 +263,10 @@ describe('bridge.mjs — real pbridged integration (register, send, task delegat
         },
         { sockPath },
       );
-      await new Promise((r) => setTimeout(r, 250));
-      const polled = await callBrokerRpc('message.poll', { peer_id: lead.peer.peer_id }, { sockPath });
+      const polled = await waitUntil(async () => {
+        const res = await callBrokerRpc('message.poll', { peer_id: lead.peer.peer_id }, { sockPath });
+        return res.count > 0 ? res : null;
+      });
       assert.equal(polled.count, 1);
       assert.equal(polled.messages[0].envelope.kind, 'reply');
       assert.match(
@@ -244,9 +284,9 @@ describe('bridge.mjs — real pbridged integration (register, send, task delegat
           expected_artifacts: ['out.txt'],
           require_artifacts: true,
           wait: true,
-          timeout_ms: 10_000,
+          timeout_ms: 60_000,
         },
-        { sockPath, timeoutMs: 15_000 },
+        { sockPath, timeoutMs: 65_000 },
       );
       assert.equal(taskRes.status, 'completed');
       assert.equal(taskRes.artifact_report?.verified, true);
@@ -266,9 +306,9 @@ describe('bridge.mjs — real pbridged integration (register, send, task delegat
           max_rounds: 1,
           auto_close: false,
           wait: true,
-          timeout_ms: 15_000,
+          timeout_ms: 90_000,
         },
-        { sockPath, timeoutMs: 20_000 },
+        { sockPath, timeoutMs: 95_000 },
       );
       assert.equal(wf.status, 'completed');
       assert.equal(wf.result?.approved, true);
@@ -375,11 +415,11 @@ async function startStandInBroker(sockPath) {
   };
 }
 
-describe('bridge.mjs — peer threads are kept apart by sender (stand-in broker)', { timeout: 20_000 }, () => {
+describe('bridge.mjs — peer threads are kept apart by sender (stand-in broker)', { timeout: 180_000 }, () => {
   let dir;
   let broker;
   let mockServer;
-  let client;
+  let baseUrl;
   const requests = []; // messages of each model request, as JSON text
 
   before(async () => {
@@ -389,7 +429,10 @@ describe('bridge.mjs — peer threads are kept apart by sender (stand-in broker)
       let body = '';
       req.on('data', (c) => (body += c));
       req.on('end', () => {
-        requests.push(JSON.stringify(JSON.parse(body).messages));
+        if (req.method !== 'POST') return res.end();
+        const parsed = JSON.parse(body);
+        // Claude Code also asks for a session title, in a request without tools: not a task's request.
+        if (parsed.tools?.length) requests.push(JSON.stringify(parsed.messages));
         res.writeHead(200, { 'content-type': 'text/event-stream' });
         for (const evt of [
           { type: 'message_start', message: { id: 'm', usage: { input_tokens: 1, output_tokens: 1 } } },
@@ -403,7 +446,7 @@ describe('bridge.mjs — peer threads are kept apart by sender (stand-in broker)
       });
     });
     await new Promise((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
-    client = new AnthropicClient({ apiKey: 'sk-mock', baseUrl: `http://127.0.0.1:${mockServer.address().port}` });
+    baseUrl = `http://127.0.0.1:${mockServer.address().port}`;
   });
 
   after(async () => {
@@ -414,12 +457,12 @@ describe('bridge.mjs — peer threads are kept apart by sender (stand-in broker)
 
   // One serve: a worker plus the session socket that attach and tui use.
   async function startServe(name, options) {
-    const agent = new ClaudePeerAgent({ client, model: 'haiku', toolset: createToolset({ cwd: dir }) });
-    const sessionHost = new SessionHost({ name, agent, cwd: dir, sessionDir: path.join(dir, name) });
+    const engine = engineFor(name, { home: path.join(dir, 'home'), cwd: dir, baseUrl });
+    const sessionHost = new SessionHost({ name, engine, cwd: dir, sessionDir: path.join(dir, name) });
     await sessionHost.start();
     const worker = new PeerBridgeWorker({
       name,
-      agent,
+      engine,
       cwd: dir,
       sockPath: path.join(dir, 'broker.sock'),
       sessionHost,
@@ -428,7 +471,7 @@ describe('bridge.mjs — peer threads are kept apart by sender (stand-in broker)
     });
     const { peer_id: peerId } = await worker.start();
     return {
-      agent,
+      engine,
       sessionHost,
       // Resolves with the reply and the messages of the model request made for this task.
       async send(from, threadId, body) {
@@ -501,13 +544,15 @@ describe('bridge.mjs — peer threads are kept apart by sender (stand-in broker)
   it('names the thread the turn ran in on its session events', async () => {
     const serve = await startServe('names', {});
     const started = [];
-    serve.agent.onEvent((evt) => evt.type === 'turn.start' && started.push(evt.threadId));
+    serve.engine.onEvent((evt) => evt.type === 'turn.start' && started.push(evt.threadId));
     try {
       await serve.send('cli:a', 'n', 'one');
       await serve.send('cli:b', 'n', 'two');
       const inbound = serve.sessionHost.recentEvents.filter((e) => e.type === 'peer.inbound').map((e) => e.threadId);
       assert.deepEqual(inbound, started);
-      assert.deepEqual([...serve.agent.threads.keys()], started);
+      // The thread file keeps the most recently used thread first.
+      const kept = JSON.parse(fs.readFileSync(threadSessionsPath('names', path.join(dir, 'home')), 'utf8')).threads;
+      assert.deepEqual(Object.keys(kept).reverse(), started);
     } finally {
       await serve.stop();
     }

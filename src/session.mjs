@@ -20,19 +20,21 @@ function rpcError(code, message) {
   return { code, message };
 }
 
+// The attachable session of `serve` and `tui`: a unix socket that attach and tui talk to, and the log
+// of the engine's events. engine is the process's EngineTaskRunner (src/engine-runner.mjs).
 export class SessionHost {
   constructor({
     sessionId = makeSessionId(),
     name = 'local',
-    agent,
+    engine,
     cwd = process.cwd(),
     sessionDir = resolveSessionDir(),
     maxRecentEvents = 200,
   } = {}) {
-    if (!agent) throw new Error('SessionHost requires an "agent"');
+    if (!engine) throw new Error('SessionHost requires an "engine"');
     this.sessionId = sessionId;
     this.name = name;
-    this.agent = agent;
+    this.engine = engine;
     this.cwd = cwd;
     this.sessionDir = sessionDir;
     this.maxRecentEvents = Math.max(1, Number(maxRecentEvents) || 200);
@@ -111,7 +113,7 @@ export class SessionHost {
     this._writeMetadata();
     this.logStream = fs.createWriteStream(this.logPath, { flags: 'a', mode: 0o600 });
     this.logStream.on('error', () => {}); // logging is best effort
-    this.unsubscribe = this.agent.onEvent((evt) => this.recordEvent(evt));
+    this.unsubscribe = this.engine.onEvent((evt) => this.recordEvent(evt));
     return this._metadata();
   }
 
@@ -196,8 +198,8 @@ export class SessionHost {
           peerId: this.peerId,
           state: this.state,
           cwd: this.cwd,
-          settings: this.agent.getSettings(),
-          usage: this.agent.getUsageSnapshot(),
+          settings: this.engine.getSettings(),
+          usage: this.engine.getUsageSnapshot(),
           recentEvents: this.recentEvents,
         };
       case 'session.prompt': {
@@ -205,7 +207,8 @@ export class SessionHost {
         if (typeof prompt !== 'string' || !prompt.trim()) {
           throw Object.assign(new Error('prompt is required'), { code: -32602 });
         }
-        return await this.agent.runTurn(prompt, { threadId });
+        // The local user's prompt (tui, attach) runs with the local read-only setting.
+        return await this.engine.runTask(prompt, { threadId });
       }
       case 'session.configure': {
         const rawPatch = params.patch && typeof params.patch === 'object' ? params.patch : {};
@@ -215,14 +218,14 @@ export class SessionHost {
         for (const k of ALLOWED_KEYS) {
           if (rawPatch[k] !== undefined) safePatch[k] = rawPatch[k];
         }
-        this.agent.updateSettings(safePatch);
+        this.engine.updateSettings(safePatch);
         if (persist === 'dotenv') saveEnvConfig(safePatch);
         else if (persist === 'user') saveUserConfig(safePatch);
-        return { settings: this.agent.getSettings(), persisted: persist };
+        return { settings: this.engine.getSettings(), persisted: persist };
       }
       case 'session.models': {
         const { limit = 20 } = params;
-        const models = await this.agent.client.listModels({ limit });
+        const models = await this.engine.listModels({ limit });
         return { models };
       }
       default:

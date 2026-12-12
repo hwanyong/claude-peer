@@ -5,14 +5,13 @@ import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import {
   AnthropicClient,
-  ClaudePeerAgent,
+  EngineTaskRunner,
   KNOWN_MODELS,
   PeerBridgeWorker,
   SessionHost,
   callBrokerRpc,
   checkBrokerProtocol,
   connectSessionClient,
-  createToolset,
   dropParentSessionEnv,
   getModelPricing,
   listActiveSessions,
@@ -22,7 +21,6 @@ import {
   runInteractiveTui,
 } from '../src/index.mjs';
 import { buildContext } from '../src/context.mjs';
-import { EngineTaskRunner } from '../src/engine-runner.mjs';
 import {
   RESUME_DEFAULT_PROMPT,
   applyEnvFile,
@@ -159,8 +157,9 @@ Options:
   --accept-from <handles>  (serve, tui) Accept peer messages only from these <runtime>:<name> handles,
                            comma-separated (e.g. cc:lead,custom:planner); empty accepts every peer,
                            and then every peer task is read-only
-  --context                Put the convention context (CLAUDE.md, rules, MEMORY.md, skill list,
-                           SessionStart hook output) in each thread's first message (default: off)
+  --context                Read the convention context: ~/.claude CLAUDE.md, rules and skills, the project's
+                           CLAUDE.md and settings (trusted folders), its auto memory (read-only) and git
+                           status (default: off; card: always on)
   --no-context             Leave the convention context out (overrides CLAUDE_PEER_CONTEXT / config.json context)
   --max-budget-usd <usd>   Per-task USD budget cap (default: 0.50, card: 1.00 for the whole session; 0 disables cap)
   --max-turns <n>          Max ReAct tool turns per task (default: 12, card: 100 for the whole session)
@@ -247,22 +246,25 @@ function buildConfigOverrides(flags) {
   return overrides;
 }
 
-// sessionId: the SessionHost's id for serve and tui, so hooks get the id `sessions` and `attach` show.
-function buildAgent(cfg, { stream = false, readOnly = cfg.readOnly, sessionId = null } = {}) {
-  const client = new AnthropicClient({ apiKey: cfg.apiKey || '', baseUrl: cfg.baseUrl });
-  const toolset = createToolset({ cwd: cfg.cwd, readOnly });
-  return new ClaudePeerAgent({
-    client,
+// The engine of serve, tui and ask (src/engine-runner.mjs). name names the thread file of serve and
+// tui (~/.claude-peer/threads/<name>.json); ask has none, so each ask starts a new SDK session.
+// readOnly is the local user's setting.
+function buildEngine(cfg, { name = null, readOnly = cfg.readOnly } = {}) {
+  return new EngineTaskRunner({
+    name,
+    apiKey: cfg.apiKey || '',
+    baseUrl: cfg.baseUrl,
     model: cfg.model,
     effort: cfg.effort,
-    toolset,
+    cwd: cfg.cwd,
+    readOnly,
+    context: cfg.context,
+    maxBudgetUsd: cfg.maxBudgetUsd,
     maxTurns: cfg.maxTurns,
     maxTokens: cfg.maxTokens,
-    maxBudgetUsd: cfg.maxBudgetUsd,
-    maxThreads: cfg.maxThreads,
-    stream,
-    contextCwd: cfg.context ? cfg.cwd : null,
-    sessionId,
+    streamIdleTimeoutMs: cfg.streamIdleTimeoutMs,
+    apiTimeoutMs: cfg.apiTimeoutMs,
+    maxRetries: cfg.maxRetries,
   });
 }
 
@@ -398,10 +400,14 @@ async function runAsk(positionals, flags) {
     process.stderr.write('Error: Missing API key. Set CLAUDE_PEER_API_KEY in the environment or in ~/.config/claude-peer/.env.\n');
     return 1;
   }
-  const agent = buildAgent(cfg);
+  const res = await buildEngine(cfg).runTask(prompt, { threadId: 'default' });
 
-  const res = await agent.runTurn(prompt);
-
+  // A failed query (not a limit) ends as 0.2.2 ended when the API call threw: the error on stderr
+  // and exit 1, nothing on stdout.
+  if (res.isError && res.stopReason === 'error') {
+    process.stderr.write(`${res.text}\n`);
+    return 1;
+  }
   if (flags.json) {
     process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
   } else {
@@ -590,33 +596,16 @@ async function runServe(flags) {
   }
   const sockPath = resolveBrokerSockPath({ sockPath: cfg.sockPath });
   const sessionId = makeSessionId();
-  const agent = buildAgent(cfg, { readOnly, sessionId });
+  const engine = buildEngine(cfg, { name, readOnly });
 
   let resolveExit;
   const exitPromise = new Promise((resolve) => {
     resolveExit = resolve;
   });
 
-  const sessionHost = new SessionHost({ sessionId, name, agent, cwd: cfg.cwd });
+  const sessionHost = new SessionHost({ sessionId, name, engine, cwd: cfg.cwd });
   await sessionHost.start();
   const openCommand = buildOpenCommand(sessionHost.sessionId);
-  // Peer tasks run on the Agent SDK engine and their events go to the attach screen. The agent above
-  // stays for what attach itself does (settings, a prompt typed in attach) until P2b
-  // (docs/03-agent-sdk-migration.md 4).
-  const engine = new EngineTaskRunner({
-    name,
-    apiKey: cfg.apiKey,
-    baseUrl: cfg.baseUrl,
-    model: cfg.model,
-    effort: cfg.effort,
-    cwd: cfg.cwd,
-    maxBudgetUsd: cfg.maxBudgetUsd,
-    maxTurns: cfg.maxTurns,
-    streamIdleTimeoutMs: cfg.streamIdleTimeoutMs,
-    apiTimeoutMs: cfg.apiTimeoutMs,
-    maxRetries: cfg.maxRetries,
-    onEvent: (evt) => sessionHost.recordEvent(evt),
-  });
 
   let shuttingDown = false;
   const stopAll = async (exitCode = 0) => {
@@ -637,7 +626,7 @@ async function runServe(flags) {
 
   const worker = new PeerBridgeWorker({
     name,
-    agent,
+    engine,
     cwd: cfg.cwd,
     model: cfg.model,
     effort: cfg.effort,
@@ -648,7 +637,6 @@ async function runServe(flags) {
     openCommand,
     acceptFrom: cfg.acceptFrom,
     allowWrite: cfg.allowWrite,
-    engine,
     onShutdown: (reason) => {
       process.stderr.write(`[claude-peer] shutdown (${reason})\n`);
       stopAll(0);
@@ -691,9 +679,9 @@ async function runTui(flags) {
   const cfg = loadConfig(buildConfigOverrides(flags));
   // Empty API key is allowed: the TUI opens the Settings modal so the user can enter one.
   const sessionId = makeSessionId();
-  const agent = buildAgent(cfg, { stream: true, sessionId });
   const name = typeof flags.name === 'string' && flags.name.trim() ? flags.name.trim() : 'tui';
-  const sessionHost = new SessionHost({ sessionId, name, agent, cwd: cfg.cwd });
+  const engine = buildEngine(cfg, { name });
+  const sessionHost = new SessionHost({ sessionId, name, engine, cwd: cfg.cwd });
   await sessionHost.start();
 
   let worker = null;
@@ -708,7 +696,7 @@ async function runTui(flags) {
     try {
       candidate = new PeerBridgeWorker({
         name,
-        agent,
+        engine,
         cwd: cfg.cwd,
         model: cfg.model,
         effort: cfg.effort,

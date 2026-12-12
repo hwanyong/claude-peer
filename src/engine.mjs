@@ -17,6 +17,18 @@ import { buildSanitizedCommandEnv, dropParentSessionEnv, isPathInside, resolveSa
 export const READ_ONLY_TOOLS = Object.freeze(['Read', 'Glob', 'Grep', 'Skill']);
 export const WRITE_TOOLS = Object.freeze([...READ_ONLY_TOOLS, 'Write', 'Edit', 'Bash']);
 
+// The tool list of one query. Without the convention context there is no skill to load (0.2.2 had no
+// Skill tool then either: README, Convention context), so Skill is left out.
+export function engineTools({ readOnly = true, context = true } = {}) {
+  const tools = readOnly ? READ_ONLY_TOOLS : WRITE_TOOLS;
+  return context ? [...tools] : tools.filter((name) => name !== 'Skill');
+}
+
+// The auto-compact window of every query (docs/03-agent-sdk-migration.md 2.4 item 1: the threshold is
+// the window minus 33,000 tokens, so 267,000). The user decided 300000 for serve (2026-12-12, card k64);
+// tui, ask and attach take the same value (P2b section).
+export const ENGINE_AUTO_COMPACT_WINDOW = 300_000;
+
 // What the engine's config folder links to in the user's ~/.claude. settings.json and plugins/ are
 // left out on purpose: they would run the user's hooks and plugins on every query (2.4, item 4).
 // CLAUDE.md names rules/code-style.md (loaded by its paths frontmatter) and skills, so those follow.
@@ -66,15 +78,18 @@ const hasParentSegment = (pattern) => typeof pattern === 'string' && pattern.spl
 // ~/wiki, ~/.claude/projects/*/memory, judged by real path, src/context.mjs readOnlyFolders), writing
 // tools write inside cwd only and never in a memory folder. Returns (toolName, input) => null when the
 // call may go ahead, or the reason it may not. Bash is not judged: like 0.2.2's run_command it runs
-// any command in cwd (docs/03-agent-sdk-migration.md 2.5, item 9).
-export function createPathGuard({ cwd, homeDir = os.homedir(), memoryDir = null }) {
+// any command in cwd (docs/03-agent-sdk-migration.md 2.5, item 9). Without the convention context
+// (context false) the read-only folders are left out too, as 0.2.2 read only inside cwd then.
+export function createPathGuard({ cwd, homeDir = os.homedir(), memoryDir = null, context = true }) {
   const cwdReal = fs.existsSync(cwd) ? fs.realpathSync(cwd) : path.resolve(cwd);
-  const conventions = createConventionTools({
-    workspace: cwd,
-    homeDir,
-    settings: { user: {}, project: {} },
-    skills: collectSkills({ cwd, homeDir }),
-  });
+  const conventions = context
+    ? createConventionTools({
+        workspace: cwd,
+        homeDir,
+        settings: { user: {}, project: {} },
+        skills: collectSkills({ cwd, homeDir }),
+      })
+    : null;
   const memoryReal = memoryDir && fs.existsSync(memoryDir) ? fs.realpathSync(memoryDir) : memoryDir;
   const readable = (target) => {
     let real;
@@ -83,7 +98,7 @@ export function createPathGuard({ cwd, homeDir = os.homedir(), memoryDir = null 
     } catch (error) {
       return error.message;
     }
-    if (isPathInside(cwdReal, real) || conventions.canReadOutsideWorkspace(real)) return null;
+    if (isPathInside(cwdReal, real) || conventions?.canReadOutsideWorkspace(real)) return null;
     return `"${target}" is outside the working folder ${cwdReal} and the read-only folders`;
   };
   const writable = (target) => {
@@ -217,6 +232,21 @@ export function sessionOptions({ resume, sessionId, forkSession = false } = {}) 
   return options;
 }
 
+// The SDK `settings` option of one query: flag settings, above every settings file, so a value here is
+// the one in force. They are set here and not in a settings.json of the engine's config folder because
+// that folder holds only links to the user's ~/.claude (prepareEngineConfigDir).
+//   autoCompactWindow       ENGINE_AUTO_COMPACT_WINDOW, every query
+//   autoMemoryDirectory     the user's project memory, read-only: Claude Code reads its MEMORY.md and
+//                           the path guard refuses Write and Edit in it (2.5, item 11)
+//   autoMemoryEnabled false, includeGitInstructions false   without the convention context: no auto
+//                           memory, no git status or git workflow text in the system prompt
+export function engineSettings({ context = true, memoryDir = null } = {}) {
+  const settings = { autoCompactWindow: ENGINE_AUTO_COMPACT_WINDOW };
+  if (!context) return { ...settings, autoMemoryEnabled: false, includeGitInstructions: false };
+  if (memoryDir) settings.autoMemoryDirectory = memoryDir;
+  return settings;
+}
+
 // Why a query ended. 'budget' and 'max_turns' are the card's exitReason values.
 function endReason(result) {
   if (!result) return 'error';
@@ -242,8 +272,13 @@ function endReason(result) {
 //   abortController, pathToClaudeCodeExecutable   passed to the SDK when given
 //   homeDir          the user's home: trust (~/.claude.json), the read-only folders and the project
 //                    memory folder are read from it (os.homedir() unless given)
+//   context          the convention context (--context / --no-context). false reads no settings file
+//                    or CLAUDE.md (settingSources []), no auto memory, and leaves the git status and git
+//                    instructions out of the system prompt, as 0.2.2 left out its whole context block
 // Returns { reason: 'success' | 'error' | 'max_turns' | 'budget', result, isError, subtype,
-//   terminalReason, totalCostUsd, numTurns, usage, sessionId, errors, permissionDenials, thrown, stderr }.
+//   terminalReason, totalCostUsd, numTurns, usage, sessionId, errors, permissionDenials, apiError,
+//   thrown, stderr }. apiError is the SDK's error kind of the last failed API response
+//   ('authentication_failed' for a key the API refused), null when no response failed.
 // totalCostUsd is the SDK's total_cost_usd: on a resumed or forked session it carries the cost the
 // session's transcript saved before this query too (sdk.d.ts SDKResultError.total_cost_usd).
 export async function runEngineQuery({
@@ -265,27 +300,26 @@ export async function runEngineQuery({
   abortController,
   pathToClaudeCodeExecutable,
   homeDir = os.homedir(),
+  context = true,
 } = {}) {
   if (typeof prompt !== 'string' || !prompt) throw new Error('runEngineQuery requires a "prompt"');
   if (!cwd) throw new Error('runEngineQuery requires "cwd"');
   if (!env?.CLAUDE_CONFIG_DIR || !env.ANTHROPIC_API_KEY) throw new Error('runEngineQuery requires "env" from buildEngineEnv');
-  const memoryDir = projectMemoryDir(cwd, homeDir);
+  const memoryDir = context ? projectMemoryDir(cwd, homeDir) : null;
   const options = {
     cwd,
     env,
     tools: [...tools],
     allowedTools: [...tools, ...mcpTools],
     permissionMode: ENGINE_PERMISSION_MODE,
-    settingSources: settingSourcesFor(cwd, homeDir),
+    settingSources: context ? settingSourcesFor(cwd, homeDir) : [],
     systemPrompt: { type: 'preset', preset: 'claude_code', ...(systemPromptAppend ? { append: systemPromptAppend } : {}) },
-    hooks: pathGuardHooks(createPathGuard({ cwd, homeDir, memoryDir })),
+    hooks: pathGuardHooks(createPathGuard({ cwd, homeDir, memoryDir, context })),
     includeHookEvents: true,
     strictMcpConfig: true,
+    settings: engineSettings({ context, memoryDir }),
     ...sessionOptions(session),
   };
-  // The user's project memory, read-only: Claude Code reads its MEMORY.md, the path guard refuses
-  // Write and Edit in it (2.5, item 11).
-  if (memoryDir) options.settings = { autoMemoryDirectory: memoryDir };
   if (mcpServers) options.mcpServers = mcpServers;
   if (maxBudgetUsd !== undefined) options.maxBudgetUsd = maxBudgetUsd;
   if (maxTurns !== undefined) options.maxTurns = maxTurns;
@@ -303,11 +337,15 @@ export async function runEngineQuery({
 
   let result = null;
   let sessionId = options.sessionId ?? null;
+  let apiError = null;
   let thrown = null;
   try {
     for await (const message of query({ prompt, options })) {
       if (message.session_id) sessionId = message.session_id;
       if (message.type === 'result') result = message;
+      // A refused key comes as an assistant message with error 'authentication_failed' and the text
+      // "Invalid API key · Fix external API key", then a result with subtype success (measured, P2b).
+      if (message.type === 'assistant' && !message.parent_tool_use_id && message.error) apiError = message.error;
       if (onMessage) onMessage(message);
     }
   } catch (error) {
@@ -325,6 +363,7 @@ export async function runEngineQuery({
     sessionId,
     errors: result?.errors ?? [],
     permissionDenials: result?.permission_denials ?? [],
+    apiError,
     thrown: thrown ? String(thrown.message ?? thrown) : null,
     stderr: stderrLines.join('').trim(),
   };

@@ -308,7 +308,7 @@ export function createToolset({
   onPeerSend = null,
 } = {}) {
   let readOnly = Boolean(initialReadOnly);
-  let peerSendHandler = typeof onPeerSend === 'function' ? onPeerSend : null;
+  const peerSendHandler = typeof onPeerSend === 'function' ? onPeerSend : null;
   const workspaceCwd = path.resolve(cwd);
 
   // readOnly is the local user's setting. A task's own readOnly can only narrow it:
@@ -338,10 +338,6 @@ export function createToolset({
 
   function getReadOnly() {
     return readOnly;
-  }
-
-  function setPeerSendHandler(fn) {
-    peerSendHandler = typeof fn === 'function' ? fn : null;
   }
 
   // Reading tools may also read the convention context's read-only folders outside the workspace,
@@ -539,7 +535,6 @@ export function createToolset({
     getDefinitions,
     setReadOnly,
     getReadOnly,
-    setPeerSendHandler,
     execute,
   };
 }
