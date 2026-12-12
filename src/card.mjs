@@ -643,19 +643,6 @@ export async function runCardWorker({ sessionId, prompt, cfg, dir = resolveCards
     writeCardState(dir, state);
     process.stderr.write(`[claude-peer card] ${state.shortId} state=${state.state} exitReason=${state.exitReason} cost=$${Number(state.costUsd).toFixed(6)}\n`);
   };
-  // Ends the --between-turns command that is running now.
-  let stopBetweenTurns = null;
-  let stopping = false;
-  for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
-    process.on(signal, async () => {
-      if (stopping) return;
-      stopping = true;
-      await stopBetweenTurns?.(signal);
-      finish({ state: 'stopped', exitReason: 'stopped' });
-      process.exit(143);
-    });
-  }
-
   const engine = createEngineRunner(cfg, {
     baseUrl: state.baseUrl,
     model: state.model,
@@ -667,6 +654,22 @@ export async function runCardWorker({ sessionId, prompt, cfg, dir = resolveCards
     maxTurns: state.maxTurns,
     includePartialMessages: false,
   });
+  // Ends the --between-turns command that is running now.
+  let stopBetweenTurns = null;
+  let stopping = false;
+  // A stop ends the running query and waits for its `claude` child to end (engine.abort) before the
+  // state is written and the worker exits, so stopCard, which waits for the worker, returns with no
+  // child left.
+  for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
+    process.on(signal, async () => {
+      if (stopping) return;
+      stopping = true;
+      await stopBetweenTurns?.(signal);
+      await engine.abort();
+      finish({ state: 'stopped', exitReason: 'stopped', costUsd: engine.totalCostUsd });
+      process.exit(143);
+    });
+  }
   const onTranscriptPath = (file) => {
     if (state.transcriptPath === file) return;
     state.transcriptPath = file;
@@ -698,6 +701,8 @@ export async function runCardWorker({ sessionId, prompt, cfg, dir = resolveCards
       engine.updateSettings({ maxTurns: limits.maxTurns, maxBudgetUsd: limits.maxBudgetUsd });
       setStatus('working', 'busy');
       const result = await engine.runTask(nextPrompt, { threadId: THREAD_ID, session, previousSessionCostUsd, onTranscriptPath });
+      // A task ended by a stop (engine.abort) does not decide the state: the signal handler writes it.
+      if (stopping) await new Promise(() => {});
       usedTurns += result.turns;
       // Once Claude Code took a prompt, the session file exists and the next task resumes it.
       if (result.transcriptPath) session = { resume: sessionId };

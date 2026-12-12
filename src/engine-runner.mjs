@@ -300,6 +300,16 @@ export class EngineTaskRunner {
     this.configDir = null;
     this._listeners = new Set();
     this._queue = Promise.resolve();
+    // The AbortController of the query that runs now (abort).
+    this._abortController = null;
+  }
+
+  // Ends the query that runs now: the SDK stops its `claude` child. Resolves once the tasks asked so
+  // far have ended, so a caller that exits afterwards leaves no child behind (a card stopped by
+  // `claude-peer stop`, src/card.mjs).
+  async abort() {
+    this._abortController?.abort();
+    await this._queue;
   }
 
   // listener gets every attach event (SessionHost.recordEvent) and config.updated (PeerBridgeWorker).
@@ -405,11 +415,21 @@ export class EngineTaskRunner {
   }
 
   // session is the query's sessionOptions value (src/engine.mjs).
-  _query(prompt, { threadId, readOnly, session, onTranscriptPath }) {
+  async _query(prompt, { threadId, readOnly, session, onTranscriptPath }) {
     // maxBudgetUsd is checked against what this query spends, not against total_cost_usd: a resumed
     // query with a budget below the session's earlier total still ran (docs/03-agent-sdk-migration.md,
     // P2 section). So it is the task's budget as it is.
     const maxBudgetUsd = this.maxBudgetUsd > 0 ? this.maxBudgetUsd : undefined;
+    const abortController = new AbortController();
+    this._abortController = abortController;
+    try {
+      return await this._runQuery(prompt, { threadId, readOnly, session, onTranscriptPath, maxBudgetUsd, abortController });
+    } finally {
+      this._abortController = null;
+    }
+  }
+
+  _runQuery(prompt, { threadId, readOnly, session, onTranscriptPath, maxBudgetUsd, abortController }) {
     return runEngineQuery({
       prompt,
       cwd: this.cwd,
@@ -427,6 +447,7 @@ export class EngineTaskRunner {
       includePartialMessages: this.includePartialMessages,
       onMessage: createEventMapper({ threadId, emit: (evt) => this._emit(evt), partial: this.includePartialMessages }),
       onTranscriptPath,
+      abortController,
       homeDir: this.homeDir,
       context: this.context,
     });

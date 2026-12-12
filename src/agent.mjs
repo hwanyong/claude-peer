@@ -65,27 +65,6 @@ function withThreadContext(messages, ctx) {
   };
 }
 
-// A history read back from a transcript (card --resume) can end where the process was stopped:
-// on an assistant tool_use without its tool_result, or on a user message with no reply. Closes
-// that turn so the next user prompt makes a valid request. Returns a new array.
-export function closeInterruptedHistory(messages) {
-  const out = Array.isArray(messages)
-    ? messages.filter((m) => m && (m.role === 'user' || m.role === 'assistant'))
-    : [];
-  const last = out[out.length - 1];
-  if (!last) return out;
-  const pending =
-    last.role === 'assistant' && Array.isArray(last.content)
-      ? last.content.filter((b) => b && b.type === 'tool_use')
-      : [];
-  if (pending.length > 0) {
-    closeSkippedToolUses(out, pending, 'Skipped: the session was stopped before this tool ran.', 'Interrupted.');
-  } else if (last.role === 'user') {
-    out.push({ role: 'assistant', content: 'Interrupted.' });
-  }
-  return out;
-}
-
 // History is left byte-identical up to the cap so the next task hits the prompt cache.
 // Over the cap it is cut to about half, so the cache breaks once per cap, not on every task.
 export function pruneThreadHistory(messages, maxMessages = 24) {
@@ -261,12 +240,6 @@ export class ClaudePeerAgent {
     const settings = this.getSettings();
     this._emit('config.updated', { changed, settings });
     return settings;
-  }
-
-  // Starts a thread from an earlier history (card --resume). The history must end on a closed turn
-  // (closeInterruptedHistory).
-  loadThread(threadId, messages) {
-    this._setThread(threadId, Array.isArray(messages) ? [...messages] : []);
   }
 
   _storeThread(threadId, messages) {
