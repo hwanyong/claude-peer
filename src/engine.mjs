@@ -38,17 +38,25 @@ export function projectMemoryDir(cwd, homeDir = os.homedir()) {
   return fs.existsSync(dir) ? dir : null;
 }
 
-// The input fields that name a path, by tool. Glob and Grep search `path` (cwd when absent); an
-// absolute `pattern` (Glob) or `glob` (Grep) names a folder too, up to its first wildcard.
+// The input fields that name a path, by tool. Glob and Grep search `path` (cwd when absent); a
+// `pattern` (Glob) or `glob` (Grep) names a folder too: its part before the first wildcard, taken
+// from that search folder when it is relative.
 const READ_PATH_FIELDS = Object.freeze({ Read: ['file_path'], Glob: ['path'], Grep: ['path'], NotebookRead: ['notebook_path'] });
 const READ_PATTERN_FIELDS = Object.freeze({ Glob: ['pattern'], Grep: ['glob'] });
 const WRITE_PATH_FIELDS = Object.freeze({ Write: ['file_path'], Edit: ['file_path'], MultiEdit: ['file_path'], NotebookEdit: ['notebook_path'] });
 
-function patternFolder(pattern) {
-  if (typeof pattern !== 'string' || !path.isAbsolute(pattern)) return null;
+// The folder a pattern searches from, or null for no pattern. base is the search folder.
+function patternFolder(pattern, base) {
+  if (typeof pattern !== 'string' || !pattern) return null;
   const wildcard = pattern.search(/[*?[{]/);
-  return wildcard < 0 ? pattern : path.dirname(pattern.slice(0, wildcard + 1));
+  const fixed = wildcard < 0 ? pattern : path.dirname(pattern.slice(0, wildcard + 1));
+  if (path.isAbsolute(fixed) || fixed === '~' || fixed.startsWith('~/')) return fixed;
+  return path.join(base, fixed);
 }
+
+// A `..` segment after a wildcard (`*/../../x`) is not in the part patternFolder judges, so a
+// pattern with any `..` segment is refused.
+const hasParentSegment = (pattern) => typeof pattern === 'string' && pattern.split(/[\\/]/).includes('..');
 
 // The path limits of 0.2.2 (src/tools.mjs createToolset): reading tools read inside cwd and in the
 // convention context's read-only folders (~/.claude/skills, ~/.claude/plugins/cache, ~/.claude/memory,
@@ -99,7 +107,8 @@ export function createPathGuard({ cwd, homeDir = os.homedir(), memoryDir = null 
       }
     }
     for (const field of READ_PATTERN_FIELDS[toolName] ?? []) {
-      const folder = patternFolder(input[field]);
+      if (hasParentSegment(input[field])) return `"${input[field]}" has a ".." segment`;
+      const folder = patternFolder(input[field], input.path ?? cwdReal);
       if (folder) {
         const reason = readable(folder);
         if (reason) return reason;
