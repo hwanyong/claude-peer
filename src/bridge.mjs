@@ -465,7 +465,7 @@ export class PeerBridgeWorker {
     return { peer_id: this.peerId, handle: this.handle };
   }
 
-  // Sends a peer_send call to peer-bridge (src/tools.mjs callPeerSend checks the arguments first).
+  // Sends a peer_send call to peer-bridge (src/engine-runner.mjs callPeerSend checks the arguments first).
   // threadId continues a thread: the receiver keeps one history per sender and thread_id.
   // expectReply makes the receiver's final answer come back as a reply on that thread.
   // localThread is the thread of the task that called peer_send (see _awaitReply).

@@ -4,23 +4,29 @@ import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import {
-  AnthropicClient,
   KNOWN_MODELS,
   PeerBridgeWorker,
   SessionHost,
   callBrokerRpc,
   checkBrokerProtocol,
+  claudeExecutableVersion,
   connectSessionClient,
   createEngineRunner,
+  defaultEngineConfigDir,
   dropParentSessionEnv,
   getModelPricing,
   listActiveSessions,
+  listModels,
   loadConfig,
   makeSessionId,
+  prepareEngineConfigDir,
+  probeEngine,
+  projectMemoryDir,
   resolveBrokerSockPath,
+  resolveClaudeExecutable,
   runInteractiveTui,
+  settingSourcesFor,
 } from '../src/index.mjs';
-import { buildContext } from '../src/context.mjs';
 import {
   RESUME_DEFAULT_PROMPT,
   applyEnvFile,
@@ -125,7 +131,7 @@ function parseArgs(argv) {
 }
 
 function printHelp() {
-  process.stdout.write(`claude-peer — Zero-dependency Anthropic API agent for peer-bridge
+  process.stdout.write(`claude-peer — Claude Agent SDK agent for peer-bridge
 
 Usage:
   claude-peer serve --name <role> [options]      Run as a peer-bridge worker (+ attachable session)
@@ -134,7 +140,8 @@ Usage:
   claude-peer sessions [--json]                  List active local sessions
   claude-peer models [--probe] [--json]          List available models (+ pricing, optional live probe)
   claude-peer ask "<prompt>" [options]           One-shot prompt
-  claude-peer doctor [--probe-api] [options]     Diagnose config, API key, and broker connectivity
+  claude-peer doctor [--probe-api] [options]     Diagnose config, API key, Claude Code executable, engine
+                                                 config folder and broker connectivity
   claude-peer card --name <k_id> --prompt-file <path> [--cwd <dir>] [--model <m>] [--effort <e>]
                    [--resume <id>] [--max-budget-usd <usd>] [--max-turns <n>] [--base-url <url>]
                    [--${ENV_JSON_FLAG} <path>] [--between-turns '<JSON argv>'] [--idle-poll <s>]
@@ -150,8 +157,8 @@ Options:
   --model <alias|id>       Model alias (haiku | sonnet | opus | fable) or exact model ID
   --effort <level>         Reasoning effort level (e.g. low | medium | high)
   --cwd <dir>              Workspace root directory (default: current directory)
-  --read-only              Disable write_file, edit_file, and run_command for every task (serve: the default)
-  --allow-write            (serve, tui) Give write_file, edit_file, and run_command to peer tasks whose sender
+  --read-only              Disable Write, Edit, and Bash for every task (serve: the default)
+  --allow-write            (serve, tui) Give Write, Edit, and Bash to peer tasks whose sender
                            is in --accept-from; other peer tasks stay read-only whatever the local setting is.
                            serve: also enables them for the local user and requires --accept-from
   --accept-from <handles>  (serve, tui) Accept peer messages only from these <runtime>:<name> handles,
@@ -162,8 +169,9 @@ Options:
                            status (default: off; card: always on)
   --no-context             Leave the convention context out (overrides CLAUDE_PEER_CONTEXT / config.json context)
   --max-budget-usd <usd>   Per-task USD budget cap (default: 0.50, card: 1.00 for the whole session; 0 disables cap)
-  --max-turns <n>          Max ReAct tool turns per task (default: 12, card: 100 for the whole session)
-  --max-threads <n>        Thread histories kept in memory; the least recently used is dropped (default: 32)
+  --max-turns <n>          Max turns per task (default: 12, card: 100 for the whole session)
+  --max-threads <n>        (serve, tui) Threads whose SDK session the thread file keeps
+                           (~/.claude-peer/threads/<name>.json); the least recently used is dropped (default: 256)
   --prompt-file <path>     (card) File with the card prompt (optional with --resume)
   --${ENV_JSON_FLAG} <path>        (card) JSON object of environment variables for the session
                            (value null removes one); the file mode must be 0600 or stricter
@@ -186,8 +194,8 @@ Options:
   --sock <path>            peer-bridge broker socket path (default: sock_path of "pbridge daemon status --json")
   --origin <mode>          Peer origin: spawned (default) | attached
   --no-bridge              (tui) Do not register on peer-bridge; local-only mode
-  --probe                  (models) Send a tiny test request to each model
-  --probe-api              (doctor) Send a tiny test request to verify API key
+  --probe                  (models) Run a tiny engine query with each model
+  --probe-api              (doctor) Run a tiny engine query to verify the executable, API key and API
   --json                   Machine-readable JSON output (card: one line with sessionId, shortId,
                            statePath, transcriptPath)
   -h, --help               Show this help
@@ -271,45 +279,45 @@ async function runDoctor(flags) {
     daemonError = err?.message || String(err);
   }
 
-  let apiProbe = null;
-  if (flags['probe-api']) {
-    if (!cfg.apiKey) {
-      apiProbe = { ok: false, error: 'Missing API key' };
-    } else {
-      try {
-        const client = new AnthropicClient({
-          apiKey: cfg.apiKey,
-          baseUrl: cfg.baseUrl,
-          enableCaching: false,
-          maxRetries: 0,
-        });
-        const res = await client.createMessage({
-          model: cfg.model,
-          messages: [{ role: 'user', content: 'Reply with OK.' }],
-          maxTokens: 8,
-        });
-        apiProbe = { ok: true, model: res.message?.model || cfg.model, cost_usd: res.costUsd };
-      } catch (err) {
-        apiProbe = { ok: false, error: err?.message || String(err) };
-      }
-    }
-  }
+  // The Claude Code executable every query runs (src/engine.mjs resolveClaudeExecutable): a missing
+  // one, or one that does not run, fails doctor, as every task would fail.
+  const executable = resolveClaudeExecutable({ configured: cfg.claudeExecutable });
+  const executableRun = claudeExecutableVersion(executable.path);
+  const claudeCode = {
+    path: executable.path,
+    source: executable.source === 'configured' ? 'CLAUDE_PEER_CLAUDE_EXECUTABLE / config.json claudeExecutable' : executable.source,
+    ok: executableRun.ok,
+    version: executableRun.version,
+    error: executableRun.error,
+  };
 
-  // Sizes the context without running SessionStart hooks (they can change files); hook output is not counted.
-  const ctx = await buildContext({ cwd: cfg.cwd, model: cfg.model, runHooks: false });
+  // The engine's config folder (CLAUDE_CONFIG_DIR of every query), prepared as the first task would
+  // prepare it: links to the user's ~/.claude CLAUDE.md, rules and skills.
+  const configDir = prepareEngineConfigDir({ dir: defaultEngineConfigDir() });
+  const engineConfig = {
+    dir: configDir.dir,
+    linked: configDir.linked.map((name) => ({ name, target: fs.readlinkSync(path.join(configDir.dir, name)) })),
+    missing: configDir.skipped,
+    kept: configDir.kept,
+  };
+
+  // What a query in cfg.cwd reads of the conventions (src/engine.mjs runEngineQuery).
+  const trusted = settingSourcesFor(cfg.cwd).includes('project');
   const context = {
     enabled: cfg.context,
-    trusted_folder: ctx.trustedFolder,
-    stable_bytes: ctx.stableBytes,
-    dynamic_bytes: ctx.dynamicBytes,
-    files: ctx.files.map((f) => f.path),
-    memory: ctx.memory?.path || null,
-    skills: ctx.skills.length,
-    session_start_hooks: ctx.hooks.length,
-    hooks_run: false,
-    git_status: ctx.gitStatus,
-    skipped_files: ctx.skippedFiles,
+    trusted_folder: trusted,
+    setting_sources: cfg.context ? settingSourcesFor(cfg.cwd) : [],
+    auto_memory: cfg.context ? projectMemoryDir(cfg.cwd) : null,
   };
+
+  let apiProbe = null;
+  if (flags['probe-api']) {
+    if (!cfg.apiKey) apiProbe = { ok: false, error: 'Missing API key' };
+    else {
+      const probe = await probeEngine(cfg);
+      apiProbe = { ok: probe.ok, model: probe.model, cost_usd: probe.costUsd, ...(probe.error ? { error: probe.error } : {}) };
+    }
+  }
 
   // A .env in the workspace is not read (it could carry another project's key, base URL or write settings).
   const cwdDotEnv = path.join(cfg.cwd, '.env');
@@ -321,7 +329,7 @@ async function runDoctor(flags) {
   if (cardsWarning) warnings.push(cardsWarning);
 
   const report = {
-    ok: Boolean(cfg.apiKey) && protocolOk && (!apiProbe || apiProbe.ok),
+    ok: Boolean(cfg.apiKey) && claudeCode.ok && protocolOk && (!apiProbe || apiProbe.ok),
     node_version: process.version,
     cwd: cfg.cwd,
     dotenv_path: cfg.dotEnvPath,
@@ -344,6 +352,8 @@ async function runDoctor(flags) {
     read_only: cfg.readOnly,
     allow_write: cfg.allowWrite,
     accept_from: cfg.acceptFrom,
+    claude_code: claudeCode,
+    engine_config: engineConfig,
     context,
     api_probe: apiProbe,
     warnings,
@@ -363,11 +373,15 @@ async function runDoctor(flags) {
         `peer-bridge:  ${protocolOk ? `OK (${report.sock_path}, protocol ${report.protocol_version}, path from ${report.sock_source})` : `${daemonReachable ? 'INCOMPATIBLE' : 'UNREACHABLE'} (${report.daemon_error})`}`,
         `Guardrails:   budget=$${report.max_budget_usd}/task, max_turns=${report.max_turns}, max_threads=${report.max_threads}, read_only=${report.read_only} (tui/ask), allow_write=${report.allow_write} (peer tasks)`,
         `Accept from:  ${formatAcceptFrom(report.accept_from)}`,
-        `Context:      ${context.enabled ? 'on' : 'off'} (${context.stable_bytes + context.dynamic_bytes} bytes without hook output: ${context.files.length} instruction files, memory=${context.memory ? 'yes' : 'no'}, ${context.skills} skills, ${context.session_start_hooks} SessionStart hooks not run, trusted folder=${context.trusted_folder ? 'yes' : 'no'})`,
-        `git status:   ${context.git_status}`,
-        ...context.skipped_files.map((s) => `Not loaded:   ${s.path} (${s.reason})`),
+        `Claude Code:  ${claudeCode.ok ? `OK ${claudeCode.version}` : `FAILED (${claudeCode.error})`} (${claudeCode.path ?? 'not found'}, from ${claudeCode.source ?? 'the SDK platform package'})`,
+        `Config dir:   ${engineConfig.dir}`,
+        ...engineConfig.linked.map((l) => `  link:       ${l.name} -> ${l.target}`),
+        ...(engineConfig.missing.length ? [`  no link:    ${engineConfig.missing.join(', ')} (not in ~/.claude)`] : []),
+        ...(engineConfig.kept.length ? [`  not a link: ${engineConfig.kept.join(', ')} (left as they are)`] : []),
+        `Context:      ${context.enabled ? 'on' : 'off'} (--context; trusted folder=${context.trusted_folder ? 'yes' : 'no'}, settingSources=${JSON.stringify(context.setting_sources)})`,
+        `Auto memory:  ${!context.enabled ? 'off (context off)' : context.auto_memory ? `${context.auto_memory} (read-only)` : 'none (no memory folder for this project)'}`,
         ...warnings.map((w) => `Warning:      ${w}`),
-        ...(apiProbe ? [`API Probe:    ${apiProbe.ok ? `OK ($${apiProbe.cost_usd.toFixed(6)})` : `FAILED (${apiProbe.error})`}`] : []),
+        ...(apiProbe ? [`API Probe:    ${apiProbe.ok ? `OK ${apiProbe.model} ($${apiProbe.cost_usd.toFixed(6)})` : `FAILED (${apiProbe.error})`}`] : []),
       ].join('\n') + '\n',
     );
   }
@@ -763,8 +777,7 @@ async function runModels(flags) {
     process.stderr.write('Error: Missing API key. Set CLAUDE_PEER_API_KEY in the environment or in ~/.config/claude-peer/.env.\n');
     return 1;
   }
-  const client = new AnthropicClient({ apiKey: cfg.apiKey, baseUrl: cfg.baseUrl, enableCaching: false, maxRetries: 0 });
-  const res = await client.listModels({ limit: 100 });
+  const res = await listModels({ apiKey: cfg.apiKey, baseUrl: cfg.baseUrl, limit: 100 });
   const list = Array.isArray(res?.data) ? res.data : [];
   const models = [];
   for (const m of list) {
@@ -780,17 +793,8 @@ async function runModels(flags) {
     };
     if (flags.probe) {
       const t0 = Date.now();
-      try {
-        const r = await client.createMessage({
-          model: id,
-          maxTokens: 16,
-          effort: cfg.effort || 'medium',
-          messages: [{ role: 'user', content: 'Reply OK' }],
-        });
-        entry.probe = { ok: true, latency_ms: Date.now() - t0, cost_usd: r.costUsd };
-      } catch (err) {
-        entry.probe = { ok: false, latency_ms: Date.now() - t0, error: err?.message || String(err) };
-      }
+      const probe = await probeEngine(cfg, { model: id });
+      entry.probe = { ok: probe.ok, latency_ms: Date.now() - t0, cost_usd: probe.costUsd, ...(probe.error ? { error: probe.error } : {}) };
     }
     models.push(entry);
   }
@@ -815,7 +819,7 @@ async function runModels(flags) {
 }
 
 async function main() {
-  // Before any command: run_command, hooks, --between-turns and the card worker all start from this environment.
+  // Before any command: the engine's `claude` child, --between-turns and the card worker all start from this environment.
   dropParentSessionEnv();
   const { positionals, flags } = parseArgs(process.argv.slice(2));
   const cmd = positionals[0];

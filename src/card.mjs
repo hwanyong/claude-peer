@@ -15,7 +15,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createEngineRunner } from './engine-runner.mjs';
-import { dropParentSessionEnv } from './tools.mjs';
+import { dropParentSessionEnv } from './child-env.mjs';
 
 export const CARD_EXECUTOR = 'claude-peer';
 // Executor state contract 1 v1 (the document belongs to skill-kanban). exitReason is null while the

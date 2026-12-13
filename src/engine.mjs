@@ -2,12 +2,16 @@
 // wraps one SDK query(): one prompt, run to its result message. prepareEngineConfigDir makes the
 // CLAUDE_CONFIG_DIR that claude-peer gives every query (section 7.1, choice ①: the user's global
 // CLAUDE.md, rules and skills through symbolic links, none of the user's settings.json or plugins).
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { query } from '@anthropic-ai/claude-agent-sdk';
-import { collectSkills, createConventionTools, isTrustedFolder, memoryDirFor, resolveProjectRoot } from './context.mjs';
-import { buildSanitizedCommandEnv, dropParentSessionEnv, isPathInside, resolveSafePath } from './tools.mjs';
+import { buildSanitizedCommandEnv, dropParentSessionEnv } from './child-env.mjs';
+import { createReadOnlyFolderCheck, isTrustedFolder, memoryDirFor, resolveProjectRoot } from './conventions.mjs';
+import { isPathInside, resolveSafePath } from './paths.mjs';
 
 // Tool lists for the `tools` option. `tools` decides which built-in tools the model has at all;
 // `allowedTools` would only approve them without a prompt (section 3), so the limit is set here.
@@ -37,7 +41,7 @@ export const CONFIG_DIR_LINKS = Object.freeze(['CLAUDE.md', 'rules', 'skills']);
 // 'user' reads CLAUDE_CONFIG_DIR/CLAUDE.md, 'project' the CLAUDE.md of the working folder and its
 // ancestors (2.4, item 2) and the folder's .claude/settings.json. Claude Code in SDK mode ran that
 // file's hooks whether or not the folder was trusted (2.5, item 10), so the engine judges trust itself
-// the way 0.2.2 did (src/context.mjs isTrustedFolder) and reads nothing of an untrusted project.
+// the way 0.2.2 did (src/conventions.mjs isTrustedFolder) and reads nothing of an untrusted project.
 export const ENGINE_SETTING_SOURCES = Object.freeze(['user', 'project']);
 export const UNTRUSTED_SETTING_SOURCES = Object.freeze(['user']);
 
@@ -46,7 +50,7 @@ export function settingSourcesFor(cwd, homeDir = os.homedir()) {
 }
 
 // The user's auto memory folder of the project that holds cwd (the main repository for a worktree),
-// named as 0.2.2 named it (src/context.mjs memoryDirFor). Null when the folder does not exist, so
+// named as 0.2.2 named it (src/conventions.mjs memoryDirFor). Null when the folder does not exist, so
 // Claude Code is never pointed at a folder it would create in the user's ~/.claude.
 export function projectMemoryDir(cwd, homeDir = os.homedir()) {
   const dir = memoryDirFor(resolveProjectRoot(cwd), homeDir);
@@ -73,23 +77,16 @@ function patternFolder(pattern, base) {
 // pattern with any `..` segment is refused.
 const hasParentSegment = (pattern) => typeof pattern === 'string' && pattern.split(/[\\/]/).includes('..');
 
-// The path limits of 0.2.2 (src/tools.mjs createToolset): reading tools read inside cwd and in the
+// The path limits of 0.2.2 (its src/tools.mjs createToolset): reading tools read inside cwd and in the
 // convention context's read-only folders (~/.claude/skills, ~/.claude/plugins/cache, ~/.claude/memory,
-// ~/wiki, ~/.claude/projects/*/memory, judged by real path, src/context.mjs readOnlyFolders), writing
+// ~/wiki, ~/.claude/projects/*/memory, judged by real path, src/conventions.mjs createReadOnlyFolderCheck), writing
 // tools write inside cwd only and never in a memory folder. Returns (toolName, input) => null when the
 // call may go ahead, or the reason it may not. Bash is not judged: like 0.2.2's run_command it runs
 // any command in cwd (docs/03-agent-sdk-migration.md 2.5, item 9). Without the convention context
 // (context false) the read-only folders are left out too, as 0.2.2 read only inside cwd then.
 export function createPathGuard({ cwd, homeDir = os.homedir(), memoryDir = null, context = true }) {
   const cwdReal = fs.existsSync(cwd) ? fs.realpathSync(cwd) : path.resolve(cwd);
-  const conventions = context
-    ? createConventionTools({
-        workspace: cwd,
-        homeDir,
-        settings: { user: {}, project: {} },
-        skills: collectSkills({ cwd, homeDir }),
-      })
-    : null;
+  const inReadOnlyFolder = context ? createReadOnlyFolderCheck({ cwd, homeDir }) : null;
   const memoryReal = memoryDir && fs.existsSync(memoryDir) ? fs.realpathSync(memoryDir) : memoryDir;
   const readable = (target) => {
     let real;
@@ -98,7 +95,7 @@ export function createPathGuard({ cwd, homeDir = os.homedir(), memoryDir = null,
     } catch (error) {
       return error.message;
     }
-    if (isPathInside(cwdReal, real) || conventions?.canReadOutsideWorkspace(real)) return null;
+    if (isPathInside(cwdReal, real) || inReadOnlyFolder?.(real)) return null;
     return `"${target}" is outside the working folder ${cwdReal} and the read-only folders`;
   };
   const writable = (target) => {
@@ -165,6 +162,58 @@ function transcriptPathHooks(record) {
 // set, Claude Code 2.1.341 runs it as 'default' anyway and writes "Permission mode forced to default"
 // to stderr on every query (docs/03-agent-sdk-migration.md 2.5).
 export const ENGINE_PERMISSION_MODE = 'default';
+
+// The Claude Code executable a query runs. With `configured` (CLAUDE_PEER_CLAUDE_EXECUTABLE or
+// config.json claudeExecutable, src/config.mjs) that path is passed as pathToClaudeCodeExecutable.
+// Without it the SDK takes the binary of its platform package, looked up from the SDK the way SDK
+// 0.3.341 looks it up (sdk.mjs: @anthropic-ai/claude-agent-sdk-<platform>-<arch>/claude, on Linux the
+// -musl package first when Node runs without glibc). Returns { path, source }, path null when the
+// platform package is not installed.
+const SDK_PACKAGE = '@anthropic-ai/claude-agent-sdk';
+
+export function resolveClaudeExecutable({ configured = null } = {}) {
+  if (configured) return { path: configured, source: 'configured' };
+  const { platform, arch } = process;
+  const prefix = `${SDK_PACKAGE}-${platform}-${arch}`;
+  const musl = platform === 'linux' && process.report?.getReport?.().header?.glibcVersionRuntime === undefined;
+  const packages =
+    platform === 'android'
+      ? [`${SDK_PACKAGE}-linux-${arch}-android`]
+      : platform === 'linux'
+        ? musl
+          ? [`${prefix}-musl`, prefix]
+          : [prefix, `${prefix}-musl`]
+        : [prefix];
+  const requireFromSdk = createRequire(fileURLToPath(import.meta.resolve(SDK_PACKAGE)));
+  const suffix = platform === 'win32' ? '.exe' : '';
+  for (const name of packages) {
+    try {
+      const file = requireFromSdk.resolve(`${name}/claude${suffix}`);
+      if (fs.existsSync(file)) return { path: file, source: name };
+    } catch {
+      // that platform package is not installed
+    }
+  }
+  return { path: null, source: null };
+}
+
+// Runs `<file> --version` and returns { ok, version, error }. version is the first word of stdout
+// ("2.1.341" from "2.1.341 (Claude Code)"). A file that is missing or does not run gives ok false.
+export function claudeExecutableVersion(file, { timeoutMs = 20_000 } = {}) {
+  if (!file) return { ok: false, version: null, error: 'no Claude Code executable: the SDK platform package is not installed' };
+  const run = spawnSync(file, ['--version'], {
+    encoding: 'utf8',
+    timeout: timeoutMs,
+    env: dropParentSessionEnv(buildSanitizedCommandEnv(process.env)),
+  });
+  if (run.error) return { ok: false, version: null, error: run.error.message };
+  if (run.status !== 0) {
+    const detail = String(run.stderr || run.stdout || '').trim().split('\n')[0];
+    return { ok: false, version: null, error: `exit ${run.status ?? run.signal}${detail ? `: ${detail}` : ''}` };
+  }
+  const version = String(run.stdout).trim().split(/\s+/)[0] || null;
+  return { ok: Boolean(version), version, error: version ? null : 'empty --version output' };
+}
 
 // Next to the card state (~/.claude-peer/cards, src/card.mjs), so all of claude-peer's state stays
 // in one folder the user can find, back up or delete.

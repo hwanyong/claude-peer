@@ -1,4 +1,5 @@
 export {
+  DEFAULT_MAX_THREADS,
   DEFAULT_PRICING,
   EFFORT_LEVELS,
   KNOWN_MODELS,
@@ -17,18 +18,18 @@ export {
   saveEnvConfig,
   saveUserConfig,
 } from './config.mjs';
+export { PARENT_SESSION_ENV, dropParentSessionEnv } from './child-env.mjs';
+export { resolveSafePath } from './paths.mjs';
+export { listModels } from './models-api.mjs';
 export {
-  AnthropicApiError,
-  AnthropicClient,
-  CostTracker,
-  applyPromptCaching,
-} from './anthropic.mjs';
-export { PARENT_SESSION_ENV, createToolset, dropParentSessionEnv, resolveSafePath, truncateOutput } from './tools.mjs';
-export {
-  ClaudePeerAgent,
-  DEFAULT_SYSTEM_PROMPT,
-  pruneThreadHistory,
-} from './agent.mjs';
+  claudeExecutableVersion,
+  defaultEngineConfigDir,
+  prepareEngineConfigDir,
+  projectMemoryDir,
+  resolveClaudeExecutable,
+  runEngineQuery,
+  settingSourcesFor,
+} from './engine.mjs';
 export {
   BROKER_PROTOCOL_VERSIONS,
   BrokerRpcError,
@@ -43,6 +44,7 @@ export {
   EngineTaskRunner,
   ThreadSessionStore,
   createEngineRunner,
+  probeEngine,
   threadSessionsPath,
 } from './engine-runner.mjs';
 export {

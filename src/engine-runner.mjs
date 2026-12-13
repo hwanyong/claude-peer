@@ -8,10 +8,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod/v4';
-import { DEFAULT_SYSTEM_PROMPT } from './agent.mjs';
-import { AnthropicClient } from './anthropic.mjs';
-import { maskApiKey, normalizeEffort, resolveModel } from './config.mjs';
-import { PEER_SEND_DEF, callPeerSend } from './tools.mjs';
+import { DEFAULT_MAX_THREADS, maskApiKey, normalizeEffort, resolveModel } from './config.mjs';
+import { listModels } from './models-api.mjs';
 import {
   buildEngineEnv,
   engineTools,
@@ -20,14 +18,64 @@ import {
   runEngineQuery,
 } from './engine.mjs';
 
+// What claude-peer appends to Claude Code's system prompt on every query (0.2.2's src/agent.mjs).
+const DEFAULT_SYSTEM_PROMPT = [
+  'You are claude-peer, a concise, token-efficient engineering agent.',
+  'Use the provided tools carefully to inspect, edit, and verify files within the workspace.',
+  'Never run interactive TTY commands; prefer bounded, non-interactive checks.',
+  'Keep final answers concise, factual, and grounded in observed tool outputs.',
+  'When asked to review code in a cross-review workflow, finish with a final line: VERDICT: APPROVED or VERDICT: CHANGES_REQUESTED.',
+].join('\n');
+
+// The peer_send tool of the peers MCP server: its name, its description for the model and its input
+// fields (createPeersMcpServer turns them into the zod schema). Moved from 0.2.2's src/tools.mjs.
+const PEER_SEND_DEF = Object.freeze({
+  name: 'peer_send',
+  description:
+    'Send a message to another peer-bridge agent (e.g. agy:lead, cc:reviewer). Set expect_reply to true when you need ' +
+    "an answer: the receiver's final answer comes back as a reply. In a task from a peer, that reply continues the " +
+    'conversation you are in now; otherwise this conversation does not receive it. Without expect_reply the receiver ' +
+    'answers only if it calls peer_send itself, and your final answer to such a message reaches no one. To send one long ' +
+    'message in parts, pass the thread_id this tool returned for the first part, so the receiver reads them in one ' +
+    'history. peer-bridge blocks a send on a thread whose last message came from another peer without reply_expected, ' +
+    'and any send past max_hops (hop_count/max_hops in the result); send again without thread_id then.',
+  input_schema: {
+    type: 'object',
+    properties: {
+      to: { type: 'string', description: 'Target peer handle or name.' },
+      message: { type: 'string', description: 'Message content to send.' },
+      thread_id: {
+        type: 'string',
+        description: 'Thread to add to, such as the one returned for the first part of a message. Omit to start a new thread.',
+      },
+      expect_reply: {
+        type: 'boolean',
+        description: "Send the receiver's final answer back to you as a reply (default false).",
+      },
+    },
+    required: ['to', 'message'],
+  },
+});
+
+// One peer_send call: checks the model's arguments and passes them to handler (PeerBridgeWorker.sendPeerMessage).
+// localThread is the thread of the task that called it. Returns { content, is_error } as a tool result.
+async function callPeerSend(handler, args = {}, localThread = null) {
+  if (typeof handler !== 'function') {
+    return { content: 'Error: peer_send is unavailable (not connected to peer-bridge).', is_error: true };
+  }
+  const to = String(args.to || '').trim();
+  const message = String(args.message || '').trim();
+  if (!to || !message) {
+    return { content: 'Error: peer_send requires non-empty "to" and "message".', is_error: true };
+  }
+  const threadId = String(args.thread_id || '').trim() || null;
+  const out = await handler({ to, message, threadId, expectReply: args.expect_reply === true, localThread });
+  return { content: typeof out === 'string' ? out : JSON.stringify(out), is_error: false };
+}
+
 // The model sees an SDK MCP tool as mcp__<server>__<tool> (docs/03-agent-sdk-migration.md 2.2, mcp).
 export const PEERS_MCP_SERVER = 'peers';
 export const PEER_SEND_TOOL = `mcp__${PEERS_MCP_SERVER}__${PEER_SEND_DEF.name}`;
-
-// Threads whose SDK session a serve remembers, the least recently used dropped first. The same number
-// as the peer_send threads awaiting a reply (src/bridge.mjs REPLY_THREADS_LIMIT): a reply that comes
-// back runs in the asking thread, so that thread's session should still be known then.
-export const THREAD_SESSIONS_LIMIT = 256;
 
 // What Claude Code reports when `resume` names a session it has no file for.
 const NO_CONVERSATION = /No conversation found with session ID/;
@@ -44,17 +92,19 @@ export function threadSessionsPath(name, home = os.homedir()) {
   return path.join(defaultThreadsDir(home), `${encodeURIComponent(name)}.json`);
 }
 
-// peer-bridge thread key -> SDK session, in a file that outlives the serve process (O-16). The file is
+// peer-bridge thread key -> SDK session, in a file that outlives the serve process (O-16). limit is how
+// many threads the file keeps, the least recently used dropped first (--max-threads, src/config.mjs
+// DEFAULT_MAX_THREADS). The file is
 // read on every get and written whole on every set: a serve runs one task at a time, and a serve
 // killed between two tasks loses nothing. Each entry:
 //   { sessionId, cwd, totalCostUsd, updatedAt }
 // cwd is kept because the SDK files a session under its working folder: a serve started in another
 // folder does not resume it. totalCostUsd is the session's total_cost_usd after its last task.
 export class ThreadSessionStore {
-  constructor({ file, limit = THREAD_SESSIONS_LIMIT, logger = console } = {}) {
+  constructor({ file, limit = DEFAULT_MAX_THREADS, logger = console } = {}) {
     if (!file) throw new Error('ThreadSessionStore requires a "file"');
     this.file = file;
-    this.limit = Math.max(1, Number(limit) || THREAD_SESSIONS_LIMIT);
+    this.limit = Math.max(1, Number(limit) || DEFAULT_MAX_THREADS);
     this.logger = logger;
   }
 
@@ -133,7 +183,7 @@ function blockText(content) {
 }
 
 // Turns the SDK messages of one query into the events the old engine gave the attach screen
-// (src/agent.mjs runTurn: text.delta, tool.start, tool.end; src/tui.mjs applySessionEventToState).
+// (0.2.2's src/agent.mjs runTurn: text.delta, tool.start, tool.end; src/tui.mjs applySessionEventToState).
 // turn counts the model's responses: a streamed response arrives as several assistant messages with
 // one message id. With partial on, text comes from stream_event deltas and the assistant messages
 // give only tool calls; with it off, each text block becomes one text.delta. A subagent's messages
@@ -206,7 +256,7 @@ function outcomeText(out, { maxBudgetUsd, maxTurns }) {
   return `Error: ${detail}`;
 }
 
-// stopReason of a task result, in the old engine's words (src/agent.mjs runTurn): `ask` prints it and
+// stopReason of a task result, in the old engine's words (0.2.2's src/agent.mjs runTurn): `ask` prints it and
 // the attach screen and the card read it.
 const STOP_REASONS = Object.freeze({ success: 'end_turn', budget: 'budget_exceeded', max_turns: 'max_turns', error: 'error' });
 
@@ -237,6 +287,8 @@ export function createEngineRunner(cfg, overrides = {}) {
     streamIdleTimeoutMs: cfg.streamIdleTimeoutMs,
     apiTimeoutMs: cfg.apiTimeoutMs,
     maxRetries: cfg.maxRetries,
+    maxThreads: cfg.maxThreads,
+    claudeExecutable: cfg.claudeExecutable,
     ...overrides,
   });
 }
@@ -254,6 +306,9 @@ export class EngineTaskRunner {
   //   readOnly        the local user's setting: every task of this process is read-only when it is set
   //   maxBudgetUsd, maxTurns   limits of one task (0 budget: no limit)
   //   streamIdleTimeoutMs, apiTimeoutMs, maxRetries   network limits of the `claude` child (src/config.mjs)
+  //   maxThreads      threads the thread file keeps (--max-threads)
+  //   claudeExecutable   the Claude Code executable to run (src/engine.mjs resolveClaudeExecutable);
+  //                   null runs the SDK's own
   //   homeDir         the user's home: ~/.claude-peer and ~/.claude are read from it
   //   includePartialMessages   stream the answer's text to the attach screen as it arrives
   constructor({
@@ -271,6 +326,8 @@ export class EngineTaskRunner {
     streamIdleTimeoutMs,
     apiTimeoutMs,
     maxRetries,
+    maxThreads = DEFAULT_MAX_THREADS,
+    claudeExecutable = null,
     homeDir = os.homedir(),
     includePartialMessages = true,
     logger = console,
@@ -290,7 +347,8 @@ export class EngineTaskRunner {
     this.homeDir = homeDir;
     this.includePartialMessages = Boolean(includePartialMessages);
     this.logger = logger;
-    this.store = name ? new ThreadSessionStore({ file: threadSessionsPath(name, homeDir), logger }) : null;
+    this.claudeExecutable = claudeExecutable || null;
+    this.store = name ? new ThreadSessionStore({ file: threadSessionsPath(name, homeDir), limit: maxThreads, logger }) : null;
     this.peerSendToolName = PEER_SEND_TOOL;
     // PeerBridgeWorker.sendPeerMessage once the process is on peer-bridge, so every task has peer_send.
     this.peerSend = null;
@@ -392,10 +450,9 @@ export class EngineTaskRunner {
     return { ...this.usage, total_cost_usd: Number(this.totalCostUsd.toFixed(6)) };
   }
 
-  // The models the key can use (attach and tui /models). The Models API is not part of the SDK.
+  // The models the key can use (attach and tui /models): the Models API response (src/models-api.mjs).
   listModels({ limit = 20 } = {}) {
-    const client = new AnthropicClient({ apiKey: this.apiKey, baseUrl: this.baseUrl || undefined, enableCaching: false, maxRetries: 0 });
-    return client.listModels({ limit });
+    return listModels({ apiKey: this.apiKey, baseUrl: this.baseUrl || undefined, limit });
   }
 
   _env() {
@@ -448,6 +505,7 @@ export class EngineTaskRunner {
       onMessage: createEventMapper({ threadId, emit: (evt) => this._emit(evt), partial: this.includePartialMessages }),
       onTranscriptPath,
       abortController,
+      pathToClaudeCodeExecutable: this.claudeExecutable || undefined,
       homeDir: this.homeDir,
       context: this.context,
     });
@@ -537,4 +595,14 @@ export class EngineTaskRunner {
     });
     return result;
   }
+}
+
+// One small engine query ("Reply with OK."), for `claude-peer doctor --probe-api` and
+// `claude-peer models --probe`: it runs the same `claude` child, key and API as a task does. Read-only,
+// without the convention context, one turn, no thread file. model overrides cfg.model.
+// Returns { ok, model, costUsd, error }.
+export async function probeEngine(cfg, { model } = {}) {
+  const runner = createEngineRunner(cfg, { readOnly: true, context: false, maxTurns: 1, ...(model ? { model } : {}) });
+  const res = await runner.runTask('Reply with OK.', { threadId: 'probe' });
+  return { ok: !res.isError, model: runner.model, costUsd: res.costUsd, error: res.isError ? res.text : null };
 }

@@ -8,7 +8,6 @@ import { spawn } from 'node:child_process';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { AnthropicClient } from '../src/anthropic.mjs';
 import { PeerBridgeWorker, createLineSplitter, encodeFrame } from '../src/bridge.mjs';
 import { calculateUsageCostUsd, resolveModel } from '../src/config.mjs';
 import { EngineTaskRunner } from '../src/engine-runner.mjs';
@@ -23,10 +22,6 @@ import {
 const CLI_PATH = fileURLToPath(new URL('../bin/claude-peer.mjs', import.meta.url));
 const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} !~ ${b}`);
 const stripAnsi = (s) => s.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
-
-function jsonResponse(status, body) {
-  return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
-}
 
 function waitFor(pred, timeoutMs = 3000) {
   return new Promise((resolve, reject) => {
@@ -83,49 +78,6 @@ describe('1) model catalog & 2026 pricing', () => {
       calculateUsageCostUsd('claude-haiku-5-5', { input_tokens: 1000, cache_read_input_tokens: 100_000 }),
       (1000 * 0.5 + 100_000 * 0.05) / 1e6,
     );
-  });
-});
-
-describe('3) effort parameter & legacy 400 fallback', () => {
-  const okBody = {
-    id: 'msg',
-    stop_reason: 'end_turn',
-    content: [{ type: 'text', text: 'ok' }],
-    usage: { input_tokens: 10, output_tokens: 5 },
-  };
-
-  it('sends output_config.effort', async () => {
-    const bodies = [];
-    const client = new AnthropicClient({
-      apiKey: 'sk-test',
-      fetchImpl: async (_url, init) => { bodies.push(JSON.parse(init.body)); return jsonResponse(200, okBody); },
-    });
-    const res = await client.createMessage({ model: 'opus', effort: 'high', messages: [{ role: 'user', content: 'hi' }] });
-    assert.equal(bodies.length, 1);
-    assert.deepEqual(bodies[0].output_config, { effort: 'high' });
-    assert.equal(bodies[0].model, 'claude-opus-5-5');
-    assert.equal(res.message.content[0].text, 'ok');
-  });
-
-  it('retries once without output_config on HTTP 400 mentioning output_config', async () => {
-    const bodies = [];
-    const client = new AnthropicClient({
-      apiKey: 'sk-test',
-      sleepImpl: async () => {},
-      fetchImpl: async (_url, init) => {
-        const body = JSON.parse(init.body);
-        bodies.push(body);
-        if (body.output_config) {
-          return jsonResponse(400, { error: { type: 'invalid_request_error', message: 'output_config: Extra inputs are not permitted' } });
-        }
-        return jsonResponse(200, okBody);
-      },
-    });
-    const res = await client.createMessage({ model: 'sonnet', effort: 'high', messages: [{ role: 'user', content: 'hi' }] });
-    assert.equal(bodies.length, 2);
-    assert.deepEqual(bodies[0].output_config, { effort: 'high' });
-    assert.equal('output_config' in bodies[1], false);
-    assert.equal(res.message.content[0].text, 'ok');
   });
 });
 

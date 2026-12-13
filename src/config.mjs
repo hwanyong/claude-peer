@@ -266,6 +266,12 @@ export const CARD_DEFAULTS = Object.freeze({ maxBudgetUsd: 1, maxTurns: 100 });
 // 6 retries keep a refused connection retrying for about half a minute of back-off.
 export const ENGINE_NETWORK_DEFAULTS = Object.freeze({ streamIdleTimeoutMs: 60_000, apiTimeoutMs: 60_000, maxRetries: 6 });
 
+// Threads whose SDK session one serve or tui keeps in its thread file (--max-threads, src/engine-runner.mjs
+// ThreadSessionStore), the least recently used dropped first. The same number as the peer_send threads
+// awaiting a reply (src/bridge.mjs REPLY_THREADS_LIMIT): a reply that comes back runs in the asking
+// thread, so that thread's session should still be known then (docs/03-agent-sdk-migration.md 2.6).
+export const DEFAULT_MAX_THREADS = 256;
+
 export function loadConfig(overrides = {}) {
   const env = overrides.env || process.env;
   const cwd = path.resolve(overrides.cwd || process.cwd());
@@ -355,10 +361,21 @@ export function loadConfig(overrides = {}) {
           env.CLAUDE_PEER_MAX_THREADS ??
           dotEnv.CLAUDE_PEER_MAX_THREADS ??
           userCfg.maxThreads,
-        32,
+        DEFAULT_MAX_THREADS,
       ),
     ),
   );
+
+  // The Claude Code executable the engine runs instead of the SDK's own (src/engine.mjs
+  // resolveClaudeExecutable), such as one on a local disk when node_modules is on a network share.
+  const claudeExecutable =
+    String(
+      overrides.claudeExecutable ??
+        env.CLAUDE_PEER_CLAUDE_EXECUTABLE ??
+        dotEnv.CLAUDE_PEER_CLAUDE_EXECUTABLE ??
+        userCfg.claudeExecutable ??
+        '',
+    ).trim() || null;
 
   // Card mode (claude-peer card) has its own limits: a kanban card is a whole task, and the
   // per-task limits above are sized for ask and peer tasks.
@@ -433,6 +450,7 @@ export function loadConfig(overrides = {}) {
     maxBudgetUsd,
     maxTurns,
     maxThreads,
+    claudeExecutable,
     cardMaxBudgetUsd,
     cardMaxTurns,
     maxTokens,
@@ -444,7 +462,7 @@ export function loadConfig(overrides = {}) {
     sockPath,
     sockSource,
     readOnly: Boolean(overrides.readOnly ?? userCfg.readOnly ?? false),
-    // Convention context (src/context.mjs): off by default for ask, serve and tui.
+    // Convention context (src/engine.mjs runEngineQuery context): off by default for ask, serve and tui.
     context: parseBooleanSetting(
       overrides.context ?? env.CLAUDE_PEER_CONTEXT ?? dotEnv.CLAUDE_PEER_CONTEXT ?? userCfg.context,
       false,
