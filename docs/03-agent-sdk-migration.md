@@ -11,7 +11,7 @@
 | 항목 | 0.2.2 | 0.3.0(교체 후) | 근거 |
 |---|---|---|---|
 | 실행 엔진 | 직접 구현 2,646줄(`src/agent.mjs` · `src/tools.mjs` · `src/context.mjs` · `src/anthropic.mjs`) | SDK 의 `query()`. 감싸는 코드 1,479줄(`src/engine.mjs` 445 · `src/engine-runner.mjs` 608 · `src/conventions.mjs` 259 · `src/paths.mjs` 67 · `src/child-env.mjs` 54 · `src/models-api.mjs` 46, `wc -l`) | 평가 10.1절 · 2.9절 |
-| 의존성 | 0개, npm 패키지 313,526 B | `dependencies` 2개(`@anthropic-ai/claude-agent-sdk` 0.3.341 · `zod` 4.6.7). `npm pack` 파일을 `npm install` 하면 패키지 106개, `du -sh node_modules` 367M(그중 `@anthropic-ai/claude-agent-sdk-darwin-arm64` 299M). claude-peer 패키지는 파일 16개, 압축 90.5 kB · 풀면 291.5 kB | 2.9절 실측 |
+| 의존성 | 0개, npm 패키지 313,526 B | `dependencies` 2개(`@anthropic-ai/claude-agent-sdk` 0.3.341 · `zod` 4.6.7). `npm pack` 파일을 `npm install` 하면 패키지 106개, `du -sh node_modules` 367M(그중 `@anthropic-ai/claude-agent-sdk-darwin-arm64` 299M). claude-peer 패키지는 파일 16개, 압축 90.7 kB · 풀면 295.3 kB | 2.9절 · 2.10절 실측 |
 | 프로세스 | serve · card 프로세스 하나 | query 하나마다 `claude` 자식 프로세스 하나(자손 RSS 합 176 ~ 187 MB) | 2절 실측 |
 | 다시 띄운 뒤의 thread | 메모리의 `Map` 이라 사라진다(O-16) | thread 파일(`~/.claude-peer/threads/<이름>.json`, `--max-threads` 기본 256개)의 SDK 세션 id 로 `resume` 해 이어 간다 | 2.6절 · 2.9절 |
 | 긴 thread | 메시지 24개에서 자른다(`pruneThreadHistory`) | SDK 의 자동 compact, `autoCompactWindow` 300000(문턱 267,000 토큰). compact 뒤에도 앞 내용을 답했다 | 2.4절 항목 1 |
@@ -364,6 +364,29 @@ P0 항목 열한 가지(자동 compact · `settingSources` 와 CLAUDE.md · 응�
 - `Bash` 는 0.2.2 처럼 경로를 검사하지 않는다. OS 샌드박스는 보류 카드 k60 이다.
 - 설치 크기는 darwin-arm64 에서만 쟀다. 다른 플랫폼은 실행 파일 패키지 크기가 다르다.
 
+### 2.10 0.3.0 배포 확인
+
+2026-12-13 에 카드 k68 에서 쟀다. publish 전이다(`npm view claude-peer version` 은 `0.2.2`). 조건:
+- `npm pack` 으로 만든 `claude-peer-0.3.0.tgz` 를 `npm install -g <tarball> --prefix <job tmp>/prefix` 로 설치하고, 그 `prefix/bin/claude-peer` 를 `env -i` 환경에서 실행했다. 저장소의 `node_modules` 는 쓰지 않았다.
+- `HOME` 은 임시 폴더, broker 는 `PBRIDGE_HOME` · `PEER_BRIDGE_HOME` 을 같은 임시 폴더로 준 격리 `pbridged` 다.
+- `doctor` 에는 더미 API 키를 줬다. 키가 없으면 실행 파일이 정상이어도 종료 코드가 1 이라 깬 판과 구분되지 않는다.
+- `ask` 는 실제 API(`--model haiku --max-budget-usd 0.05`)다.
+
+| # | 항목 | 결과 | 깬 판 |
+|---|---|---|---|
+| 1 | `claude-peer --version` | `0.3.0`, 종료 코드 0 | `--version` 을 더하기 전의 0.3.0 tarball: `Error: Unknown option "--version". …`, 종료 코드 2 |
+| 2 | `claude-peer doctor` | `Claude Code:  OK 2.1.341 (<prefix>/lib/node_modules/claude-peer/node_modules/@anthropic-ai/claude-agent-sdk-darwin-arm64/claude, from @anthropic-ai/claude-agent-sdk-darwin-arm64)`, 종료 코드 0 | `CLAUDE_PEER_CLAUDE_EXECUTABLE=/nonexistent/claude`: `Claude Code:  FAILED (spawnSync /nonexistent/claude ENOENT)`, 종료 코드 1 |
+| 3 | `claude-peer ask "Reply with exactly: PONG-6800"` | `PONG-6800`, `turns=1 stop=end_turn`, 종료 코드 0 | - |
+| 4 | `npm pack --dry-run` 파일 목록 | 16개. `test/` · `kanban/` · `docs/` · `.claude/` 로 시작하는 파일 0개. `files` 는 0.2.2(e3fbf51)와 같은 `["bin","src","README.md","LICENSE"]` | 같은 정규식을 `git ls-files` 에 적용하면 10개가 나온다 |
+
+크기(macOS arm64):
+- tarball 90,717 B(`ls -l`), 파일 16개, 풀면 295.3 kB.
+- 설치: 패키지 106개, `du -sh <prefix>` 367M. 그중 `@anthropic-ai/claude-agent-sdk-darwin-arm64` 299M.
+
+`npm test`: 59개 통과, 종료 코드 0. 비용: 실제 API $0.00102(`ask` 두 번, $0.000900 · $0.000120).
+
+0.2.2 에는 `--version` 옵션이 없었다. P5 의 확인 명령이 그 출력을 쓰므로 `bin/claude-peer.mjs` 에 더했다(`package.json` 의 `version` 을 읽는다).
+
 ## 3. 대응표
 
 | 기능 | 0.2.2 | 0.3.0 |
@@ -418,7 +441,7 @@ SDK 0.3.341 의 `sdk.d.ts` 를 읽어 옮겼다. 실측하지 않은 줄은 2.3�
 | P2b | tui · ask: `src/session.mjs` 의 `session.prompt`(attach 에서 입력한 prompt 포함) · `session.snapshot` · `session.configure` 와 `bin/claude-peer.mjs` 의 `ask` 를 엔진으로 바꾼다. `PeerBridgeWorker` 의 `agent.runTurn` 분기와 serve 가 attach 를 위해 두는 `ClaudePeerAgent` 를 지운다. 끝났다(카드 k65, 2.7절) | tui 에서 입력한 prompt 와 tui 가 받은 peer task 가 엔진으로 돈다. attach 머리 줄의 금액이 엔진 비용을 보인다 | 엔진 이벤트 변환을 끊으면 tui 화면에 도구 · 답이 없다 |
 | P3 | card: `src/card.mjs` 의 실행을 `src/engine.mjs` 로 바꾸고 `transcriptPath` 를 SDK 세션 파일로 낸다. 끝났다(카드 k66, 2.8절) | 임시 보드에서 `uk run` · 코멘트 · between-turns · idle_timeout · 한도 중단 · `uk recover` 를 한 번씩 돌린다. `uk` 가 마지막 turn 을 읽는다 | `transcriptPath` 를 없는 파일로 내면 `uk recover` 가 `executors.transcriptMissing` 을 낸다 |
 | P4 | 끝났다(카드 k67, 2.9절). 옛 엔진을 지운다: `src/agent.mjs` · `src/tools.mjs` · `src/context.mjs` · `src/anthropic.mjs` 와 그것만 쓰는 `test/` 파일. 옮긴 뒤 지울 함수: `src/engine.mjs` 가 import 하는 `src/context.mjs` 의 `collectSkills` · `createConventionTools` · `isTrustedFolder` · `memoryDirFor` · `resolveProjectRoot` 와 `src/tools.mjs` 의 `buildSanitizedCommandEnv` · `dropParentSessionEnv` · `isPathInside` · `resolveSafePath`, `src/engine-runner.mjs` 가 import 하는 `src/agent.mjs` 의 `DEFAULT_SYSTEM_PROMPT` · `src/tools.mjs` 의 `PEER_SEND_DEF` · `callPeerSend` · `src/anthropic.mjs` 의 `AnthropicClient`(`EngineTaskRunner.listModels` 가 `/v1/models` 를 부른다), `bin/claude-peer.mjs` 가 import 하는 `src/context.mjs` 의 `buildContext`(`doctor`), `src/card.mjs` 가 import 하는 `src/tools.mjs` 의 `dropParentSessionEnv`(`bin/claude-peer.mjs` 도 `src/index.mjs` 를 거쳐 쓴다). `ClaudePeerAgent` 는 P3 뒤 `src/` · `bin/` 에서 부르는 곳이 없다. README 의 의존성 · 설치 크기 · 인증 설명과 `claude-peer doctor` 의 확인 항목(SDK 실행 파일)을 고친다 | `git grep` 으로 지운 모듈을 import 하는 곳이 0건. `claude-peer doctor` 가 실행 파일 버전을 낸다 | 실행 파일 경로를 틀리게 주면 `doctor` 가 실패를 낸다 |
-| P5 | 0.3.0 배포(사용자 승인 뒤). 떠 있는 serve 를 새 판으로 다시 띄운다 | `npm view claude-peer version` · `claude-peer --version` | - |
+| P5 | 0.3.0 배포. 준비(버전 · tarball 설치 확인)는 끝났다(카드 k68, 2.10절). `npm publish` 는 사용자가 OTP 로 실행하고, 태그 · push 는 사용자 승인 뒤에 한다. 다시 띄울 serve 는 없다: 게임 시험용 serve 2개는 2026-12-12 08:13 UTC 에 사용자 지시로 내렸다 | `npm view claude-peer version` · `claude-peer --version` | - |
 
 ## 5. 되돌리기
 

@@ -93,7 +93,7 @@ claude-peer doctor         # config, API key, broker
 | `@anthropic-ai/claude-agent-sdk` | 0.3.341 | The engine: `query()` runs each task in Claude Code 2.1.341. npm installs the Claude Code executable for the platform as an optional dependency (`@anthropic-ai/claude-agent-sdk-<platform>-<arch>`) |
 | `zod` | 4.6.7 | The input schema of the `peer_send` tool (`createSdkMcpServer`) |
 
-Measured on macOS arm64 (2026-12-12): `npm install` of the `npm pack` file added 106 packages, and `du -sh node_modules` printed 367M. Of that, `@anthropic-ai/claude-agent-sdk-darwin-arm64` (the Claude Code executable) is 299M, `@anthropic-ai/sdk` 31M, `zod` 8.1M, `@modelcontextprotocol` 6.1M and `@anthropic-ai/claude-agent-sdk` 5.0M. The claude-peer package itself is 16 files, 90.5 kB packed and 291.5 kB unpacked (`npm pack --dry-run`).
+Measured on macOS arm64 (2026-12-13): `npm install` of the `npm pack` file added 106 packages, and `du -sh node_modules` printed 367M. Of that, `@anthropic-ai/claude-agent-sdk-darwin-arm64` (the Claude Code executable) is 299M, `@anthropic-ai/sdk` 31M, `zod` 8.1M, `@modelcontextprotocol` 6.1M and `@anthropic-ai/claude-agent-sdk` 5.0M. The claude-peer package itself is 16 files, 90.7 kB packed and 295.3 kB unpacked (`npm pack --dry-run`).
 
 claude-peer runs the executable of the platform package. To run another one, set its path:
 
@@ -444,7 +444,7 @@ claude-peer attach coder
 | `@anthropic-ai/claude-agent-sdk` | 0.3.341 | 엔진. `query()` 가 태스크마다 Claude Code 2.1.341 을 실행한다. npm 은 플랫폼의 Claude Code 실행 파일을 optional dependency(`@anthropic-ai/claude-agent-sdk-<platform>-<arch>`)로 설치한다 |
 | `zod` | 4.6.7 | `peer_send` 도구의 입력 스키마(`createSdkMcpServer`) |
 
-macOS arm64 실측(2026-12-12): `npm pack` 파일을 `npm install` 하면 패키지 106개가 추가되고 `du -sh node_modules` 는 367M 이다. 그중 `@anthropic-ai/claude-agent-sdk-darwin-arm64`(Claude Code 실행 파일) 299M, `@anthropic-ai/sdk` 31M, `zod` 8.1M, `@modelcontextprotocol` 6.1M, `@anthropic-ai/claude-agent-sdk` 5.0M 이다. claude-peer 패키지 자체는 파일 16개, 압축 90.5 kB, 풀면 291.5 kB 다(`npm pack --dry-run`).
+macOS arm64 실측(2026-12-13): `npm pack` 파일을 `npm install` 하면 패키지 106개가 추가되고 `du -sh node_modules` 는 367M 이다. 그중 `@anthropic-ai/claude-agent-sdk-darwin-arm64`(Claude Code 실행 파일) 299M, `@anthropic-ai/sdk` 31M, `zod` 8.1M, `@modelcontextprotocol` 6.1M, `@anthropic-ai/claude-agent-sdk` 5.0M 이다. claude-peer 패키지 자체는 파일 16개, 압축 90.7 kB, 풀면 295.3 kB 다(`npm pack --dry-run`).
 
 claude-peer 는 플랫폼 패키지의 실행 파일을 실행한다. 다른 실행 파일을 쓰려면 경로를 준다.
 
