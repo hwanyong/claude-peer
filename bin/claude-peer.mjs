@@ -46,6 +46,7 @@ import {
 const ENV_JSON_FLAG = 'env-json';
 const BOOLEAN_FLAGS = new Set([
   'help',
+  'version',
   'read-only',
   'allow-write',
   'json',
@@ -199,6 +200,7 @@ Options:
   --json                   Machine-readable JSON output (card: one line with sessionId, shortId,
                            statePath, transcriptPath)
   -h, --help               Show this help
+  --version                Print the claude-peer version
 `);
 }
 
@@ -827,6 +829,11 @@ async function main() {
   if (unknown !== undefined) {
     process.stderr.write(`Error: Unknown option "--${unknown}". Run "claude-peer --help".\n`);
     process.exit(2);
+  }
+  if (flags.version) {
+    const manifest = fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8');
+    process.stdout.write(`${JSON.parse(manifest).version}\n`);
+    process.exit(0);
   }
   if (flags.help || !cmd) {
     printHelp();
