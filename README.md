@@ -2,30 +2,31 @@
 
 **English** | [한국어](#한국어)
 
-> **claude-peer** is a zero-dependency coding agent for the Anthropic Claude API. It runs autonomous AI coding tasks from the command line or as a background worker, streams results in a live terminal UI, and connects to the [peer-bridge](../peer-bridge) broker so multiple AI agents can collaborate. MIT licensed, Node.js only, no external npm packages.
+> **claude-peer** is a coding agent for the Anthropic Claude API, built on the Claude Agent SDK. It runs autonomous AI coding tasks from the command line or as a background worker, streams results in a live terminal UI, and connects to the [peer-bridge](../peer-bridge) broker so multiple AI agents can collaborate. MIT licensed, Node.js; its npm dependencies are `@anthropic-ai/claude-agent-sdk` and `zod`.
 
 [![npm version](https://img.shields.io/npm/v/claude-peer.svg)](https://www.npmjs.com/package/claude-peer)
 [![Node.js >= 22.13.0](https://img.shields.io/badge/node-%3E%3D22.13.0-brightgreen)](package.json)
-[![dependencies: 0](https://img.shields.io/badge/dependencies-0-blue)](package.json)
+[![dependencies: 2](https://img.shields.io/badge/dependencies-2-blue)](package.json)
 [![license: MIT](https://img.shields.io/badge/license-MIT-lightgrey)](LICENSE)
 
 ## What is claude-peer?
 
-claude-peer is a minimal, self-contained **AI coding agent runtime** built directly on the Anthropic Messages API (`/v1/messages`). Unlike heavyweight agent frameworks, it has **zero external dependencies** — only built-in Node.js APIs (>= 22.13.0). It can:
+claude-peer is an **AI coding agent runtime** built on the Claude Agent SDK (`@anthropic-ai/claude-agent-sdk`). Each task is one SDK query, which the SDK runs in the Claude Code executable it installs (`src/engine.mjs`, `src/engine-runner.mjs`). claude-peer adds the peer-bridge connection, the TUI, card sessions, and its own limits on paths, tools and the settings Claude Code reads. It can:
 
 - Run as an **interactive TUI** with real-time SSE token streaming and live settings editing.
 - Run as a **background worker** (`serve`) that takes tasks from the local [peer-bridge](../peer-bridge) broker (`pbridged`) as a `custom:<name>` peer.
-- Execute coding tasks with **6 minimal tools**: read, list, write, edit, run commands, and peer messaging.
+- Execute coding tasks with Claude Code's tools `Read`, `Glob`, `Grep`, `Skill`, `Write`, `Edit` and `Bash`, and `peer_send` for peer messaging.
 
 ## Key facts
 
 | | |
 |---|---|
-| **Runtime** | Node.js >= 22.13.0 (ESM, zero external dependencies) |
-| **API** | Anthropic Messages API `/v1/messages` (SSE streaming) |
+| **Runtime** | Node.js >= 22.13.0 (ESM) |
+| **Dependencies** | `@anthropic-ai/claude-agent-sdk` 0.3.341 (runs Claude Code 2.1.341), `zod` 4.6.7 |
+| **API** | Anthropic Messages API, through Claude Code; `/v1/models` for the model list |
 | **Models** | All 14 Claude models: fable, opus, sonnet, haiku + full `/v1/models` list |
-| **Effort levels** | `low` \| `medium` \| `high` \| `xhigh` \| `max` (with legacy-model auto-fallback) |
-| **Tools** | `read_file`, `list_files`, `write_file`, `edit_file`, `run_command`, `peer_send` |
+| **Effort levels** | `low` \| `medium` \| `high` \| `xhigh` \| `max` |
+| **Tools** | `Read`, `Glob`, `Grep`, `Skill`, `Write`, `Edit`, `Bash`, `peer_send` |
 | **Safety** | `serve` read-only by default, peer tasks read-only unless the sender is allowed to write, sender allow list (`--accept-from`), per-run budget/turn/token limits, API-key isolation, env stripping in spawned commands |
 | **Config** | `~/.config/claude-peer/.env` or `~/.config/claude-peer/config.json`, both written with `0600` permissions; a `.env` in the working directory is not read |
 | **License** | MIT |
@@ -35,9 +36,9 @@ claude-peer is a minimal, self-contained **AI coding agent runtime** built direc
 ```bash
 npm install -g claude-peer
 
-# or run from a clone (no install step needed — zero dependencies)
+# or run from a clone
 git clone https://github.com/hwanyong/claude-peer.git
-cd claude-peer && node ./bin/claude-peer.mjs tui
+cd claude-peer && npm install && node ./bin/claude-peer.mjs tui
 ```
 
 ## Quick start
@@ -85,9 +86,22 @@ claude-peer doctor         # config, API key, broker
 
 ## Features in detail
 
-### Zero-dependency design
+### Dependencies and install size
 
-claude-peer uses only Node.js built-ins. There is no `node_modules`, no supply-chain surface, and no install-time risk — the package you audit is the package you run.
+| Package | Version | Why |
+|---|---|---|
+| `@anthropic-ai/claude-agent-sdk` | 0.3.341 | The engine: `query()` runs each task in Claude Code 2.1.341. npm installs the Claude Code executable for the platform as an optional dependency (`@anthropic-ai/claude-agent-sdk-<platform>-<arch>`) |
+| `zod` | 4.6.7 | The input schema of the `peer_send` tool (`createSdkMcpServer`) |
+
+Measured on macOS arm64 (2026-12-12): `npm install` of the `npm pack` file added 106 packages, and `du -sh node_modules` printed 367M. Of that, `@anthropic-ai/claude-agent-sdk-darwin-arm64` (the Claude Code executable) is 299M, `@anthropic-ai/sdk` 31M, `zod` 8.1M, `@modelcontextprotocol` 6.1M and `@anthropic-ai/claude-agent-sdk` 5.0M. The claude-peer package itself is 16 files, 90.5 kB packed and 291.5 kB unpacked (`npm pack --dry-run`).
+
+claude-peer runs the executable of the platform package. To run another one, set its path:
+
+| Setting | Environment / user `.env` | `config.json` | Default |
+|---|---|---|---|
+| Claude Code executable | `CLAUDE_PEER_CLAUDE_EXECUTABLE` | `claudeExecutable` | the platform package's `claude` |
+
+`claude-peer doctor` runs the executable with `--version` and prints `Claude Code:  OK <version> (<path>, from <source>)`. When the file is missing or does not run, it prints `Claude Code:  FAILED (<reason>)` and exits with code 1.
 
 ### API key isolation
 
@@ -97,9 +111,11 @@ Keys are loaded in strict precedence order and never leak into spawned processes
 CLI flag → CLAUDE_PEER_API_KEY → ~/.config/claude-peer/.env → ~/.config/claude-peer/config.json → ANTHROPIC_API_KEY (fallback)
 ```
 
+claude-peer builds the environment of the engine's `claude` child itself (`src/engine.mjs` `buildEngineEnv`): the environment claude-peer runs in without `CLAUDE_PEER_*`, `ANTHROPIC_*` and the variables of the parent Claude Code session, plus `ANTHROPIC_API_KEY` set to the key found above, `CLAUDE_CONFIG_DIR` set to the engine's config folder (see "Convention context"), and `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`, with which Claude Code removes the key from the environment of its `Bash` commands. The key is the only credential the engine gets.
+
 ### Variables of the parent Claude Code session
 
-When a Claude Code session starts claude-peer (its Bash tool runs `claude-peer serve`, `tui`, `card` and so on), the process inherits that session's environment. claude-peer is its own session (`cp_...`, or the card's session id), so every command deletes these variables from its environment before it runs anything: `CLAUDE_CODE_SESSION_ID`, `CLAUDE_CODE_BRIDGE_SESSION_ID`, `CLAUDE_CODE_REMOTE_SESSION_ID`, `CLAUDE_CODE_HOST_SESSION_ID`, `CLAUDE_PID`, `CLAUDE_JOB_DIR`, `CLAUDE_CODE_CHILD_NOTES_DIR`, `CLAUDE_CODE_MESSAGING_SOCKET`, `CLAUDE_CODE_MESSAGING_TOKEN`, `CLAUDE_CODE_SESSION_ACCESS_TOKEN`, `CLAUDE_CODE_SESSION_IDENTITY_TOKEN`, `CLAUDE_SESSION_IDENTITY_TOKEN_FILE`, `CLAUDE_SESSION_INGRESS_TOKEN_FILE`, `CLAUDE_CODE_SESSIONS_OAUTH_TOKEN`, `CLAUDE_CODE_SESSION_ATTENDED`, `CLAUDE_EFFORT`, `CLAUDECODE`, `CLAUDE_CODE_CHILD_SESSION`, `CLAUDE_CODE_ENTRYPOINT`, `AI_AGENT`. They name the parent session (id, process id, socket, folders), give its authority (tokens), hold its own state, or state that the process runs inside a Claude Code session (`CLAUDECODE`, `CLAUDE_CODE_CHILD_SESSION`, `CLAUDE_CODE_ENTRYPOINT`, `AI_AGENT`): that is false for claude-peer, and a `claude` started from it with `CLAUDE_CODE_CHILD_SESSION` set would behave as a child of the parent session. `run_command`, SessionStart and PreToolUse hooks, the `--between-turns` command and the card worker therefore do not receive them, and a program they run (such as `uk`) does not take claude-peer for the parent session. Variables that every Claude Code session gets alike and that name no session stay (`CLAUDE_CODE_EXECPATH`, and the settings `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS`, `CLAUDE_CODE_HOST_SHORT_TEMP_DIRS`, `CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS`). The list is `PARENT_SESSION_ENV` in `src/tools.mjs`.
+When a Claude Code session starts claude-peer (its Bash tool runs `claude-peer serve`, `tui`, `card` and so on), the process inherits that session's environment. claude-peer is its own session (`cp_...`, or the card's session id), so every command deletes these variables from its environment before it runs anything: `CLAUDE_CODE_SESSION_ID`, `CLAUDE_CODE_BRIDGE_SESSION_ID`, `CLAUDE_CODE_REMOTE_SESSION_ID`, `CLAUDE_CODE_HOST_SESSION_ID`, `CLAUDE_PID`, `CLAUDE_JOB_DIR`, `CLAUDE_CODE_CHILD_NOTES_DIR`, `CLAUDE_CODE_MESSAGING_SOCKET`, `CLAUDE_CODE_MESSAGING_TOKEN`, `CLAUDE_CODE_SESSION_ACCESS_TOKEN`, `CLAUDE_CODE_SESSION_IDENTITY_TOKEN`, `CLAUDE_SESSION_IDENTITY_TOKEN_FILE`, `CLAUDE_SESSION_INGRESS_TOKEN_FILE`, `CLAUDE_CODE_SESSIONS_OAUTH_TOKEN`, `CLAUDE_CODE_SESSION_ATTENDED`, `CLAUDE_EFFORT`, `CLAUDECODE`, `CLAUDE_CODE_CHILD_SESSION`, `CLAUDE_CODE_ENTRYPOINT`, `AI_AGENT`. They name the parent session (id, process id, socket, folders), give its authority (tokens), hold its own state, or state that the process runs inside a Claude Code session (`CLAUDECODE`, `CLAUDE_CODE_CHILD_SESSION`, `CLAUDE_CODE_ENTRYPOINT`, `AI_AGENT`): that is false for claude-peer, and a `claude` started from it with `CLAUDE_CODE_CHILD_SESSION` set would behave as a child of the parent session. The engine's `claude` child (with its `Bash` commands and hooks), the `--between-turns` command and the card worker therefore do not receive them, and a program they run (such as `uk`) does not take claude-peer for the parent session. Variables that every Claude Code session gets alike and that name no session stay (`CLAUDE_CODE_EXECPATH`, and the settings `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS`, `CLAUDE_CODE_HOST_SHORT_TEMP_DIRS`, `CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS`). The list is `PARENT_SESSION_ENV` in `src/child-env.mjs`.
 
 ### Where settings are read from
 
@@ -107,7 +123,7 @@ claude-peer reads its `.env` from one place: the folder of `config.json` (`~/.co
 
 If you kept settings in a `.env` at the root of a clone, move it: `mv .env ~/.config/claude-peer/.env`. `claude-peer doctor` prints the file it reads (`dotenv_path`) and warns when the working directory has a `.env` it ignores (`warnings`, `ignored_dotenv`). Key values are never printed.
 
-`run_command` strips all API-key environment variables from child processes automatically, and key input in the TUI is masked.
+The engine's `Bash` commands do not receive the API key variables (see API key isolation), and key input in the TUI is masked.
 
 ### Connecting to peer-bridge (`serve`, `tui`, `doctor`)
 
@@ -120,7 +136,7 @@ claude-peer uses peer-bridge only through its CLI and broker protocol.
 
 ### Peer access control (`serve`, `tui`)
 
-Write access is decided separately for the local user and for peers. The write tools are `write_file`, `edit_file`, and `run_command`; a read-only task is offered only `read_file`, `list_files`, and `peer_send`.
+Write access is decided separately for the local user and for peers. The write tools are `Write`, `Edit` and `Bash`; a read-only task is offered only `Read`, `Glob`, `Grep`, `Skill` (with the convention context on) and `peer_send`.
 
 - Local user tasks (the TUI prompt, `attach`, `ask`) follow `--read-only` and `/readonly <on|off>`. `tui` and `ask` allow writing by default. `serve` is read-only unless started with `--allow-write`.
 - Peer tasks (messages received through peer-bridge by `serve` or `tui`) get the write tools only when `--allow-write` is set **and** the sender's handle is in `--accept-from`. Every other peer task runs read-only, whatever the local setting is: `/readonly off` in an attached TUI does not give peers write access. A peer task that is allowed to write is still read-only while the local setting is read-only.
@@ -147,11 +163,21 @@ claude-peer doctor --json   # read_only, allow_write, accept_from
 
 ### Thread limit (`--max-threads`)
 
-Each thread keeps its history in memory; a peer thread is one sender and one `thread_id`. Past the limit, the thread that was used least recently is dropped; a later task for that thread starts with an empty history.
+`serve` and `tui` keep, for each thread, the id of its SDK session and its working folder in the thread file `~/.claude-peer/threads/<name>.json`, so a task continues its thread's conversation, also after a restart. A peer thread is one sender and one `thread_id`. Past the limit, the thread used least recently is removed from the file; a later task for that thread starts a new SDK session.
 
 | Option | Env / user `.env` | `config.json` key | Default | Commands |
 |---|---|---|---|---|
-| `--max-threads <n>` (at least 1) | `CLAUDE_PEER_MAX_THREADS` | `maxThreads` | `32` | `serve`, `tui` |
+| `--max-threads <n>` (at least 1) | `CLAUDE_PEER_MAX_THREADS` | `maxThreads` | `256` | `serve`, `tui` |
+
+### Network limits
+
+The engine gives these values to its `claude` child, whose requests to the API they limit. Claude Code's own defaults (300000 ms idle wait, 10 retries) held one task for about 6 minutes per unanswered request (`docs/03-agent-sdk-migration.md` 2.4 and P2).
+
+| Limit | Env / user `.env` | `config.json` key | Default | Variable of the `claude` child |
+|---|---|---|---|---|
+| Wait for the next streamed event (ms) | `CLAUDE_PEER_STREAM_IDLE_TIMEOUT_MS` | `streamIdleTimeoutMs` | `60000` | `CLAUDE_STREAM_IDLE_TIMEOUT_MS` |
+| Wait for one request (ms) | `CLAUDE_PEER_API_TIMEOUT_MS` | `apiTimeoutMs` | `60000` | `API_TIMEOUT_MS` |
+| Retries of a failed request | `CLAUDE_PEER_MAX_RETRIES` | `maxRetries` | `6` | `CLAUDE_CODE_MAX_RETRIES` |
 
 ### Peer messages and `peer_send`
 
@@ -183,63 +209,58 @@ A contract task keeps its `[peer-bridge task …]` lines after these two.
 
 The result carries `thread_id`, `hop_count` and `max_hops`. peer-bridge blocks a send on a thread whose last message came from another peer without `reply_expected` (code `LOOP_GUARD_NO_REPLY`), and counts every message of a thread toward `max_hops` (default 6) and blocks a send past it (code `LOOP_GUARD_MAX_HOPS`). A blocked send has `delivery_status: "blocked"`; send again without `thread_id` to start a new thread.
 
-### Responses cut at `max_tokens`
+### Output limit (`--max-tokens`)
 
-When a response is cut at `max_tokens` (`--max-tokens`, `CLAUDE_PEER_MAX_TOKENS`, `maxTokens`, default 16384) inside a tool call, none of the tool calls of that response run. The model gets each of them back as an error result that says so and asks for less content per response, and the task goes on. At the third such response in a row the task ends as before, with `[Warning: response truncated at max_tokens=<n>]`.
+`--max-tokens` (`CLAUDE_PEER_MAX_TOKENS`, `maxTokens`, default 16384) is the output limit of one response. The engine passes it to Claude Code as `CLAUDE_CODE_MAX_OUTPUT_TOKENS`; a response cut at the limit is handled by Claude Code.
 
 ### Convention context (`--context`)
 
-With the context on, claude-peer reads the instructions Claude Code reads at session start, by the same rules, and puts them in front of the first user message of each thread (`src/context.mjs`).
+With the context on, Claude Code reads the instructions it reads at session start: claude-peer chooses, per query, which settings sources and folders it gets (`src/engine.mjs` `runEngineQuery`), and Claude Code loads the files.
 
-| Order | What | Rule |
-|---|---|---|
-| 1 | Instruction files | `/Library/Application Support/ClaudeCode/CLAUDE.md` (if present), `~/.claude/CLAUDE.md`, then `CLAUDE.md` · `.claude/CLAUDE.md` · `CLAUDE.local.md` in every folder from `/` down to the workspace. `AGENTS.md` only when none of the project files exist. `@path` imports up to 4 levels, relative to the importing file, not inside code spans or code blocks |
-| 2 | Rules | `~/.claude/rules/**/*.md` and `.claude/rules/**/*.md` without a `paths` frontmatter key |
-| 3 | Auto memory | `~/.claude/projects/<main repository path, non-alphanumerics as ->/memory/MEMORY.md`, first 200 lines or 25 KB. Worktrees share the main repository's folder. The main repository is read from the `.git` entries without running git, and a worktree's `.git` file counts only when the repository links back to it. Read only |
-| 4 | Skill list | `~/.claude/skills/*/SKILL.md` (not `~/.claude/skills/synced`), `.claude/skills`, and the `skills/` and `commands/*.md` of enabled plugins as `plugin:name`. One `- name: description` line per skill, at most 1,536 characters. A directory-marketplace plugin is read from its source folder |
-| 5 | SessionStart hooks | Command hooks matching `startup` in `~/.claude/settings.json`, `.claude/settings.json` and enabled plugins' `hooks/hooks.json`. stdout, or `hookSpecificOutput.additionalContext` when the output is JSON, up to 10,000 characters each. Each hook has its `timeout` (default 60 s); `async` hooks are not run. `.claude/settings.json` (its hooks and `enabledPlugins`) is read only when Claude Code's trust dialog was accepted for the workspace or a parent (`~/.claude.json` `projects[<path>].hasTrustDialogAccepted`). Hooks get the same environment as `run_command`: without `CLAUDE_PEER_*`, `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` |
-| 6 | Date and git status | Last, after the cache breakpoint, because they change. git status only in a trusted folder |
+| Query option | Context on, trusted folder | Context on, folder not trusted | Context off |
+|---|---|---|---|
+| `settingSources` | `["user","project"]` | `["user"]` | `[]` |
+| Auto memory | `autoMemoryDirectory`, read only | `autoMemoryDirectory`, read only | `autoMemoryEnabled: false` |
+| `Skill` tool | offered | offered | not offered |
+| Read-only folders outside the working folder | readable | readable | not readable |
+| Git instructions in the system prompt | Claude Code's | Claude Code's | `includeGitInstructions: false` |
 
-What a folder can make claude-peer run or read is limited as in Claude Code:
+- `"user"` reads the engine's config folder `~/.claude-peer/claude-config`, given to Claude Code as `CLAUDE_CONFIG_DIR`. claude-peer creates it with mode 700 and keeps in it symbolic links `CLAUDE.md`, `rules` and `skills` to the same names in `~/.claude` (`prepareEngineConfigDir`). A name `~/.claude` does not have gets no link, and a real file or folder under one of these names is left as it is. `settings.json` and `plugins/` are not linked, so the user's hooks, permissions and plugins do not run in claude-peer's queries. Claude Code also writes its session files (`projects/<folder>/<session id>.jsonl`) in this folder.
+- `"project"` reads the `CLAUDE.md` files of the working folder and its parents and the project's `.claude` folder, `.claude/settings.json` and its hooks included. It is given only when Claude Code's trust dialog was accepted for the working folder or a parent (`~/.claude.json` `projects[<path>].hasTrustDialogAccepted`, `src/conventions.mjs` `isTrustedFolder`). Claude Code run by the SDK reads `.claude/settings.json` and runs its hooks whatever the trust record says, so claude-peer decides it as 0.2.2 did.
+- Auto memory: `~/.claude/projects/<main repository path, non-alphanumerics as ->/memory` (worktrees share the main repository's folder), given as `autoMemoryDirectory` when the folder exists. Claude Code reads its `MEMORY.md`; the path guard refuses `Write` and `Edit` in the folder, so claude-peer does not write memory files.
 
-- Git status (`git status`, `git log`) is read only in a trusted folder (the trust record of row 5), because git runs the commands the repository's config names, such as `core.fsmonitor` and `filter.<name>.clean`.
-- An `@path` import in a project file (`CLAUDE.md`, `.claude/CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md` in the workspace, above it or below it) is followed only when the real path of the target is inside the workspace (the working directory), also when the repository is larger. A `.claude/rules` file reached through a symlink to outside the workspace is held back the same way.
-- Both load once the external-import approval of Claude Code is recorded for the project (`~/.claude.json` `projects[<main repository, or the workspace without one>].hasClaudeMdExternalIncludesApproved`). A linked rule with `paths` does not load even then.
-- Imports of `~/.claude/CLAUDE.md` and of the managed policy file are always followed. A project `CLAUDE.md` that is itself a symlink is read, as Claude Code reads it.
-- `claude-peer doctor` prints `git status:` and a `Not loaded:` line (path and reason, no content) for each file held back at start (`context.git_status`, `context.skipped_files` with `--json`). Files held back later, with a subfolder's `CLAUDE.md`, are not listed.
+Every tool call goes through a path guard, an SDK `PreToolUse` hook that compares real paths (`src/engine.mjs` `createPathGuard`):
 
-The block is built once per thread and stays byte-identical, so it is written to the prompt cache once and read on later calls. A request has at most 4 cache breakpoints: system, tools, the end of the context block, the last user message.
+| Tool | Allowed paths |
+|---|---|
+| `Read`, `Glob`, `Grep` | The working folder. With the context on, also these folders, read only: `~/.claude/skills`, `~/.claude/plugins/cache`, `~/.claude/memory`, `~/.claude/projects/*/memory`, `~/wiki`, and the folder of each skill in `~/.claude/skills` and `.claude/skills` (an entry of `~/.claude/skills` can be a symbolic link to a folder elsewhere). A symbolic link in those folders that points elsewhere is refused |
+| `Write`, `Edit` | The working folder, except the auto memory folder |
+| `Bash` | Not checked by path. Commands run in the working folder, as `run_command` did in 0.2.2 |
+
+A refused call comes back to the model as a tool error, for example `"<path>" is outside the working folder <folder> and the read-only folders`.
 
 | Setting | Environment | `config.json` | Default |
 |---|---|---|---|
-| `--context` / `--no-context` | `CLAUDE_PEER_CONTEXT` (`1`, `true`, `yes`, `on`) | `context` | off for `ask`, `serve`, `tui` |
+| `--context` / `--no-context` | `CLAUDE_PEER_CONTEXT` (`1`, `true`, `yes`, `on`) | `context` | off for `ask`, `serve`, `tui`; always on for `card` |
 
-With the context on, the tools also follow Claude Code's rules (`createConventionTools` in `src/context.mjs`, one object per thread). Without it they behave as before and `Skill` is not offered.
+`claude-peer doctor` prints what a query in the current folder gets (`--json`: `claude_code`, `engine_config`, `context`):
 
-| Tool | With the context on |
-|---|---|
-| `Skill` (new) | Input `{skill, args?}`. `skill` is a name from the skill list in the context block (`name` or `plugin:name`); the tool looks it up in the same list. Returns `Base directory for this skill: <dir>`, a blank line, and the `SKILL.md` (or command file) body without frontmatter. `$ARGUMENTS`, `${CLAUDE_SKILL_DIR}`, `${CLAUDE_PLUGIN_ROOT}` and `${CLAUDE_SESSION_ID}` are substituted; when the body has no `$ARGUMENTS`, given arguments are appended as `ARGUMENTS: <args>`. `` !`cmd` `` lines are left as text and not run. An unknown name returns an error |
-| `read_file`, `list_files` | Also read these folders outside the workspace, read only: `~/.claude/skills`, `~/.claude/plugins/cache`, `~/.claude/memory`, `~/.claude/projects/*/memory`, `~/wiki`, the source folder of each directory marketplace that has an enabled plugin, and the folder of each listed skill (a `~/.claude/skills` entry can be a symlink to a folder elsewhere). Paths are compared by real path, so a symlink in those folders that points elsewhere is refused. The rest of `~/.claude` (for example `settings.json`) is refused. A path starting with `~/` is in the home folder |
-| `read_file`, `write_file`, `edit_file` | After the result, once per thread: the body (without frontmatter) of each rule with a `paths` key whose glob matches the file, and the `CLAUDE.md`, `.claude/CLAUDE.md` and `CLAUDE.local.md` of the workspace subfolders that hold the file. Globs of `~/.claude/rules` are relative to the workspace; globs of a project `.claude/rules`, to the folder that holds that `.claude` |
-| `run_command` | Before the command runs, the `PreToolUse` command hooks whose matcher accepts `Bash` (from the same settings files as SessionStart hooks) run in parallel with `{"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command", "timeout"}, ...}` on stdin. Exit code 2 (reason: stderr), `permissionDecision: "deny"` or `"ask"`, `decision: "block"` or `continue: false` blocks the command, and the reason comes back as an error tool result. `updatedInput.command` replaces the command. Other exit codes and timeouts do not block |
-
-`write_file`, `edit_file` and `run_command` still work inside the workspace only.
-
-Hooks get one `session_id` for every thread of a process: the session id of `serve` and `tui` (`cp_…`, the one `sessions` and `attach` show), the card session id for `card`, and a new UUID for each `ask`. Claude Code also gives one per session, so a hook that keeps state per `session_id` (Doghoodie opens one terminal tab per `session_id`) keeps one per process.
-
-Differences from Claude Code:
-- Rules with `paths` load on `read_file`, `write_file` and `edit_file` only. Claude Code also loads them when a shell command reads one file (`cat`); claude-peer does not parse `run_command` commands.
-- A PreToolUse hook's `"ask"` blocks the command, because claude-peer has no user to confirm with. Only hooks matching `Bash` run; hooks for other tools (`Read`, `Edit`, `Write`) do not.
-- A hook command that exits with code 2 blocks even when the hook script is missing: `python3 missing.py` exits 2. Claude Code reads exit code 2 the same way.
-- `Skill` does not substitute positional arguments (`$ARGUMENTS[N]`, `$N`).
-- CLAUDE.md files in subfolders, the built-in skills and the synced claude.ai skills are not in the context block.
-- The memory instructions are a short read-only version. claude-peer does not write memory files.
-- `doctor` reports the block size without running the hooks (they can change files), so hook output is not counted.
+```text
+Claude Code:  OK 2.1.341 (<path>/claude, from @anthropic-ai/claude-agent-sdk-darwin-arm64)
+Config dir:   /Users/me/.claude-peer/claude-config
+  link:       CLAUDE.md -> /Users/me/.claude/CLAUDE.md
+  link:       rules -> /Users/me/.claude/rules
+  link:       skills -> /Users/me/.claude/skills
+Context:      on (--context; trusted folder=yes, settingSources=["user","project"])
+Auto memory:  /Users/me/.claude/projects/-Users-me-repo/memory (read-only)
+```
 
 ```bash
 claude-peer ask --context "Which rules apply to this repository?"
-claude-peer doctor --json   # context.enabled, context.stable_bytes, context.dynamic_bytes
+claude-peer doctor --context
 ```
+
+Before 0.3.0, claude-peer read these files itself and put them in a context block (`src/context.mjs`); that module was removed with the old engine. The judgments it made about trust, the memory folder and the read-only folders are kept in `src/conventions.mjs`.
 
 ### Real-time streaming TUI
 
@@ -326,7 +347,7 @@ These are separate from `CLAUDE_PEER_MAX_BUDGET_USD` / `CLAUDE_PEER_MAX_TURNS` (
 ## FAQ
 
 **Does claude-peer require any npm dependencies?**
-No. It is 100% zero-dependency: only built-in Node.js APIs (>= 22.13.0) are used.
+Yes, two: `@anthropic-ai/claude-agent-sdk` 0.3.341, which installs the Claude Code executable for the platform, and `zod` 4.6.7. See "Dependencies and install size".
 
 **Which Claude models does claude-peer support?**
 All models exposed by the Anthropic `/v1/models` endpoint (14 as of 2026), including the aliases `fable`, `opus`, `sonnet` and `haiku`. Any other value is passed on as a model ID; a bare word with no hyphen or digit is rejected as an unknown model.
@@ -335,7 +356,7 @@ All models exposed by the Anthropic `/v1/models` endpoint (14 as of 2026), inclu
 Yes. Running `claude-peer tui` without a key opens the settings modal, where you can enter the key, pick a model, and save to `~/.config/claude-peer/.env` or `~/.config/claude-peer/config.json`.
 
 **How do I keep claude-peer from modifying files?**
-`serve` is read-only unless started with `--allow-write`. For `tui` and `ask`, start with `--read-only` (or toggle `/readonly on` in the TUI). Tasks from peers are read-only unless `--allow-write` is set and the sender is listed in `--accept-from`. Only `read_file`, `list_files`, and (when registered on peer-bridge) `peer_send` remain available.
+`serve` is read-only unless started with `--allow-write`. For `tui` and `ask`, start with `--read-only` (or toggle `/readonly on` in the TUI). Tasks from peers are read-only unless `--allow-write` is set and the sender is listed in `--accept-from`. Only `Read`, `Glob`, `Grep`, `Skill` (with the convention context on) and (when registered on peer-bridge) `peer_send` remain available.
 
 **How are costs controlled?**
 Set per-run limits with `--max-budget-usd`, turn and token caps, and the `effort` level (`low` … `max`). Official 2026 pricing is shown by `claude-peer models`.
@@ -347,7 +368,22 @@ peer-bridge (`pbridged`) is a local broker that lets multiple AI coding agents (
 
 - Plan: [docs/01-plan.md](docs/01-plan.md)
 - Dogfooding evaluation report: [docs/02-dogfood-report.md](docs/02-dogfood-report.md)
+- Move to the Claude Agent SDK: [docs/03-agent-sdk-migration.md](docs/03-agent-sdk-migration.md)
 - Tests: `npm test`
+
+### Library exports (`src/index.mjs`)
+
+0.3.0 removed the old engine and these exports with it: `AnthropicApiError`, `AnthropicClient`, `CostTracker`, `applyPromptCaching`, `createToolset`, `truncateOutput`, `ClaudePeerAgent`, `DEFAULT_SYSTEM_PROMPT`, `pruneThreadHistory`. Tasks run through `createEngineRunner` / `EngineTaskRunner` (`src/engine-runner.mjs`).
+
+| Export | Module | What it is |
+|---|---|---|
+| `listModels` | `src/models-api.mjs` | One `GET /v1/models` request; returns the parsed JSON response |
+| `probeEngine` | `src/engine-runner.mjs` | Runs one read-only engine query (`doctor --probe-api`, `models --probe`) |
+| `resolveClaudeExecutable`, `claudeExecutableVersion` | `src/engine.mjs` | Path and `--version` of the Claude Code executable (`doctor`) |
+| `runEngineQuery`, `settingSourcesFor`, `projectMemoryDir`, `prepareEngineConfigDir`, `defaultEngineConfigDir` | `src/engine.mjs` | One SDK query and the convention-context choices it uses |
+| `PARENT_SESSION_ENV`, `dropParentSessionEnv` | `src/child-env.mjs` | Moved from `src/tools.mjs`, unchanged |
+| `resolveSafePath` | `src/paths.mjs` | Moved from `src/tools.mjs`, unchanged |
+| `DEFAULT_MAX_THREADS` | `src/config.mjs` | Default of `--max-threads` (256) |
 
 ## License
 
@@ -357,20 +393,21 @@ peer-bridge (`pbridged`) is a local broker that lets multiple AI coding agents (
 
 ## 한국어
 
-> **claude-peer**는 Anthropic Claude API 기반의 zero-dependency 코딩 에이전트입니다. 명령줄 또는 백그라운드 워커로 자율 코딩 태스크를 실행하고, 실시간 스트리밍 TUI로 결과를 확인하며, [peer-bridge](../peer-bridge) 브로커에 연결해 여러 AI 에이전트가 협업할 수 있습니다. MIT 라이선스, Node.js 전용, 외부 npm 패키지 0개.
+> **claude-peer**는 Claude Agent SDK 위에 만든 Anthropic Claude API 코딩 에이전트입니다. 명령줄 또는 백그라운드 워커로 자율 코딩 태스크를 실행하고, 실시간 스트리밍 TUI로 결과를 확인하며, [peer-bridge](../peer-bridge) 브로커에 연결해 여러 AI 에이전트가 협업할 수 있습니다. MIT 라이선스, Node.js. npm 의존성은 `@anthropic-ai/claude-agent-sdk` · `zod` 두 개입니다.
 
 ### claude-peer란?
 
-Anthropic Messages API(`/v1/messages`)에 직접 기반한 초경량 코딩 에이전트 런타임입니다. 무거운 에이전트 프레임워크와 달리 **외부 의존성이 0개**입니다(Node.js >= 22.13.0 내장 API만 사용).
+Claude Agent SDK(`@anthropic-ai/claude-agent-sdk`) 위의 코딩 에이전트 런타임입니다. 태스크 하나가 SDK query 하나이고, SDK 가 설치한 Claude Code 실행 파일이 그 query 를 실행합니다(`src/engine.mjs` · `src/engine-runner.mjs`). claude-peer 는 peer-bridge 연결 · TUI · 카드 세션과, 경로 · 도구 · Claude Code 가 읽는 설정의 제한을 더합니다.
 
 - **실시간 스트리밍 TUI**: SSE 토큰 스트리밍, 도구 실행 타임라인, 설정 직접 입력(`tui` / `attach`)
 - **백그라운드 워커**: 로컬 peer-bridge 브로커(`pbridged`)에 `custom:<name>` 피어로 직결, 수신 태스크 자동 실행(`serve`)
-- **최소 도구 6종**: `read_file`, `list_files`, `write_file`, `edit_file`, `run_command`, `peer_send`
+- **도구**: Claude Code 의 `Read` · `Glob` · `Grep` · `Skill` · `Write` · `Edit` · `Bash` 와 peer 메시지용 `peer_send`
 
 ### 빠른 시작
 
 ```bash
 npm install -g claude-peer
+# clone 에서 실행하면: git clone https://github.com/hwanyong/claude-peer.git && cd claude-peer && npm install
 
 # API 키 설정: 사용자 설정 폴더에 .env 작성 또는 키 없이 TUI 실행(설정 모달이 자동으로 열림)
 mkdir -p ~/.config/claude-peer
@@ -396,15 +433,34 @@ claude-peer attach coder
 
 ### 지원 모델 & 단가
 
-`fable`(`claude-fable-5-2`), `opus`(`claude-opus-5-5`), `sonnet`(`claude-sonnet-5-5`), `haiku`(`claude-haiku-5-5`) 및 `/v1/models` 전체 14종. `output_config.effort`(`low`|`medium`|`high`|`xhigh`|`max`) 지원, 레거시 모델 400 자동 폴백, 2026 공식 단가표 내장. 별칭이 아닌 값은 모델 ID 로 넘기고, 하이픈도 숫자도 없는 낱말은 알 수 없는 모델로 거부한다.
+`fable`(`claude-fable-5-2`), `opus`(`claude-opus-5-5`), `sonnet`(`claude-sonnet-5-5`), `haiku`(`claude-haiku-5-5`) 및 `/v1/models` 전체 14종. effort(`low`|`medium`|`high`|`xhigh`|`max`) 지원, 2026 공식 단가표 내장. 별칭이 아닌 값은 모델 ID 로 넘기고, 하이픈도 숫자도 없는 낱말은 알 수 없는 모델로 거부한다.
+
+### 의존성과 설치 크기
+
+| 패키지 | 버전 | 쓰는 곳 |
+|---|---|---|
+| `@anthropic-ai/claude-agent-sdk` | 0.3.341 | 엔진. `query()` 가 태스크마다 Claude Code 2.1.341 을 실행한다. npm 은 플랫폼의 Claude Code 실행 파일을 optional dependency(`@anthropic-ai/claude-agent-sdk-<platform>-<arch>`)로 설치한다 |
+| `zod` | 4.6.7 | `peer_send` 도구의 입력 스키마(`createSdkMcpServer`) |
+
+macOS arm64 실측(2026-12-12): `npm pack` 파일을 `npm install` 하면 패키지 106개가 추가되고 `du -sh node_modules` 는 367M 이다. 그중 `@anthropic-ai/claude-agent-sdk-darwin-arm64`(Claude Code 실행 파일) 299M, `@anthropic-ai/sdk` 31M, `zod` 8.1M, `@modelcontextprotocol` 6.1M, `@anthropic-ai/claude-agent-sdk` 5.0M 이다. claude-peer 패키지 자체는 파일 16개, 압축 90.5 kB, 풀면 291.5 kB 다(`npm pack --dry-run`).
+
+claude-peer 는 플랫폼 패키지의 실행 파일을 실행한다. 다른 실행 파일을 쓰려면 경로를 준다.
+
+| 설정 | 환경 변수 · 사용자 `.env` | `config.json` | 기본값 |
+|---|---|---|---|
+| Claude Code 실행 파일 | `CLAUDE_PEER_CLAUDE_EXECUTABLE` | `claudeExecutable` | 플랫폼 패키지의 `claude` |
+
+`claude-peer doctor` 는 그 실행 파일을 `--version` 으로 실행해 `Claude Code:  OK <버전> (<경로>, from <출처>)` 를 출력한다. 파일이 없거나 실행되지 않으면 `Claude Code:  FAILED (<이유>)` 를 출력하고 종료 코드 1 로 끝난다.
 
 ### API 키 격리
 
-`CLI 옵션 → 환경변수 CLAUDE_PEER_API_KEY → ~/.config/claude-peer/.env → ~/.config/claude-peer/config.json → ANTHROPIC_API_KEY(fallback)` 순으로 격리 로드. `run_command`는 자식 프로세스에서 API 키 환경변수를 자동 제거하며, 설정 파일은 `0600` 권한으로 저장된다.
+`CLI 옵션 → 환경변수 CLAUDE_PEER_API_KEY → ~/.config/claude-peer/.env → ~/.config/claude-peer/config.json → ANTHROPIC_API_KEY(fallback)` 순으로 격리 로드. 설정 파일은 `0600` 권한으로 저장된다.
+
+엔진의 `claude` 자식 프로세스 환경은 claude-peer 가 만든다(`src/engine.mjs` `buildEngineEnv`). claude-peer 가 실행된 환경에서 `CLAUDE_PEER_*` · `ANTHROPIC_*` · 부모 Claude Code 세션의 변수를 빼고, `ANTHROPIC_API_KEY` 에 위 순서로 찾은 키, `CLAUDE_CONFIG_DIR` 에 엔진의 설정 폴더(「규약 문맥」 절), `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` 을 넣는다. 이 값이 있으면 Claude Code 는 `Bash` 명령의 환경에서 키를 지운다. 엔진이 받는 자격 증명은 이 키 하나다.
 
 ### 부모 Claude Code 세션의 변수
 
-Claude Code 세션이 claude-peer 를 띄우면(Bash 도구로 `claude-peer serve` · `tui` · `card` 등을 실행하면) 그 프로세스는 부모 세션의 환경 변수를 물려받는다. claude-peer 는 자기 세션(`cp_...`, 카드는 카드의 session id)이므로 모든 명령이 아무것도 실행하기 전에 다음 변수를 자기 환경에서 지운다: `CLAUDE_CODE_SESSION_ID`, `CLAUDE_CODE_BRIDGE_SESSION_ID`, `CLAUDE_CODE_REMOTE_SESSION_ID`, `CLAUDE_CODE_HOST_SESSION_ID`, `CLAUDE_PID`, `CLAUDE_JOB_DIR`, `CLAUDE_CODE_CHILD_NOTES_DIR`, `CLAUDE_CODE_MESSAGING_SOCKET`, `CLAUDE_CODE_MESSAGING_TOKEN`, `CLAUDE_CODE_SESSION_ACCESS_TOKEN`, `CLAUDE_CODE_SESSION_IDENTITY_TOKEN`, `CLAUDE_SESSION_IDENTITY_TOKEN_FILE`, `CLAUDE_SESSION_INGRESS_TOKEN_FILE`, `CLAUDE_CODE_SESSIONS_OAUTH_TOKEN`, `CLAUDE_CODE_SESSION_ATTENDED`, `CLAUDE_EFFORT`, `CLAUDECODE`, `CLAUDE_CODE_CHILD_SESSION`, `CLAUDE_CODE_ENTRYPOINT`, `AI_AGENT`. 부모 세션을 가리키거나(id · 프로세스 id · 소켓 · 폴더) 그 세션의 권한을 주거나(토큰) 그 세션의 상태이거나, 프로세스가 Claude Code 세션 안에서 돈다고 알리는 변수(`CLAUDECODE` · `CLAUDE_CODE_CHILD_SESSION` · `CLAUDE_CODE_ENTRYPOINT` · `AI_AGENT`)다. 이 표식은 claude-peer 에서 거짓이고, `CLAUDE_CODE_CHILD_SESSION` 이 남으면 claude-peer 안에서 띄운 `claude` 가 부모 세션의 자식으로 동작한다. 그래서 `run_command` · SessionStart 훅 · PreToolUse 훅 · `--between-turns` 명령 · 카드 worker 는 이 변수를 받지 않고, 그 안에서 실행한 프로그램(`uk` 등)이 claude-peer 를 부모 세션으로 읽지 않는다. 모든 Claude Code 세션이 같게 받고 세션 하나를 가리키지 않는 변수(`CLAUDE_CODE_EXECPATH` 와 설정인 `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS` · `CLAUDE_CODE_HOST_SHORT_TEMP_DIRS` · `CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS`)는 남긴다. 목록은 `src/tools.mjs` 의 `PARENT_SESSION_ENV` 다.
+Claude Code 세션이 claude-peer 를 띄우면(Bash 도구로 `claude-peer serve` · `tui` · `card` 등을 실행하면) 그 프로세스는 부모 세션의 환경 변수를 물려받는다. claude-peer 는 자기 세션(`cp_...`, 카드는 카드의 session id)이므로 모든 명령이 아무것도 실행하기 전에 다음 변수를 자기 환경에서 지운다: `CLAUDE_CODE_SESSION_ID`, `CLAUDE_CODE_BRIDGE_SESSION_ID`, `CLAUDE_CODE_REMOTE_SESSION_ID`, `CLAUDE_CODE_HOST_SESSION_ID`, `CLAUDE_PID`, `CLAUDE_JOB_DIR`, `CLAUDE_CODE_CHILD_NOTES_DIR`, `CLAUDE_CODE_MESSAGING_SOCKET`, `CLAUDE_CODE_MESSAGING_TOKEN`, `CLAUDE_CODE_SESSION_ACCESS_TOKEN`, `CLAUDE_CODE_SESSION_IDENTITY_TOKEN`, `CLAUDE_SESSION_IDENTITY_TOKEN_FILE`, `CLAUDE_SESSION_INGRESS_TOKEN_FILE`, `CLAUDE_CODE_SESSIONS_OAUTH_TOKEN`, `CLAUDE_CODE_SESSION_ATTENDED`, `CLAUDE_EFFORT`, `CLAUDECODE`, `CLAUDE_CODE_CHILD_SESSION`, `CLAUDE_CODE_ENTRYPOINT`, `AI_AGENT`. 부모 세션을 가리키거나(id · 프로세스 id · 소켓 · 폴더) 그 세션의 권한을 주거나(토큰) 그 세션의 상태이거나, 프로세스가 Claude Code 세션 안에서 돈다고 알리는 변수(`CLAUDECODE` · `CLAUDE_CODE_CHILD_SESSION` · `CLAUDE_CODE_ENTRYPOINT` · `AI_AGENT`)다. 이 표식은 claude-peer 에서 거짓이고, `CLAUDE_CODE_CHILD_SESSION` 이 남으면 claude-peer 안에서 띄운 `claude` 가 부모 세션의 자식으로 동작한다. 그래서 엔진의 `claude` 자식 프로세스(그 `Bash` 명령과 훅 포함) · `--between-turns` 명령 · 카드 worker 는 이 변수를 받지 않고, 그 안에서 실행한 프로그램(`uk` 등)이 claude-peer 를 부모 세션으로 읽지 않는다. 모든 Claude Code 세션이 같게 받고 세션 하나를 가리키지 않는 변수(`CLAUDE_CODE_EXECPATH` 와 설정인 `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS` · `CLAUDE_CODE_HOST_SHORT_TEMP_DIRS` · `CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS`)는 남긴다. 목록은 `src/child-env.mjs` 의 `PARENT_SESSION_ENV` 다.
 
 ### 설정을 읽는 파일
 
@@ -423,7 +479,7 @@ claude-peer 는 peer-bridge 를 CLI 와 broker 프로토콜로만 쓴다.
 
 ### peer 접근 제어(`serve` · `tui`)
 
-쓰기 권한은 로컬 사용자와 peer 에게 따로 정한다. 쓰기 도구는 `write_file` · `edit_file` · `run_command` 이고, read-only 작업에서 모델에 주는 도구는 `read_file` · `list_files` · `peer_send` 뿐이다.
+쓰기 권한은 로컬 사용자와 peer 에게 따로 정한다. 쓰기 도구는 `Write` · `Edit` · `Bash` 이고, read-only 작업에서 모델에 주는 도구는 `Read` · `Glob` · `Grep` · `Skill`(규약 문맥을 켰을 때) · `peer_send` 뿐이다.
 
 - 로컬 사용자 작업(TUI 입력 · `attach` · `ask`)은 `--read-only` 와 `/readonly <on|off>` 를 따른다. `tui` · `ask` 는 기본으로 쓰기를 허용한다. `serve` 는 `--allow-write` 없이 시작하면 read-only 다.
 - peer 작업(`serve` · `tui` 가 peer-bridge 로 받은 메시지)은 두 조건이 **모두** 맞을 때만 쓰기 도구를 받는다. `--allow-write` 가 켜져 있고, 보낸 쪽 handle 이 `--accept-from` 에 있다. 그 밖의 peer 작업은 로컬 설정과 무관하게 read-only 로 실행한다. attach 한 TUI 의 `/readonly off` 는 peer 에게 쓰기 권한을 주지 않는다. 쓰기를 허용받은 peer 의 작업도 로컬 설정이 read-only 이면 read-only 다.
@@ -450,11 +506,21 @@ claude-peer doctor --json   # read_only, allow_write, accept_from
 
 ### 스레드 개수 상한(`--max-threads`)
 
-스레드마다 히스토리를 메모리에 둔다. peer 스레드는 보낸 쪽 하나와 `thread_id` 하나다. 상한을 넘으면 가장 오래 쓰지 않은 스레드를 지우고, 그 스레드로 다시 온 작업은 빈 히스토리로 시작한다.
+`serve` · `tui` 는 스레드마다 SDK 세션 id 와 작업 폴더를 thread 파일 `~/.claude-peer/threads/<name>.json` 에 둔다. 그래서 작업은 다시 시작한 뒤에도 그 스레드의 대화를 이어 간다. peer 스레드는 보낸 쪽 하나와 `thread_id` 하나다. 상한을 넘으면 가장 오래 쓰지 않은 스레드를 파일에서 지우고, 그 스레드로 다시 온 작업은 새 SDK 세션으로 시작한다.
 
 | 옵션 | 환경 변수 · 사용자 `.env` | `config.json` 키 | 기본값 | 명령 |
 |---|---|---|---|---|
-| `--max-threads <n>`(1 이상) | `CLAUDE_PEER_MAX_THREADS` | `maxThreads` | `32` | `serve` · `tui` |
+| `--max-threads <n>`(1 이상) | `CLAUDE_PEER_MAX_THREADS` | `maxThreads` | `256` | `serve` · `tui` |
+
+### 네트워크 제한
+
+엔진은 아래 값을 `claude` 자식 프로세스에 주고, 그 값이 API 요청을 제한한다. Claude Code 의 기본값(idle 대기 300000 ms, 재시도 10회)에서는 응답이 없는 요청 하나가 태스크를 약 6분 붙잡았다(`docs/03-agent-sdk-migration.md` 2.4 · P2).
+
+| 제한 | 환경 변수 · 사용자 `.env` | `config.json` 키 | 기본값 | `claude` 자식의 변수 |
+|---|---|---|---|---|
+| 다음 스트림 이벤트를 기다리는 시간(ms) | `CLAUDE_PEER_STREAM_IDLE_TIMEOUT_MS` | `streamIdleTimeoutMs` | `60000` | `CLAUDE_STREAM_IDLE_TIMEOUT_MS` |
+| 요청 하나를 기다리는 시간(ms) | `CLAUDE_PEER_API_TIMEOUT_MS` | `apiTimeoutMs` | `60000` | `API_TIMEOUT_MS` |
+| 실패한 요청의 재시도 횟수 | `CLAUDE_PEER_MAX_RETRIES` | `maxRetries` | `6` | `CLAUDE_CODE_MAX_RETRIES` |
 
 ### peer 메시지와 `peer_send`
 
@@ -486,63 +552,58 @@ contract 작업은 이 두 줄 뒤에 `[peer-bridge task …]` 줄이 그대로 
 
 결과에는 `thread_id` · `hop_count` · `max_hops` 가 있다. peer-bridge 는 마지막 메시지가 다른 피어가 `reply_expected` 없이 보낸 것인 스레드에 보내는 메시지를 막고(코드 `LOOP_GUARD_NO_REPLY`), 한 스레드의 모든 메시지를 `max_hops`(기본 6)에 세어 넘는 메시지를 막는다(코드 `LOOP_GUARD_MAX_HOPS`). 막힌 메시지는 `delivery_status: "blocked"` 다. 그때는 `thread_id` 없이 다시 보내 새 스레드를 연다.
 
-### `max_tokens` 에서 잘린 응답
+### 출력 상한(`--max-tokens`)
 
-응답이 tool 호출 도중 `max_tokens`(`--max-tokens` · `CLAUDE_PEER_MAX_TOKENS` · `maxTokens`, 기본 16384)에서 잘리면 그 응답의 tool 호출은 하나도 실행하지 않는다. 모델은 호출마다 그 사실과 「한 응답에 적게 쓰라」는 안내를 오류 결과로 받고 작업을 이어 간다. 이런 응답이 세 번 이어지면 작업은 전처럼 `[Warning: response truncated at max_tokens=<n>]` 으로 끝난다.
+`--max-tokens`(`CLAUDE_PEER_MAX_TOKENS` · `maxTokens`, 기본 16384)는 응답 하나의 출력 상한이다. 엔진은 이 값을 Claude Code 에 `CLAUDE_CODE_MAX_OUTPUT_TOKENS` 로 넘기고, 상한에서 잘린 응답은 Claude Code 가 처리한다.
 
 ### 규약 문맥(`--context`)
 
-문맥을 켜면 claude-peer 는 Claude Code 가 세션을 시작할 때 읽는 지시문을 같은 규칙으로 읽어 스레드의 첫 user 메시지 앞에 넣는다(`src/context.mjs`).
+문맥을 켜면 Claude Code 가 세션을 시작할 때 읽는 지시문을 읽는다. claude-peer 는 query 마다 Claude Code 에 줄 설정 출처와 폴더를 정하고(`src/engine.mjs` `runEngineQuery`), 파일은 Claude Code 가 읽는다.
 
-| 차례 | 항목 | 규칙 |
-|---|---|---|
-| 1 | 지시 파일 | `/Library/Application Support/ClaudeCode/CLAUDE.md`(있으면), `~/.claude/CLAUDE.md`, 그리고 `/` 부터 작업 폴더까지 각 폴더의 `CLAUDE.md` · `.claude/CLAUDE.md` · `CLAUDE.local.md`. 프로젝트 파일이 하나도 없을 때만 `AGENTS.md`. `@path` import 는 가져오는 파일 기준 상대 경로로 4단계까지 읽고, 코드 span · 코드 블록 안은 제외한다 |
-| 2 | 규칙 | `paths` frontmatter 키가 없는 `~/.claude/rules/**/*.md` · `.claude/rules/**/*.md` |
-| 3 | 자동 메모리 | `~/.claude/projects/<main 저장소 경로의 영숫자 아닌 문자를 - 로>/memory/MEMORY.md` 의 앞 200줄 또는 25 KB. worktree 는 main 저장소의 폴더를 같이 쓴다. main 저장소는 git 을 실행하지 않고 `.git` 항목을 읽어 정하며, worktree 의 `.git` 파일은 그 저장소가 되가리킬 때만 인정한다. 읽기만 한다 |
-| 4 | 스킬 목록 | `~/.claude/skills/*/SKILL.md`(`~/.claude/skills/synced` 는 제외) · `.claude/skills` · 켜진 플러그인의 `skills/` 와 `commands/*.md`(`plugin:name`). 스킬마다 `- name: description` 한 줄, 1,536자까지. directory 마켓플레이스 플러그인은 원본 폴더에서 읽는다 |
-| 5 | SessionStart 훅 | `~/.claude/settings.json` · `.claude/settings.json` · 켜진 플러그인 `hooks/hooks.json` 의 `startup` 에 맞는 command 훅. stdout, 출력이 JSON 이면 `hookSpecificOutput.additionalContext` 를 문자열당 10,000자까지 넣는다. 훅마다 `timeout`(기본 60초)을 두고, `async` 훅은 실행하지 않는다. `.claude/settings.json`(그 훅과 `enabledPlugins`)은 작업 폴더나 상위 폴더에 Claude Code 의 신뢰 확인이 있을 때만 읽는다(`~/.claude.json` 의 `projects[<경로>].hasTrustDialogAccepted`). 훅은 `run_command` 와 같은 환경을 받는다: `CLAUDE_PEER_*` · `ANTHROPIC_API_KEY` · `ANTHROPIC_AUTH_TOKEN` 을 뺀 환경 |
-| 6 | 날짜 · git status | 바뀌는 값이므로 cache breakpoint 뒤 맨 끝에 둔다. git status 는 신뢰한 폴더에서만 넣는다 |
+| query 옵션 | 문맥 켬, 신뢰한 폴더 | 문맥 켬, 신뢰하지 않은 폴더 | 문맥 끔 |
+|---|---|---|---|
+| `settingSources` | `["user","project"]` | `["user"]` | `[]` |
+| auto memory | `autoMemoryDirectory`, 읽기 전용 | `autoMemoryDirectory`, 읽기 전용 | `autoMemoryEnabled: false` |
+| `Skill` 도구 | 준다 | 준다 | 주지 않는다 |
+| 작업 폴더 밖의 읽기 전용 폴더 | 읽는다 | 읽는다 | 읽지 않는다 |
+| 시스템 프롬프트의 git 지시문 | Claude Code 기본 | Claude Code 기본 | `includeGitInstructions: false` |
 
-폴더가 claude-peer 에게 실행하게 하거나 읽게 할 수 있는 범위는 Claude Code 처럼 제한한다.
+- `"user"` 는 엔진의 설정 폴더 `~/.claude-peer/claude-config` 를 읽는다. 이 폴더는 `CLAUDE_CONFIG_DIR` 로 Claude Code 에 준다. claude-peer 가 권한 700 으로 만들고, 그 안에 `~/.claude` 의 같은 이름을 가리키는 심볼릭 링크 `CLAUDE.md` · `rules` · `skills` 를 둔다(`prepareEngineConfigDir`). `~/.claude` 에 없는 이름은 링크를 만들지 않고, 그 이름의 실제 파일 · 폴더가 이미 있으면 그대로 둔다. `settings.json` · `plugins/` 는 링크하지 않으므로 사용자의 훅 · 권한 · 플러그인은 claude-peer 의 query 에서 실행되지 않는다. Claude Code 는 세션 파일(`projects/<폴더>/<세션 id>.jsonl`)도 이 폴더에 쓴다.
+- `"project"` 는 작업 폴더와 상위 폴더의 `CLAUDE.md` 와 프로젝트의 `.claude` 폴더(`.claude/settings.json` 과 그 훅 포함)를 읽는다. 작업 폴더나 상위 폴더에 Claude Code 의 신뢰 확인이 있을 때만 준다(`~/.claude.json` 의 `projects[<경로>].hasTrustDialogAccepted`, `src/conventions.mjs` `isTrustedFolder`). SDK 가 실행한 Claude Code 는 신뢰 기록과 관계없이 `.claude/settings.json` 을 읽고 그 훅을 실행하므로, claude-peer 가 0.2.2 와 같은 규칙으로 판정한다.
+- auto memory: `~/.claude/projects/<main 저장소 경로의 영숫자 아닌 문자를 - 로>/memory`(worktree 는 main 저장소의 폴더를 같이 쓴다). 그 폴더가 있으면 `autoMemoryDirectory` 로 준다. Claude Code 가 그 `MEMORY.md` 를 읽고, 경로 가드가 그 폴더의 `Write` · `Edit` 를 거부하므로 claude-peer 는 메모리 파일을 쓰지 않는다.
 
-- git status(`git status` · `git log`)는 신뢰한 폴더(5번 행의 신뢰 기록)에서만 읽는다. git 은 `core.fsmonitor` · `filter.<이름>.clean` 처럼 저장소 config 가 정한 명령을 실행한다.
-- 프로젝트 파일(작업 폴더와 그 위 · 아래의 `CLAUDE.md` · `.claude/CLAUDE.md` · `CLAUDE.local.md` · `AGENTS.md`)의 `@path` import 는 대상의 real path 가 작업 폴더(cwd) 안일 때만 따라간다. 저장소가 더 커도 같다. 작업 폴더 밖을 가리키는 심볼릭 링크로 연결된 `.claude/rules` 파일도 같은 방식으로 넣지 않는다.
-- Claude Code 의 external import 승인 기록이 그 프로젝트에 있으면 둘 다 넣는다(`~/.claude.json` 의 `projects[<main 저장소, 저장소가 없으면 작업 폴더>].hasClaudeMdExternalIncludesApproved`). 링크로 연결된 `paths` 규칙은 승인이 있어도 넣지 않는다.
-- `~/.claude/CLAUDE.md` 와 managed policy 파일의 import 는 항상 따라간다. 프로젝트 `CLAUDE.md` 자체가 심볼릭 링크이면 Claude Code 처럼 읽는다.
-- `claude-peer doctor` 는 `git status:` 줄과, 시작할 때 넣지 않은 파일마다 `Not loaded:` 줄(경로와 이유, 내용 없음)을 출력한다(`--json` 은 `context.git_status` · `context.skipped_files`). 나중에 하위 폴더 `CLAUDE.md` 를 읽을 때 넣지 않은 파일은 목록에 없다.
+모든 도구 호출은 경로 가드를 거친다. 경로 가드는 real path 를 비교하는 SDK `PreToolUse` 훅이다(`src/engine.mjs` `createPathGuard`).
 
-블록은 스레드마다 한 번 만들고 바이트 그대로 다시 쓰므로 prompt cache 에 한 번 쓰고 다음 호출부터 읽는다. 요청 하나의 cache breakpoint 는 system · tools · 규약 블록 끝 · 마지막 user 메시지의 4개 이하다.
+| 도구 | 허용하는 경로 |
+|---|---|
+| `Read` · `Glob` · `Grep` | 작업 폴더. 문맥을 켜면 다음 폴더도 읽기 전용으로 허용한다: `~/.claude/skills` · `~/.claude/plugins/cache` · `~/.claude/memory` · `~/.claude/projects/*/memory` · `~/wiki` · `~/.claude/skills` 와 `.claude/skills` 의 스킬마다 그 스킬 폴더(`~/.claude/skills` 의 항목은 다른 곳을 가리키는 심볼릭 링크일 수 있다). 그 폴더 안의 심볼릭 링크가 밖을 가리키면 거부한다 |
+| `Write` · `Edit` | 작업 폴더. auto memory 폴더는 제외 |
+| `Bash` | 경로를 검사하지 않는다. 0.2.2 의 `run_command` 처럼 작업 폴더에서 실행한다 |
+
+거부한 호출은 모델에 도구 오류로 돌아간다. 예: `"<경로>" is outside the working folder <폴더> and the read-only folders`.
 
 | 옵션 | 환경 변수 | `config.json` | 기본값 |
 |---|---|---|---|
-| `--context` / `--no-context` | `CLAUDE_PEER_CONTEXT`(`1` · `true` · `yes` · `on`) | `context` | `ask` · `serve` · `tui` 에서 꺼짐 |
+| `--context` / `--no-context` | `CLAUDE_PEER_CONTEXT`(`1` · `true` · `yes` · `on`) | `context` | `ask` · `serve` · `tui` 에서 꺼짐, `card` 는 늘 켬 |
 
-문맥을 켜면 도구도 Claude Code 의 규칙을 따른다(`src/context.mjs` 의 `createConventionTools`, 스레드마다 객체 하나). 문맥을 끄면 도구는 이전과 같고 `Skill` 도구는 정의에 없다.
+`claude-peer doctor` 는 지금 폴더의 query 가 받는 값을 출력한다(`--json` 은 `claude_code` · `engine_config` · `context`).
 
-| 도구 | 문맥을 켰을 때 |
-|---|---|
-| `Skill`(새 도구) | 입력 `{skill, args?}`. `skill` 은 규약 블록의 스킬 목록에 있는 이름(`name` 또는 `plugin:name`)이고, 도구는 같은 목록에서 이름을 찾는다. 반환은 `Base directory for this skill: <폴더>`, 빈 줄, frontmatter 를 뺀 `SKILL.md`(또는 command 파일) 본문이다. `$ARGUMENTS` · `${CLAUDE_SKILL_DIR}` · `${CLAUDE_PLUGIN_ROOT}` · `${CLAUDE_SESSION_ID}` 를 치환하고, 본문에 `$ARGUMENTS` 가 없으면 받은 인자를 `ARGUMENTS: <인자>` 줄로 뒤에 붙인다. `` !`cmd` `` 줄은 실행하지 않고 글자 그대로 둔다. 목록에 없는 이름은 오류를 반환한다 |
-| `read_file` · `list_files` | 작업 폴더 밖의 다음 폴더도 읽기 전용으로 읽는다: `~/.claude/skills` · `~/.claude/plugins/cache` · `~/.claude/memory` · `~/.claude/projects/*/memory` · `~/wiki` · 켜진 플러그인이 있는 directory 마켓플레이스의 원본 폴더 · 목록에 있는 스킬마다 그 스킬 폴더(`~/.claude/skills` 의 항목은 다른 곳을 가리키는 symlink 일 수 있다). 경로는 realpath 로 비교하므로 그 폴더 안의 symlink 가 밖을 가리키면 거부한다. `~/.claude` 의 나머지(예: `settings.json`)는 거부한다. `~/` 로 시작하는 경로는 홈 폴더 기준이다 |
-| `read_file` · `write_file` · `edit_file` | 도구 결과 뒤에 스레드마다 한 번씩 붙인다: glob 이 그 파일에 맞는 `paths` 규칙의 본문(frontmatter 제외), 그 파일을 담은 작업 폴더 하위 폴더들의 `CLAUDE.md` · `.claude/CLAUDE.md` · `CLAUDE.local.md`. `~/.claude/rules` 의 glob 은 작업 폴더 기준, 프로젝트 `.claude/rules` 의 glob 은 그 `.claude` 가 있는 폴더 기준이다 |
-| `run_command` | 명령을 실행하기 전에 matcher 가 `Bash` 에 맞는 `PreToolUse` command 훅(SessionStart 훅과 같은 설정 파일)을 병렬로 실행하고, stdin 에 `{"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command", "timeout"}, ...}` 을 준다. 종료 코드 2(이유는 stderr) · `permissionDecision: "deny"` 또는 `"ask"` · `decision: "block"` · `continue: false` 면 명령을 실행하지 않고 그 이유를 오류 도구 결과로 돌려준다. `updatedInput.command` 가 있으면 그 명령으로 바꿔 실행한다. 다른 종료 코드와 시간 초과는 막지 않는다 |
-
-`write_file` · `edit_file` · `run_command` 는 지금처럼 작업 폴더 안에서만 동작한다.
-
-훅은 한 프로세스의 모든 스레드에서 같은 `session_id` 를 받는다. `serve` · `tui` 는 그 세션 id(`cp_…`, `sessions` · `attach` 가 보이는 값), `card` 는 카드 세션 id, `ask` 는 실행마다 새 UUID 다. Claude Code 도 세션마다 하나를 주므로, `session_id` 마다 상태를 두는 훅(Doghoodie 는 `session_id` 마다 터미널 탭을 하나 연다)은 프로세스마다 하나를 둔다.
-
-Claude Code 와 다른 점:
-- `paths` 규칙은 `read_file` · `write_file` · `edit_file` 에서만 붙인다. Claude Code 는 셸 명령이 파일 하나를 읽을 때(`cat`)도 붙이지만 claude-peer 는 `run_command` 의 명령 문자열을 해석하지 않는다.
-- PreToolUse 훅의 `"ask"` 는 명령을 막는다. claude-peer 에는 확인을 받을 사용자가 없기 때문이다. matcher 가 `Bash` 에 맞는 훅만 실행하고, 다른 도구(`Read` · `Edit` · `Write`)의 훅은 실행하지 않는다.
-- 훅 스크립트 파일이 없어도 그 훅 명령이 종료 코드 2 로 끝나면 막는다: `python3 missing.py` 는 종료 코드 2 로 끝난다. Claude Code 도 종료 코드 2 를 같은 뜻으로 읽는다.
-- `Skill` 은 위치 인자(`$ARGUMENTS[N]` · `$N`)를 치환하지 않는다.
-- 하위 폴더의 CLAUDE.md, 내장 스킬, claude.ai 에서 동기화한 스킬은 규약 블록에 넣지 않는다.
-- 메모리 지시문은 읽기 전용으로 줄인 판이다. claude-peer 는 메모리 파일을 쓰지 않는다.
-- `doctor` 는 훅을 실행하지 않고(훅이 파일을 바꿀 수 있다) 블록 크기를 적으므로 훅 출력은 크기에 들어가지 않는다.
+```text
+Claude Code:  OK 2.1.341 (<path>/claude, from @anthropic-ai/claude-agent-sdk-darwin-arm64)
+Config dir:   /Users/me/.claude-peer/claude-config
+  link:       CLAUDE.md -> /Users/me/.claude/CLAUDE.md
+  link:       rules -> /Users/me/.claude/rules
+  link:       skills -> /Users/me/.claude/skills
+Context:      on (--context; trusted folder=yes, settingSources=["user","project"])
+Auto memory:  /Users/me/.claude/projects/-Users-me-repo/memory (read-only)
+```
 
 ```bash
 claude-peer ask --context "이 저장소에 걸리는 규칙은?"
-claude-peer doctor --json   # context.enabled, context.stable_bytes, context.dynamic_bytes
+claude-peer doctor --context
 ```
+
+0.3.0 전에는 claude-peer 가 이 파일들을 직접 읽어 문맥 블록에 넣었다(`src/context.mjs`). 그 모듈은 옛 엔진과 함께 지웠고, 신뢰 · 메모리 폴더 · 읽기 전용 폴더 판정은 `src/conventions.mjs` 로 옮겼다.
 
 ### 카드 세션(`card`)
 
@@ -626,7 +687,22 @@ claude-peer stop <sessionId|shortId>
 
 - 기획서: [docs/01-plan.md](docs/01-plan.md)
 - 실전 도그푸딩 평가 보고서: [docs/02-dogfood-report.md](docs/02-dogfood-report.md)
+- Claude Agent SDK 로 옮긴 기록: [docs/03-agent-sdk-migration.md](docs/03-agent-sdk-migration.md)
 - 테스트 실행: `npm test`
+
+### 라이브러리 export(`src/index.mjs`)
+
+0.3.0 은 옛 엔진과 함께 다음 export 를 지웠다: `AnthropicApiError` · `AnthropicClient` · `CostTracker` · `applyPromptCaching` · `createToolset` · `truncateOutput` · `ClaudePeerAgent` · `DEFAULT_SYSTEM_PROMPT` · `pruneThreadHistory`. 태스크는 `createEngineRunner` / `EngineTaskRunner`(`src/engine-runner.mjs`)로 실행한다.
+
+| export | 모듈 | 내용 |
+|---|---|---|
+| `listModels` | `src/models-api.mjs` | `GET /v1/models` 요청 한 번. JSON 응답을 파싱해 반환한다 |
+| `probeEngine` | `src/engine-runner.mjs` | 읽기 전용 엔진 query 하나를 실행한다(`doctor --probe-api` · `models --probe`) |
+| `resolveClaudeExecutable` · `claudeExecutableVersion` | `src/engine.mjs` | Claude Code 실행 파일의 경로와 `--version`(`doctor`) |
+| `runEngineQuery` · `settingSourcesFor` · `projectMemoryDir` · `prepareEngineConfigDir` · `defaultEngineConfigDir` | `src/engine.mjs` | SDK query 하나와 그 query 가 쓰는 규약 문맥 값 |
+| `PARENT_SESSION_ENV` · `dropParentSessionEnv` | `src/child-env.mjs` | `src/tools.mjs` 에서 그대로 옮겼다 |
+| `resolveSafePath` | `src/paths.mjs` | `src/tools.mjs` 에서 그대로 옮겼다 |
+| `DEFAULT_MAX_THREADS` | `src/config.mjs` | `--max-threads` 기본값(256) |
 
 ### 라이선스
 

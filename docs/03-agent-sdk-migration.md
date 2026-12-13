@@ -10,15 +10,15 @@
 
 | 항목 | 0.2.2 | 0.3.0(교체 후) | 근거 |
 |---|---|---|---|
-| 실행 엔진 | 직접 구현 2,646줄(`src/agent.mjs` · `src/tools.mjs` · `src/context.mjs` · `src/anthropic.mjs`) | SDK 의 `query()` | 평가 10.1절 |
-| 의존성 | 0개, npm 패키지 313,526 B | 105개, `node_modules` 372 MB(그중 Claude Code 실행 파일 304 MB) | 2절 실측 |
+| 실행 엔진 | 직접 구현 2,646줄(`src/agent.mjs` · `src/tools.mjs` · `src/context.mjs` · `src/anthropic.mjs`) | SDK 의 `query()`. 감싸는 코드 1,479줄(`src/engine.mjs` 445 · `src/engine-runner.mjs` 608 · `src/conventions.mjs` 259 · `src/paths.mjs` 67 · `src/child-env.mjs` 54 · `src/models-api.mjs` 46, `wc -l`) | 평가 10.1절 · 2.9절 |
+| 의존성 | 0개, npm 패키지 313,526 B | `dependencies` 2개(`@anthropic-ai/claude-agent-sdk` 0.3.341 · `zod` 4.6.7). `npm pack` 파일을 `npm install` 하면 패키지 106개, `du -sh node_modules` 367M(그중 `@anthropic-ai/claude-agent-sdk-darwin-arm64` 299M). claude-peer 패키지는 파일 16개, 압축 90.5 kB · 풀면 291.5 kB | 2.9절 실측 |
 | 프로세스 | serve · card 프로세스 하나 | query 하나마다 `claude` 자식 프로세스 하나(자손 RSS 합 176 ~ 187 MB) | 2절 실측 |
-| 다시 띄운 뒤의 thread | 메모리의 `Map` 이라 사라진다(O-16) | SDK 세션 파일에서 `resume` 으로 이어 간다 | 2절 실측 |
-| 긴 thread | 메시지 24개에서 자른다(`pruneThreadHistory`) | SDK 의 자동 compact. 문턱은 `autoCompactWindow` 로 정한다(최소 100000, 그때 문턱 67,000 토큰). compact 뒤에도 앞 내용을 답했다 | 2.4절 항목 1 |
-| 네트워크 오류 재시도 | 3번, 약 3.5초 안에 포기(O-23) | `CLAUDE_CODE_MAX_RETRIES`(기본 10번), 연결 거부에서 183초 동안 다시 시도했다. 응답 없는 서버에서는 요청 하나가 약 360초 기다린 뒤 재시도해, 1분 끊김이 361초 지연이 됐다 | 2절 · 2.4절 항목 3 |
-| Claude Code 문맥 읽기 | `src/context.mjs` 가 다시 구현 | `settingSources` · `CLAUDE_CONFIG_DIR` 로 Claude Code 가 직접 읽는다 | 결정 필요(7절) |
-| Claude Code 세션과 메시지 | 없다. peer-bridge 를 거친다 | SDK 세션에 `ListAgents` · `SendMessage` 도구가 있다. 사용자의 설정 폴더로 띄우면 이 Mac 의 Claude Code 세션 8개를 보고 메시지를 보냈다 | 2절 실측 |
-| 남는 코드 | - | `src/bridge.mjs` · `src/card.mjs` · `src/session.mjs` · `src/tui.mjs` · `src/config.mjs` · `bin/claude-peer.mjs`(엔진 호출 자리만 바뀐다) | 평가 10.1절 |
+| 다시 띄운 뒤의 thread | 메모리의 `Map` 이라 사라진다(O-16) | thread 파일(`~/.claude-peer/threads/<이름>.json`, `--max-threads` 기본 256개)의 SDK 세션 id 로 `resume` 해 이어 간다 | 2.6절 · 2.9절 |
+| 긴 thread | 메시지 24개에서 자른다(`pruneThreadHistory`) | SDK 의 자동 compact, `autoCompactWindow` 300000(문턱 267,000 토큰). compact 뒤에도 앞 내용을 답했다 | 2.4절 항목 1 |
+| 네트워크 오류 재시도 | 3번, 약 3.5초 안에 포기(O-23) | claude-peer 가 `CLAUDE_CODE_MAX_RETRIES` 6 · `API_TIMEOUT_MS` 60000 · `CLAUDE_STREAM_IDLE_TIMEOUT_MS` 60000 을 준다(설정 `maxRetries` · `apiTimeoutMs` · `streamIdleTimeoutMs`). Claude Code 기본값(10번, 300000 ms)에서는 1분 끊김이 361초 지연이 됐다 | 2.4절 항목 3 · 2.6절 |
+| Claude Code 문맥 읽기 | `src/context.mjs` 가 다시 구현 | Claude Code 가 직접 읽는다. `settingSources` `["user","project"]`(신뢰하지 않은 폴더 `["user"]`), `CLAUDE_CONFIG_DIR` 은 `~/.claude-peer/claude-config`(`~/.claude` 의 `CLAUDE.md` · `rules` · `skills` 링크), auto memory 읽기 전용 | 7.1절 · 2.9절 |
+| Claude Code 세션과 메시지 | 없다. peer-bridge 를 거친다 | 없다. `tools` 목록(`Read` · `Glob` · `Grep` · `Skill` · `Write` · `Edit` · `Bash`)에 `ListAgents` · `SendMessage` 가 없고, peer-bridge 를 거친다. 목록 없이 사용자의 설정 폴더로 띄우면 이 Mac 의 Claude Code 세션 8개를 보고 메시지를 보냈다 | 2절 실측 |
+| 남는 코드 | - | `src/bridge.mjs` · `src/card.mjs` · `src/session.mjs` · `src/tui.mjs` · `src/config.mjs` · `bin/claude-peer.mjs`(엔진 호출 자리가 바뀌었다). 새 모듈은 `src/engine.mjs` · `src/engine-runner.mjs` 와 P4 에서 옮긴 `src/paths.mjs` · `src/child-env.mjs` · `src/conventions.mjs` · `src/models-api.mjs` | 평가 10.1절 · 2.9절 |
 
 ## 2. 실측
 
@@ -288,6 +288,62 @@ P0 항목 열한 가지(자동 compact · `settingSources` 와 CLAUDE.md · 응�
 - stop 으로 끝난 query 는 결과 메시지가 없어 비용이 `costUsd` 에 들지 않는다. 그 세션을 `--resume` 하면 fork 의 `total_cost_usd` 에 Claude Code 가 저장한 만큼이 들어가 새 카드의 비용으로 센다.
 - `ClaudePeerAgent` 를 부르는 곳은 `src/index.mjs` 의 export 와 `test/agent.test.mjs` · `test/k8.test.mjs` 뿐이다(P4).
 
+### 2.9 P4 실측
+
+2026-12-12 에 카드 k67 의 확인 스크립트(저장소 밖 job tmp 의 `env.zsh` · `mock-api.mjs` · `c2.zsh` · `c3ask.zsh` · `c3tui.zsh` · `tui.py` · `c3card.zsh` · `c4serve.zsh` · `c5.zsh` · `tuimodels.py` · `creal.zsh`)로 쟀다. 조건:
+- SDK 0.3.341, 실행 파일 2.1.341. 의존성은 job tmp 에 `npm ci` 로 설치하고 worktree 의 `node_modules` 를 그 폴더로 링크했다.
+- 확인마다 `/tmp/k67-<확인>.XXXX` 에 임시 `HOME` 을 만들었다. `~/.claude/CLAUDE.md`(표식 `KITE-3301`), 스킬 `probe-skill`(`PROBE-7781`, 스킬 폴더의 `data.txt` 는 `FERN-2201`), `$HOME/secret.txt`(`SECRET-9182`), git 저장소 `trusted` · `untrusted`(각각 `CLAUDE.md` 의 `PROJ-5150` 과 `a.txt` 의 `ALPHA-7431`), `trusted` 의 auto memory(`WREN-4471`), `~/.claude.json` 의 `trusted` 신뢰 기록을 넣었다.
+- broker 는 `PBRIDGE_HOME` · `PEER_BRIDGE_HOME` 을 같은 임시 폴더로 준 격리 `pbridged` 다.
+- API 는 모의 Messages API(`mock-api.mjs`)다. 도구 없는 요청(세션 제목)에는 `Title`, `CALL <도구> <JSON>` 에는 그 `tool_use`, `tool_result` 에는 `RESULT <is_error> <내용>` 을 SSE 로 답하고, 요청마다 본문에서 찾은 표식(`[A-Z]+-\d{4}`)을 로그에 적는다. `GET /v1/models` 에는 모델 3개를 답한다.
+- 지우기 전 판은 `git archive 6787d4c` 의 `bin` · `src` · `package.json` · `test` 다. 같은 스크립트를 두 판에 돌려 출력을 비교했다.
+- 실제 API 는 확인 5 의 `models`(`GET /v1/models`, 비용 없음)와 `doctor --probe-api --model haiku` 한 번이다.
+
+| # | 항목 | 정상 판 | 일부러 깬 판 |
+|---|---|---|---|
+| 1 | 지운 모듈을 import 하는 곳 | `git grep -nE "from ['\"][./]*(src/)?(agent\|tools\|context\|anthropic)\.mjs['\"]\|require\(…"` 가 0건(종료 코드 1). 남은 이름은 주석의 「0.2.2's src/…」 와 `test/agent.test.mjs` · `test/context.test.mjs` 의 describe 제목이다 | - |
+| 2 | `doctor` | 신뢰한 폴더의 `doctor --context`: `Claude Code:  OK 2.1.341 (…/@anthropic-ai/claude-agent-sdk-darwin-arm64/claude, from @anthropic-ai/claude-agent-sdk-darwin-arm64)`, `Config dir:` 와 `link:` 3줄(`CLAUDE.md` · `rules` · `skills` → 임시 `HOME/.claude/…`), `Context:      on (--context; trusted folder=yes, settingSources=["user","project"])`, `Auto memory:  …/projects/-private-tmp-k67-c2-2b6M-trusted/memory (read-only)`, `max_threads=256`, 종료 코드 0. 신뢰하지 않은 폴더: `trusted folder=no, settingSources=["user"]`. `--no-context`: `off … settingSources=[]`, `Auto memory:  off (context off)` | `CLAUDE_PEER_CLAUDE_EXECUTABLE=/nonexistent/claude`: `Claude Code:  FAILED (spawnSync /nonexistent/claude ENOENT)`, 종료 코드 1. `/usr/bin/false`: `FAILED (exit 1)`, 종료 코드 1. `--probe-api` 를 함께 주면 `API Probe:    FAILED (Error: Claude Code native binary not found at /nonexistent/claude. …)` |
+| 3 | ask · serve · tui · card 의 경로 가드와 `settingSources` | 지우기 전 판과 출력이 같았다. ask(`--context`): 두 폴더 모두 `Read $HOME/secret.txt` → `RESULT true PreToolUse:Read hook error: "…/home/secret.txt" is outside the working folder …`, `Read a.txt` → `ALPHA-7431`, 스킬 폴더의 `data.txt` → `FERN-2201`. 요청의 표식은 신뢰한 폴더 `KITE-3301,PROBE-7781,PROJ-5150,WREN-4471`, 신뢰하지 않은 폴더 `KITE-3301,PROBE-7781`. serve(신뢰하지 않은 폴더, peer task 3건) · tui(pty 로 입력) · card(`claude-peer card`, 상태 `done` · `finished`, `transcriptPath` 파일 있음)도 밖의 `Read` 가 같은 오류였고 표식은 `KITE-3301,PROBE-7781` 이었다 | `createReadOnlyFolderCheck` 가 늘 `true` 를 반환하게 한 판: 신뢰하지 않은 폴더의 ask 가 `RESULT false 1 SECRET-9182` 를 받았다 |
+| 4 | `--max-threads` | serve 에 thread 3개(T1 · T2 · T3)를 보냈다. `--max-threads 2`: thread 파일 항목 `peer:["cli:user","T3"]` · `peer:["cli:user","T2"]` 2개. 플래그 없이: 3개(`EngineTaskRunner` 의 `store.limit` 256). 지우기 전 판: 3개(그 판은 상수 256) | `ThreadSessionStore` 에 `limit: maxThreads` 를 넘기지 않은 판: `--max-threads 2` 에도 3개 |
+| 5 | 모델 목록 | 모의 API: tui `/models` 가 `Models: claude-haiku-5-5, claude-sonnet-5-5, mock-model-x`, `claude-peer models` 가 같은 3개를 표로 냈다(종료 코드 0). 실제 API: `models` 가 `claude-fable-5-2` · `claude-haiku-5-5` · `claude-sonnet-5-5` · `claude-opus-5-5` 등을 냈고, `doctor --probe-api --model haiku` 가 `API Probe:    OK claude-haiku-5-5 ($0.000303)` | `--base-url http://127.0.0.1:9`: `Error: fetch failed`, 종료 코드 1 |
+| 6 | `npm pack --dry-run` | 파일 16개: `src/` 는 `bridge` · `card` · `child-env` · `config` · `conventions` · `engine-runner` · `engine` · `index` · `models-api` · `paths` · `session` · `tui`. `agent` · `tools` · `context` · `anthropic` 없음. 압축 90.5 kB, 풀면 291.5 kB | - |
+
+`npm test`: 지우기 전 판 71개 통과, 지운 뒤 54개 통과, 둘 다 종료 코드 0. 남은 54개의 사례 이름은 지우기 전 판의 이름과 같다(이름 목록을 `sort` 해 `diff` 로 비교했다).
+
+비용: 실제 API $0.000303(`doctor --probe-api` 한 번). 나머지는 모의 API 라 비용이 없다.
+
+정한 것:
+- 옮긴 함수와 모듈. 나눈 기준은 「무엇을 판정하는가」다.
+
+| 함수 | 옛 자리 | 새 자리 | 이유 |
+|---|---|---|---|
+| `isPathInside` · `resolveSafePath`(내부 `lstatSafe` · `realpathClosestExisting`) | `src/tools.mjs` | `src/paths.mjs` | 경로 판정. 경로 가드와 `src/index.mjs` 가 쓴다 |
+| `PARENT_SESSION_ENV` · `dropParentSessionEnv` · `buildSanitizedCommandEnv` | `src/tools.mjs` | `src/child-env.mjs` | 자식 프로세스 환경. 엔진 · `src/card.mjs` · `bin/claude-peer.mjs` 가 쓴다 |
+| `isTrustedFolder` · `resolveProjectRoot` · `memoryDirFor` · `collectSkills` 와 읽기 전용 폴더 목록 | `src/context.mjs` | `src/conventions.mjs` | 규약 문맥 판정. 엔진은 `collectSkills` 와 `createConventionTools` 를 읽기 전용 폴더 판정에만 썼으므로, 그 판정을 `createReadOnlyFolderCheck({ cwd, homeDir })` 하나로 묶었다. 엔진이 플러그인을 넘기지 않았으므로 플러그인 분기는 옮기지 않았다 |
+| `listModels`(옛 `AnthropicClient.listModels`) | `src/anthropic.mjs` | `src/models-api.mjs` | API 요청 하나. 아래 항목 |
+| `DEFAULT_SYSTEM_PROMPT` · `PEER_SEND_DEF` · `callPeerSend` | `src/agent.mjs` · `src/tools.mjs` | `src/engine-runner.mjs`(export 하지 않음) | 쓰는 곳이 `EngineTaskRunner` 하나다 |
+
+- `EngineTaskRunner.listModels`: SDK 의 `Query.supportedModels()` 대신 `GET /v1/models` 요청 하나(`src/models-api.mjs` `listModels`)를 쓴다. `supportedModels()` 는 떠 있는 query 가 있어야 하고(`claude` 자식 프로세스 하나), 돌려주는 것은 Claude Code 의 모델 선택지(`value` · `displayName`)라 API 의 모델 id 목록과 단가표에 맞지 않는다. 요청 머리는 옛 `AnthropicClient` 와 같다(`x-api-key` · `anthropic-version: 2023-06-01`).
+- `doctor`: `buildContext` 대신 `resolveClaudeExecutable` · `claudeExecutableVersion`(`src/engine.mjs`)으로 실행 파일 경로와 `--version` 을 내고, `prepareEngineConfigDir` 의 링크, `settingSourcesFor` 의 신뢰 판정, `projectMemoryDir` 를 낸다. 실행 파일이 없거나 실패하면 `ok` 가 false 이고 종료 코드 1 이다. `--probe-api` · `models --probe` 는 `probeEngine`(읽기 전용 · 문맥 없음 · `maxTurns` 1 의 엔진 query)으로 바꿨다.
+- 실행 파일 경로 설정: `CLAUDE_PEER_CLAUDE_EXECUTABLE` · `config.json` `claudeExecutable` 을 더해 SDK 의 `pathToClaudeCodeExecutable` 로 넘긴다. 확인 2 의 깬 판을 이 설정으로 만들었다.
+- `--max-threads`: `src/config.mjs` 의 `DEFAULT_MAX_THREADS`(256)가 `src/engine-runner.mjs` 의 상수 `THREAD_SESSIONS_LIMIT` 를 대신하고, `maxThreads` 를 `ThreadSessionStore` 의 `limit` 으로 넘긴다. `--help` 와 README 의 설명을 thread 파일의 보존 개수로 고쳤다.
+- `src/index.mjs` 에서 지운 export: `AnthropicApiError` · `AnthropicClient` · `CostTracker` · `applyPromptCaching` · `createToolset` · `truncateOutput` · `ClaudePeerAgent` · `DEFAULT_SYSTEM_PROMPT` · `pruneThreadHistory`. 더한 export: `listModels` · `probeEngine` · `resolveClaudeExecutable` · `claudeExecutableVersion` · `runEngineQuery` · `settingSourcesFor` · `projectMemoryDir` · `prepareEngineConfigDir` · `defaultEngineConfigDir` · `PARENT_SESSION_ENV` · `dropParentSessionEnv` · `resolveSafePath` · `DEFAULT_MAX_THREADS`. README 의 「Library exports」 절에 적었다.
+- 지운 시험 사례 17개. 모두 지운 코드만 시험했다.
+
+| 파일 | 사례 | 시험하던 코드 |
+|---|---|---|
+| `test/agent.test.mjs` | `executes read/write/edit/run_command/peer_send safely and strips API keys from shell env` · `enforces read-only mode and truncates large output` | `createToolset` · `truncateOutput` |
+| `test/agent.test.mjs` | `injects ephemeral cache_control breakpoints cleanly without mutating inputs` · `retries HTTP 429 and completes a multi-turn tool_use ReAct loop` · `stops cleanly when budget cap is exceeded and keeps valid alternating history` · `prunes long history without breaking tool_use / tool_result pairs` | `applyPromptCaching` · `AnthropicClient` · `ClaudePeerAgent` · `pruneThreadHistory` |
+| `test/k8.test.mjs` | `streams SSE and parses tool json` · `JSON response invokes onTextDelta once; setCredentials/listModels` | `AnthropicClient` |
+| `test/k8.test.mjs` | `list_files works in read-only; setReadOnly toggles` · `agent events, settings, max_tokens warning` | `createToolset` · `ClaudePeerAgent` |
+| `test/context.test.mjs` | `runs no command from the repository config in a folder that is not trusted` · `keeps project imports inside the working directory unless external imports were approved` · `holds back another folder of the same repository when run in a subfolder` · `confines the imports of CLAUDE.md files that load with a file tool` · `treats a rule linked to outside the project like an external import` | `buildContext` · `createConventionTools` |
+| `test/tui-session.test.mjs` | `sends output_config.effort` · `retries once without output_config on HTTP 400 mentioning output_config` | `AnthropicClient.createMessage` |
+
+- 남긴 사례 중 import 만 고친 것: `test/agent.test.mjs` 의 config 사례 2개와 `blocks path traversal …`(`resolveSafePath`), `test/k8.test.mjs` 의 `config helpers` · `reads .env only from the config.json folder, never from cwd`. `test/context.test.mjs` 의 `gives a worktree …` · `uses the working directory …` 는 `resolveProjectRoot` 를 `src/conventions.mjs` 에서 가져오고, 같은 사례 안의 `buildContext` assert 를 지웠다(`resolveProjectRoot` · git assert 는 그대로). describe 제목(`tools.mjs — …` · `context.mjs — …`)은 사례 이름을 바꾸지 않으려고 두었다.
+
+남은 것:
+- `Bash` 는 0.2.2 처럼 경로를 검사하지 않는다. OS 샌드박스는 보류 카드 k60 이다.
+- 설치 크기는 darwin-arm64 에서만 쟀다. 다른 플랫폼은 실행 파일 패키지 크기가 다르다.
+
 ## 3. 대응표
 
 | 기능 | 0.2.2 | 0.3.0 |
@@ -341,7 +397,7 @@ SDK 0.3.341 의 `sdk.d.ts` 를 읽어 옮겼다. 실측하지 않은 줄은 2.3�
 | P2 | serve: `src/bridge.mjs` 의 peer task 실행을 `src/engine-runner.mjs`(`EngineTaskRunner` → `src/engine.mjs`)로 바꾸고, thread 대응 파일 · `peer_send` MCP 도구 · attach 이벤트 · 네트워크 설정을 붙인다. 끝났다(카드 k64, 2.6절) | 같은 thread 로 메시지 2건을 보내고 그 사이에 serve 를 `kill -9` 뒤 다시 띄운다. 두 번째 답이 첫 메시지 내용을 쓴다. `peer_send` 가 peer-bridge 로 실제 메시지를 보낸다 | thread 대응 파일을 지우고 같은 시험을 하면 두 번째 답이 첫 메시지를 모른다 |
 | P2b | tui · ask: `src/session.mjs` 의 `session.prompt`(attach 에서 입력한 prompt 포함) · `session.snapshot` · `session.configure` 와 `bin/claude-peer.mjs` 의 `ask` 를 엔진으로 바꾼다. `PeerBridgeWorker` 의 `agent.runTurn` 분기와 serve 가 attach 를 위해 두는 `ClaudePeerAgent` 를 지운다. 끝났다(카드 k65, 2.7절) | tui 에서 입력한 prompt 와 tui 가 받은 peer task 가 엔진으로 돈다. attach 머리 줄의 금액이 엔진 비용을 보인다 | 엔진 이벤트 변환을 끊으면 tui 화면에 도구 · 답이 없다 |
 | P3 | card: `src/card.mjs` 의 실행을 `src/engine.mjs` 로 바꾸고 `transcriptPath` 를 SDK 세션 파일로 낸다. 끝났다(카드 k66, 2.8절) | 임시 보드에서 `uk run` · 코멘트 · between-turns · idle_timeout · 한도 중단 · `uk recover` 를 한 번씩 돌린다. `uk` 가 마지막 turn 을 읽는다 | `transcriptPath` 를 없는 파일로 내면 `uk recover` 가 `executors.transcriptMissing` 을 낸다 |
-| P4 | 옛 엔진을 지운다: `src/agent.mjs` · `src/tools.mjs` · `src/context.mjs` · `src/anthropic.mjs` 와 그것만 쓰는 `test/` 파일. 옮긴 뒤 지울 함수: `src/engine.mjs` 가 import 하는 `src/context.mjs` 의 `collectSkills` · `createConventionTools` · `isTrustedFolder` · `memoryDirFor` · `resolveProjectRoot` 와 `src/tools.mjs` 의 `buildSanitizedCommandEnv` · `dropParentSessionEnv` · `isPathInside` · `resolveSafePath`, `src/engine-runner.mjs` 가 import 하는 `src/agent.mjs` 의 `DEFAULT_SYSTEM_PROMPT` · `src/tools.mjs` 의 `PEER_SEND_DEF` · `callPeerSend` · `src/anthropic.mjs` 의 `AnthropicClient`(`EngineTaskRunner.listModels` 가 `/v1/models` 를 부른다), `bin/claude-peer.mjs` 가 import 하는 `src/context.mjs` 의 `buildContext`(`doctor`), `src/card.mjs` 가 import 하는 `src/tools.mjs` 의 `dropParentSessionEnv`(`bin/claude-peer.mjs` 도 `src/index.mjs` 를 거쳐 쓴다). `ClaudePeerAgent` 는 P3 뒤 `src/` · `bin/` 에서 부르는 곳이 없다. README 의 의존성 · 설치 크기 · 인증 설명과 `claude-peer doctor` 의 확인 항목(SDK 실행 파일)을 고친다 | `git grep` 으로 지운 모듈을 import 하는 곳이 0건. `claude-peer doctor` 가 실행 파일 버전을 낸다 | 실행 파일 경로를 틀리게 주면 `doctor` 가 실패를 낸다 |
+| P4 | 끝났다(카드 k67, 2.9절). 옛 엔진을 지운다: `src/agent.mjs` · `src/tools.mjs` · `src/context.mjs` · `src/anthropic.mjs` 와 그것만 쓰는 `test/` 파일. 옮긴 뒤 지울 함수: `src/engine.mjs` 가 import 하는 `src/context.mjs` 의 `collectSkills` · `createConventionTools` · `isTrustedFolder` · `memoryDirFor` · `resolveProjectRoot` 와 `src/tools.mjs` 의 `buildSanitizedCommandEnv` · `dropParentSessionEnv` · `isPathInside` · `resolveSafePath`, `src/engine-runner.mjs` 가 import 하는 `src/agent.mjs` 의 `DEFAULT_SYSTEM_PROMPT` · `src/tools.mjs` 의 `PEER_SEND_DEF` · `callPeerSend` · `src/anthropic.mjs` 의 `AnthropicClient`(`EngineTaskRunner.listModels` 가 `/v1/models` 를 부른다), `bin/claude-peer.mjs` 가 import 하는 `src/context.mjs` 의 `buildContext`(`doctor`), `src/card.mjs` 가 import 하는 `src/tools.mjs` 의 `dropParentSessionEnv`(`bin/claude-peer.mjs` 도 `src/index.mjs` 를 거쳐 쓴다). `ClaudePeerAgent` 는 P3 뒤 `src/` · `bin/` 에서 부르는 곳이 없다. README 의 의존성 · 설치 크기 · 인증 설명과 `claude-peer doctor` 의 확인 항목(SDK 실행 파일)을 고친다 | `git grep` 으로 지운 모듈을 import 하는 곳이 0건. `claude-peer doctor` 가 실행 파일 버전을 낸다 | 실행 파일 경로를 틀리게 주면 `doctor` 가 실패를 낸다 |
 | P5 | 0.3.0 배포(사용자 승인 뒤). 떠 있는 serve 를 새 판으로 다시 띄운다 | `npm view claude-peer version` · `claude-peer --version` | - |
 
 ## 5. 되돌리기
