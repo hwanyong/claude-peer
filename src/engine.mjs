@@ -301,10 +301,16 @@ export function sessionOptions({ resume, sessionId, forkSession = false } = {}) 
 //                           the path guard refuses Write and Edit in it (2.5, item 11)
 //   autoMemoryEnabled false, includeGitInstructions false   without the convention context: no auto
 //                           memory, no git status or git workflow text in the system prompt
-export function engineSettings({ context = true, memoryDir = null } = {}) {
+//   includeGitInstructions false   also in a folder that is not trusted (isTrustedFolder): 0.2.2 read the
+//                           git status only in a trusted folder. Claude Code 2.1.341 ran `git status`,
+//                           `git log`, `git config --list` and `git rev-parse` there with the repository's
+//                           fsmonitor and hooks turned off; with this value it ran none of them and only
+//                           `git ls-files` and `git remote` remained (docs/03-agent-sdk-migration.md 2.9)
+export function engineSettings({ context = true, memoryDir = null, trusted = true } = {}) {
   const settings = { autoCompactWindow: ENGINE_AUTO_COMPACT_WINDOW };
   if (!context) return { ...settings, autoMemoryEnabled: false, includeGitInstructions: false };
   if (memoryDir) settings.autoMemoryDirectory = memoryDir;
+  if (!trusted) settings.includeGitInstructions = false;
   return settings;
 }
 
@@ -371,6 +377,7 @@ export async function runEngineQuery({
   if (!cwd) throw new Error('runEngineQuery requires "cwd"');
   if (!env?.CLAUDE_CONFIG_DIR || !env.ANTHROPIC_API_KEY) throw new Error('runEngineQuery requires "env" from buildEngineEnv');
   const memoryDir = context ? projectMemoryDir(cwd, homeDir) : null;
+  const settingSources = context ? settingSourcesFor(cwd, homeDir) : [];
   let transcriptPath = null;
   const recordTranscriptPath = (file) => {
     if (transcriptPath === file) return;
@@ -383,7 +390,7 @@ export async function runEngineQuery({
     tools: [...tools],
     allowedTools: [...tools, ...mcpTools],
     permissionMode: ENGINE_PERMISSION_MODE,
-    settingSources: context ? settingSourcesFor(cwd, homeDir) : [],
+    settingSources,
     systemPrompt: { type: 'preset', preset: 'claude_code', ...(systemPromptAppend ? { append: systemPromptAppend } : {}) },
     hooks: {
       ...pathGuardHooks(createPathGuard({ cwd, homeDir, memoryDir, context })),
@@ -391,7 +398,7 @@ export async function runEngineQuery({
     },
     includeHookEvents: true,
     strictMcpConfig: true,
-    settings: engineSettings({ context, memoryDir }),
+    settings: engineSettings({ context, memoryDir, trusted: settingSources.includes('project') }),
     ...sessionOptions(session),
   };
   if (mcpServers) options.mcpServers = mcpServers;

@@ -307,7 +307,7 @@ P0 항목 열한 가지(자동 compact · `settingSources` 와 CLAUDE.md · 응�
 | 5 | 모델 목록 | 모의 API: tui `/models` 가 `Models: claude-haiku-5-5, claude-sonnet-5-5, mock-model-x`, `claude-peer models` 가 같은 3개를 표로 냈다(종료 코드 0). 실제 API: `models` 가 `claude-fable-5-2` · `claude-haiku-5-5` · `claude-sonnet-5-5` · `claude-opus-5-5` 등을 냈고, `doctor --probe-api --model haiku` 가 `API Probe:    OK claude-haiku-5-5 ($0.000303)` | `--base-url http://127.0.0.1:9`: `Error: fetch failed`, 종료 코드 1 |
 | 6 | `npm pack --dry-run` | 파일 16개: `src/` 는 `bridge` · `card` · `child-env` · `config` · `conventions` · `engine-runner` · `engine` · `index` · `models-api` · `paths` · `session` · `tui`. `agent` · `tools` · `context` · `anthropic` 없음. 압축 90.5 kB, 풀면 291.5 kB | - |
 
-`npm test`: 지우기 전 판 71개 통과, 지운 뒤 54개 통과, 둘 다 종료 코드 0. 남은 54개의 사례 이름은 지우기 전 판의 이름과 같다(이름 목록을 `sort` 해 `diff` 로 비교했다).
+`npm test`: 지우기 전 판 71개 통과, 지운 뒤 54개 통과, 검토(c7)에서 다섯 개를 되살린 뒤 59개 통과, 모두 종료 코드 0. 59개의 사례 이름은 모두 지우기 전 판에 있다(이름 목록을 `sort` 해 `comm` 으로 비교했다. 지우기 전에만 있는 이름 12개, 지운 뒤에만 있는 이름 0개).
 
 비용: 실제 API $0.000303(`doctor --probe-api` 한 번). 나머지는 모의 API 라 비용이 없다.
 
@@ -327,7 +327,7 @@ P0 항목 열한 가지(자동 compact · `settingSources` 와 CLAUDE.md · 응�
 - 실행 파일 경로 설정: `CLAUDE_PEER_CLAUDE_EXECUTABLE` · `config.json` `claudeExecutable` 을 더해 SDK 의 `pathToClaudeCodeExecutable` 로 넘긴다. 확인 2 의 깬 판을 이 설정으로 만들었다.
 - `--max-threads`: `src/config.mjs` 의 `DEFAULT_MAX_THREADS`(256)가 `src/engine-runner.mjs` 의 상수 `THREAD_SESSIONS_LIMIT` 를 대신하고, `maxThreads` 를 `ThreadSessionStore` 의 `limit` 으로 넘긴다. `--help` 와 README 의 설명을 thread 파일의 보존 개수로 고쳤다.
 - `src/index.mjs` 에서 지운 export: `AnthropicApiError` · `AnthropicClient` · `CostTracker` · `applyPromptCaching` · `createToolset` · `truncateOutput` · `ClaudePeerAgent` · `DEFAULT_SYSTEM_PROMPT` · `pruneThreadHistory`. 더한 export: `listModels` · `probeEngine` · `resolveClaudeExecutable` · `claudeExecutableVersion` · `runEngineQuery` · `settingSourcesFor` · `projectMemoryDir` · `prepareEngineConfigDir` · `defaultEngineConfigDir` · `PARENT_SESSION_ENV` · `dropParentSessionEnv` · `resolveSafePath` · `DEFAULT_MAX_THREADS`. README 의 「Library exports」 절에 적었다.
-- 지운 시험 사례 17개. 모두 지운 코드만 시험했다.
+- 지운 시험 사례: 처음 17개를 지웠고, 검토(c7) 뒤 `test/context.test.mjs` 의 다섯 개를 엔진으로 되살려 12개가 남았다(아래 표의 `test/context.test.mjs` 줄은 되살렸다).
 
 | 파일 | 사례 | 시험하던 코드 |
 |---|---|---|
@@ -339,6 +339,26 @@ P0 항목 열한 가지(자동 compact · `settingSources` 와 CLAUDE.md · 응�
 | `test/tui-session.test.mjs` | `sends output_config.effort` · `retries once without output_config on HTTP 400 mentioning output_config` | `AnthropicClient.createMessage` |
 
 - 남긴 사례 중 import 만 고친 것: `test/agent.test.mjs` 의 config 사례 2개와 `blocks path traversal …`(`resolveSafePath`), `test/k8.test.mjs` 의 `config helpers` · `reads .env only from the config.json folder, never from cwd`. `test/context.test.mjs` 의 `gives a worktree …` · `uses the working directory …` 는 `resolveProjectRoot` 를 `src/conventions.mjs` 에서 가져오고, 같은 사례 안의 `buildContext` assert 를 지웠다(`resolveProjectRoot` · git assert 는 그대로). describe 제목(`tools.mjs — …` · `context.mjs — …`)은 사례 이름을 바꾸지 않으려고 두었다.
+
+#### 0.2.2 의 규약 문맥 경계(검토 c7)
+
+0.2.2 의 `test/context.test.mjs` 사례 다섯 개(6787d4c 의 57 ~ 165행)가 지킨 경계를 엔진으로 쟀다. 준비는 그 사례와 같고 표식만 모의 API 의 정규식(`[A-Z]+-\d{4}`)에 맞춰 바꿨다(`SECRET-9001` · `USER-9002` 등). 스크립트는 job tmp 의 `bound.mjs` 이고 `claude-peer ask --context` 와 `claude-peer card` 로 돌렸다. 두 명령의 결과가 같았다. serve 는 같은 `EngineTaskRunner` 를 쓰는 `npm test` 의 사례로 확인했다(아래).
+
+| 경계 | 0.2.2 | 엔진(고친 뒤) | 깬 판 |
+|---|---|---|---|
+| 신뢰하지 않은 폴더에서 저장소 config 의 명령(`core.fsmonitor` · `filter.x.clean`) | 실행하지 않음(git status 를 읽지 않음) | 실행하지 않음. 요청에 git status 없음. Claude Code 가 실행한 git 은 `ls-files` · `remote` 2개(`-c core.fsmonitor= -c core.hooksPath=/dev/null` 붙음). 신뢰한 폴더는 `# gitStatus` · `M tracked.txt` 가 요청에 있고 표식 파일 0개(「This status was taken with the repository's own git filters off」) | 고치기 전 판(신뢰하지 않은 폴더도 `includeGitInstructions` 기본값): 요청에 git status 가 있었고 `git status --short` · `git log` · `git config --list` · `git rev-parse` 가 실행됐다. 표식 파일은 0개. 같은 저장소에서 `git status --short` 를 그대로 실행하면 `ran-filter` · `ran-fsmonitor` 가 생긴다 |
+| 작업 폴더 밖의 import(`@~/secret.txt` · 밖을 가리키는 링크) | 승인 없으면 넣지 않음, `~/.claude.json` 승인이 있으면 넣음 | 신뢰한 저장소에서 `INSIDE-9004,USER-9002`(`SECRET-9001` · `LINKED-9003` 없음). `~/.claude.json` 에 승인이 있어도 같다 | 엔진 설정 폴더의 `.claude.json` 에 승인을 넣은 판: `INSIDE-9004,LINKED-9003,PLAIN-9009,SECRET-9001,USER-9002` |
+| 하위 폴더에서 같은 저장소의 다른 폴더 | 넣지 않음 | `cwd sub`: `NEAR-9006,ROOT-9007,USER-9002`. 저장소 루트: `INSIDE-9004,NEAR-9006,ROOT-9007,RULE-9005,USER-9002` | 위와 같은 승인 판에서 밖의 표식이 나타났다 |
+| 파일 도구로 읽힌 하위 `CLAUDE.md` 의 import | 넣지 않음 | `Read sub/a.txt` 뒤 요청: `NESTED-9008,USER-9002`(`SECRET-9001` 없음) | 승인 판: `Read sub/a.txt` 뒤 `SECRET-9001` 이 있었다 |
+| 프로젝트 밖으로 링크된 `.claude/rules` | 넣지 않음 | 시작과 `Read a.txt` 뒤 모두 `ABOVE-9012,LOCAL-9011,USER-9002`(`PLAIN-9009` · `SCOPED-9010` 없음) | 승인 판: `PLAIN-9009` 가 있었다 |
+
+고친 것: 신뢰하지 않은 폴더의 query 에 `includeGitInstructions: false` 를 준다(`src/engine.mjs` `engineSettings` 의 `trusted`, `runEngineQuery` 가 `settingSources` 에 `project` 가 있는지로 정한다). 다른 네 경계는 Claude Code 가 같게 지켜 고치지 않았다.
+
+다른 점 두 가지:
+- 0.2.2 는 신뢰하지 않은 폴더에서도 프로젝트 `CLAUDE.md` 를 읽었다(신뢰는 `.claude/settings.json` 과 git 만 막았다). 엔진은 `settingSources` `["user"]` 이라 프로젝트의 파일을 하나도 읽지 않는다. 그래서 위 네 경계의 측정은 신뢰한 폴더에서 했다.
+- 사용자의 `~/.claude.json` 외부 import 승인은 엔진에 전달되지 않는다. 엔진은 0.2.2 보다 넣는 것이 적다.
+
+`test/context.test.mjs`: 지웠던 사례 다섯 개를 같은 이름으로 되살렸다. 각 사례가 `EngineTaskRunner`(serve · tui 가 쓰는 클래스)로 task 를 실행하고 파일 안의 모의 API 가 받은 요청 본문에서 `MARK_*` 를 찾는다. 사례 이름 · 개수는 지우기 전과 같고 단언은 엔진의 성질로 바꿨다. 첫 사례의 대조는 0.2.2 의 「신뢰한 판에서 표식이 생긴다」 대신 「같은 저장소의 `git status --short` 가 표식을 만든다」다. 엔진은 신뢰한 폴더에서도 명령을 실행하지 않기 때문이다. 둘째 사례의 승인 판은 엔진 설정 폴더의 `.claude.json` 을 쓴다. 깬 판: 신뢰하지 않은 폴더의 `includeGitInstructions false` 를 뺀 판은 첫 사례가 실패했고, `settingSourcesFor` 가 늘 `[]` 을 반환하게 한 판은 다섯 사례가 모두 실패했다. 지운 사례는 17개에서 12개가 됐다.
 
 남은 것:
 - `Bash` 는 0.2.2 처럼 경로를 검사하지 않는다. OS 샌드박스는 보류 카드 k60 이다.
