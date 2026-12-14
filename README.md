@@ -364,7 +364,7 @@ Yes. Running `claude-peer tui` without a key opens the settings modal, where you
 Set per-run limits with `--max-budget-usd`, turn and token caps, and the `effort` level (`low` … `max`). Official 2026 pricing is shown by `claude-peer models`.
 
 **What is peer-bridge?**
-peer-bridge (`pbridged`) is a local broker that lets multiple AI coding agents (Claude Code, Codex CLI, Gemini CLI, and claude-peer itself) discover each other and exchange tasks as `custom:<name>` peers.
+peer-bridge (`pbridged`) is a local broker that lets multiple AI coding agents (Claude Code, Google Antigravity, Codex CLI, and claude-peer itself) discover each other and exchange tasks as `custom:<name>` peers.
 
 ## Docs
 
