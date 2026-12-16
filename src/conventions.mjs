@@ -4,6 +4,8 @@
 //   resolveProjectRoot, memoryDirFor   the project's auto memory folder (src/engine.mjs projectMemoryDir)
 //   createReadOnlyFolderCheck          the folders outside the working folder the path guard lets the
 //                          reading tools read (src/engine.mjs createPathGuard)
+//   agentsMdAtStart, nestedAgentsMd   the project's AGENTS.md files Claude Code's AGENTS.md mod would
+//                          load (src/engine.mjs agentsMdHooks)
 // Moved from 0.2.2's src/context.mjs. The functions keep their behavior; the plugin branches of
 // collectSkills and readOnlyFolders are gone because the engine never gave them plugins.
 import fs from 'node:fs';
@@ -256,4 +258,63 @@ function isReadOnlyFolderPath(folders, real) {
 export function createReadOnlyFolderCheck({ cwd, homeDir = os.homedir() }) {
   const folders = readOnlyFolders({ homeDir, skills: collectSkills({ cwd, homeDir }) });
   return (real) => isReadOnlyFolderPath(folders, real);
+}
+
+// ---------------------------------------------------------------------------
+// AGENTS.md: the files Claude Code's AGENTS.md mod would load (docs/03-agent-sdk-migration.md 2.11)
+
+// Claude Code 2.1.341's mod (feature flag tengu_agents_md_mod, default mode "claude-md-or-agents-md")
+// was measured with a Messages API stand-in. At session start it loads AGENTS.md and .claude/AGENTS.md of
+// every folder from the filesystem root down to the working folder, root first, but none at all when
+// any of those folders has CLAUDE.md, CLAUDE.local.md or .claude/CLAUDE.md (one the session does not
+// load, CLAUDE.local.md without the 'local' setting source, counts too). A file the session reads in a
+// folder under the working folder adds that folder's and the folders' between them, except a folder
+// with its own CLAUDE file. A file outside the working folder adds none.
+const AGENTS_MD_NAMES = Object.freeze(['AGENTS.md', path.join('.claude', 'AGENTS.md')]);
+const PROJECT_CLAUDE_MD_NAMES = Object.freeze(['CLAUDE.md', 'CLAUDE.local.md', path.join('.claude', 'CLAUDE.md')]);
+
+// The first CLAUDE file of dir, or null. <homeDir>/.claude/CLAUDE.md is the user's own file: in a
+// Claude Code session whose config folder is ~/.claude it does not count, and it is left out here so
+// that claude-peer judges a folder the way that session does. (Claude Code 2.1.341 counted it in the
+// engine's session, whose config folder is ~/.claude-peer/claude-config, and loaded no AGENTS.md there;
+// 2.1.349 did not count it.)
+function claudeMdIn(dir, homeReal) {
+  for (const name of PROJECT_CLAUDE_MD_NAMES) {
+    if (dir === homeReal && name === path.join('.claude', 'CLAUDE.md')) continue;
+    const file = path.join(dir, name);
+    if (isFile(file)) return file;
+  }
+  return null;
+}
+
+function agentsMdIn(dir) {
+  return AGENTS_MD_NAMES.map((name) => path.join(dir, name)).filter(isFile);
+}
+
+// The AGENTS.md files of a session in cwd at its start, by real path, root first. claudeMd is the
+// CLAUDE file that leaves them out (files then []), or null.
+export function agentsMdAtStart(cwd, homeDir = os.homedir()) {
+  const homeReal = realKey(homeDir);
+  const dirs = dirsRootToCwd(realKey(cwd));
+  for (const dir of dirs) {
+    const claudeMd = claudeMdIn(dir, homeReal);
+    if (claudeMd) return { files: [], claudeMd };
+  }
+  return { files: dirs.flatMap(agentsMdIn), claudeMd: null };
+}
+
+// The AGENTS.md files a read of filePath adds: those of the folders from cwd's child down to the
+// file's folder. [] for a file in cwd itself or outside it.
+export function nestedAgentsMd(cwd, filePath, homeDir = os.homedir()) {
+  const cwdReal = realKey(cwd);
+  const dir = realKey(path.dirname(path.resolve(cwdReal, String(filePath))));
+  if (dir === cwdReal || !isPathInside(cwdReal, dir)) return [];
+  const homeReal = realKey(homeDir);
+  const files = [];
+  let cur = cwdReal;
+  for (const part of path.relative(cwdReal, dir).split(path.sep)) {
+    cur = path.join(cur, part);
+    if (!claudeMdIn(cur, homeReal)) files.push(...agentsMdIn(cur));
+  }
+  return files;
 }

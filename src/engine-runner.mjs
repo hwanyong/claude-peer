@@ -13,6 +13,7 @@ import { listModels } from './models-api.mjs';
 import {
   buildEngineEnv,
   engineTools,
+  inspectAgentsMd,
   defaultEngineConfigDir,
   prepareEngineConfigDir,
   runEngineQuery,
@@ -455,7 +456,8 @@ export class EngineTaskRunner {
     return listModels({ apiKey: this.apiKey, baseUrl: this.baseUrl || undefined, limit });
   }
 
-  _env() {
+  // apiKey is this runner's key unless given: doctor's inspectAgentsMd starts Claude Code without one.
+  _env(apiKey = this.apiKey) {
     if (!this.configDir) {
       this.configDir = prepareEngineConfigDir({
         dir: defaultEngineConfigDir(this.homeDir),
@@ -468,7 +470,7 @@ export class EngineTaskRunner {
     if (this.network.streamIdleTimeoutMs) extra.CLAUDE_STREAM_IDLE_TIMEOUT_MS = String(this.network.streamIdleTimeoutMs);
     if (this.network.apiTimeoutMs) extra.API_TIMEOUT_MS = String(this.network.apiTimeoutMs);
     if (this.network.maxRetries !== undefined) extra.CLAUDE_CODE_MAX_RETRIES = String(this.network.maxRetries);
-    return buildEngineEnv({ apiKey: this.apiKey, configDir: this.configDir, extra });
+    return buildEngineEnv({ apiKey, configDir: this.configDir, extra });
   }
 
   // session is the query's sessionOptions value (src/engine.mjs).
@@ -508,6 +510,19 @@ export class EngineTaskRunner {
       pathToClaudeCodeExecutable: this.claudeExecutable || undefined,
       homeDir: this.homeDir,
       context: this.context,
+    });
+  }
+
+  // What a task in this runner's folder would get of the project's AGENTS.md (src/engine.mjs
+  // inspectAgentsMd), for `claude-peer doctor`. No prompt is sent, so a missing key is replaced by a
+  // placeholder Claude Code never sends.
+  inspectAgentsMd() {
+    return inspectAgentsMd({
+      cwd: this.cwd,
+      env: this._env(this.apiKey || 'sk-claude-peer-doctor-no-request'),
+      homeDir: this.homeDir,
+      context: this.context,
+      pathToClaudeCodeExecutable: this.claudeExecutable || undefined,
     });
   }
 
@@ -560,6 +575,12 @@ export class EngineTaskRunner {
       this.logger?.warn?.(`[claude-peer] session ${known.sessionId} of thread ${threadId} did not resume (${out.thrown}); starting a new session.`);
       known = null;
       out = await this._query(prompt, { threadId, readOnly, session: threadSession(), onTranscriptPath });
+    }
+    // Claude Code did not say what it loaded (getContextUsage failed), so the AGENTS.md files its mod
+    // might load were not added (src/engine.mjs judgeAgentsMd).
+    const unknownAgentsMd = (out.agentsMd?.files ?? []).filter((f) => f.by === 'unknown').map((f) => f.path);
+    if (unknownAgentsMd.length) {
+      this.logger?.warn?.(`[claude-peer] Claude Code did not report its instruction files; not added: ${unknownAgentsMd.join(', ')}`);
     }
     // total_cost_usd of a resumed session carries its earlier tasks (2.5, item 8): the task's own
     // cost is what it added to the session.

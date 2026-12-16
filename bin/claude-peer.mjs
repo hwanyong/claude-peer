@@ -310,6 +310,9 @@ async function runDoctor(flags) {
     trusted_folder: trusted,
     setting_sources: cfg.context ? settingSourcesFor(cfg.cwd) : [],
     auto_memory: cfg.context ? projectMemoryDir(cfg.cwd) : null,
+    // The project's AGENTS.md: who gives a task each file (src/engine.mjs inspectAgentsMd). Claude Code
+    // is started without a prompt to say what it loaded.
+    agents_md: await createEngineRunner(cfg).inspectAgentsMd(),
   };
 
   let apiProbe = null;
@@ -382,12 +385,30 @@ async function runDoctor(flags) {
         ...(engineConfig.kept.length ? [`  not a link: ${engineConfig.kept.join(', ')} (left as they are)`] : []),
         `Context:      ${context.enabled ? 'on' : 'off'} (--context; trusted folder=${context.trusted_folder ? 'yes' : 'no'}, settingSources=${JSON.stringify(context.setting_sources)})`,
         `Auto memory:  ${!context.enabled ? 'off (context off)' : context.auto_memory ? `${context.auto_memory} (read-only)` : 'none (no memory folder for this project)'}`,
+        ...formatAgentsMd(context.agents_md),
         ...warnings.map((w) => `Warning:      ${w}`),
         ...(apiProbe ? [`API Probe:    ${apiProbe.ok ? `OK ${apiProbe.model} ($${apiProbe.cost_usd.toFixed(6)})` : `FAILED (${apiProbe.error})`}`] : []),
       ].join('\n') + '\n',
     );
   }
   return report.ok ? 0 : 1;
+}
+
+// The AGENTS.md lines of doctor: one line per file with who adds it, or why none is added.
+const AGENTS_MD_BY = Object.freeze({
+  'claude-code': 'Claude Code loads it',
+  'claude-peer': 'claude-peer adds it',
+  unknown: 'not added: Claude Code did not answer and its AGENTS.md mod might load it',
+  none: 'not added: folder not trusted',
+});
+
+function formatAgentsMd(agentsMd) {
+  if (agentsMd.state === 'off') return ['AGENTS.md:    off (context off)'];
+  if (!agentsMd.files.length) {
+    if (agentsMd.state === 'untrusted') return ['AGENTS.md:    none (folder not trusted: none would be added)'];
+    return [`AGENTS.md:    none${agentsMd.claudeMd ? ` (${agentsMd.claudeMd} is on the path, so Claude Code's AGENTS.md mod loads none)` : ''}`];
+  }
+  return agentsMd.files.map((f, i) => `${i ? '              ' : 'AGENTS.md:    '}${f.path} (${AGENTS_MD_BY[f.by]})`);
 }
 
 async function runAsk(positionals, flags) {

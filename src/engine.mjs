@@ -3,6 +3,7 @@
 // CLAUDE_CONFIG_DIR that claude-peer gives every query (section 7.1, choice ①: the user's global
 // CLAUDE.md, rules and skills through symbolic links, none of the user's settings.json or plugins).
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
@@ -10,7 +11,14 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import { buildSanitizedCommandEnv, dropParentSessionEnv } from './child-env.mjs';
-import { createReadOnlyFolderCheck, isTrustedFolder, memoryDirFor, resolveProjectRoot } from './conventions.mjs';
+import {
+  agentsMdAtStart,
+  createReadOnlyFolderCheck,
+  isTrustedFolder,
+  memoryDirFor,
+  nestedAgentsMd,
+  resolveProjectRoot,
+} from './conventions.mjs';
 import { isPathInside, resolveSafePath } from './paths.mjs';
 
 // Tool lists for the `tools` option. `tools` decides which built-in tools the model has at all;
@@ -155,6 +163,152 @@ function transcriptPathHooks(record) {
     return {};
   };
   return { UserPromptSubmit: [{ hooks: [userPromptSubmit] }] };
+}
+
+// The hook lists of several hook objects, joined by event.
+function joinHooks(...parts) {
+  const hooks = {};
+  for (const part of parts) {
+    for (const [event, matchers] of Object.entries(part)) hooks[event] = [...(hooks[event] ?? []), ...matchers];
+  }
+  return hooks;
+}
+
+// ---------------------------------------------------------------------------
+// AGENTS.md (docs/03-agent-sdk-migration.md 2.11). Claude Code loads a project's AGENTS.md through its
+// AGENTS.md mod or a CLAUDE.md `@AGENTS.md` import. In the engine's session Claude Code 2.1.341's mod
+// loaded none (it counted ~/.claude/CLAUDE.md as a project file, as the config folder is not ~/.claude),
+// 2.1.349's did, and the mod is a server feature flag that can change any day. So what Claude Code loaded is asked while the query runs
+// (getContextUsage().memoryFiles, which lists the files of the mod and of imports; detail 'summary'
+// answers without the token-count requests 'full' sends) and claude-peer adds
+// the rest of the files the mod would load (src/conventions.mjs agentsMdAtStart, nestedAgentsMd) as hook
+// additionalContext: once per session at the first prompt, again after a compaction (SessionStart
+// 'compact'), and a folder's files after a Read in it. A hook's text stays in the session's transcript,
+// so a resumed session that already holds a file (after its last compaction) does not get it again.
+
+const AGENTS_MD_HEADER = /^Contents of (.+) \(project instructions from AGENTS\.md, added by claude-peer, sha256 ([0-9a-f]{12})\):$/gm;
+
+function realPathOf(p) {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+// { key, text } of one file for additionalContext, null when it cannot be read. The key holds the
+// content's hash, so a file changed since the session got it is added again.
+function agentsMdEntry(file) {
+  let content;
+  try {
+    content = fs.readFileSync(file, 'utf8');
+  } catch {
+    return null;
+  }
+  const hash = crypto.createHash('sha256').update(content).digest('hex').slice(0, 12);
+  return {
+    key: `${file}#${hash}`,
+    text: `Contents of ${file} (project instructions from AGENTS.md, added by claude-peer, sha256 ${hash}):\n\n${content.trimEnd()}`,
+  };
+}
+
+// The keys of the AGENTS.md text a session transcript holds after its last compaction: the
+// hook_additional_context attachments Claude Code wrote for claude-peer's hooks.
+function agentsMdInTranscript(file) {
+  const keys = new Set();
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch {
+    return keys;
+  }
+  for (const line of text.split('\n')) {
+    if (!line.includes('compact_boundary') && !line.includes('added by claude-peer')) continue;
+    let row;
+    try {
+      row = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (row.type === 'system' && row.subtype === 'compact_boundary') keys.clear();
+    if (row.type !== 'attachment' || row.attachment?.type !== 'hook_additional_context') continue;
+    for (const part of [].concat(row.attachment.content ?? [])) {
+      for (const m of String(part).matchAll(AGENTS_MD_HEADER)) keys.add(`${m[1]}#${m[2]}`);
+    }
+  }
+  return keys;
+}
+
+// Who gives a session in cwd each AGENTS.md. loaded is the set of real paths Claude Code reports as
+// loaded (getContextUsage().memoryFiles), null when it could not be asked. Returns
+//   { claudeMd, files: [{ path, by }], nested }
+//   claudeMd   the CLAUDE file that keeps the mod from loading any AGENTS.md, or null
+//   by         'claude-code' (the mod or an import loaded it), 'claude-peer' (claude-peer adds it), or
+//              'unknown' (Claude Code could not be asked: not added, as its mod might load it)
+//   nested     whether claude-peer adds the files of folders the session reads: only when Claude Code
+//              loaded none of the start files, which shows its mod does not load AGENTS.md in this
+//              session. With no start file nothing shows it, and none is added.
+function judgeAgentsMd({ cwd, homeDir = os.homedir(), loaded }) {
+  const start = agentsMdAtStart(cwd, homeDir);
+  const byOf = (file) => (loaded ? (loaded.has(file) ? 'claude-code' : 'claude-peer') : 'unknown');
+  const files = start.files.map((file) => ({ path: file, by: byOf(file) }));
+  for (const file of loaded ?? []) {
+    if (path.basename(file) === 'AGENTS.md' && !start.files.includes(file)) files.push({ path: file, by: 'claude-code' });
+  }
+  const nested = Boolean(loaded) && !start.claudeMd && start.files.length > 0 && !start.files.some((file) => loaded.has(file));
+  return { claudeMd: start.claudeMd, files, nested };
+}
+
+async function loadedMemoryFiles(contextUsage) {
+  try {
+    const usage = await contextUsage();
+    return new Set((usage?.memoryFiles ?? []).map((m) => realPathOf(m.path)));
+  } catch {
+    return null;
+  }
+}
+
+// The hooks that add the AGENTS.md files. contextUsage asks the query's Claude Code (getContextUsage);
+// onJudgement gets judgeAgentsMd's result each time it is made.
+function agentsMdHooks({ cwd, homeDir, contextUsage, onJudgement }) {
+  let judgement = null;
+  const injected = new Set();
+  const textOf = (files) => {
+    const parts = [];
+    for (const file of files) {
+      const entry = agentsMdEntry(file);
+      if (!entry || injected.has(entry.key)) continue;
+      injected.add(entry.key);
+      parts.push(entry.text);
+    }
+    if (!parts.length) return null;
+    return `Codebase instructions from AGENTS.md are shown below. Be sure to adhere to these instructions.\n\n${parts.join('\n\n')}`;
+  };
+  const judge = async () => {
+    judgement = judgeAgentsMd({ cwd, homeDir, loaded: await loadedMemoryFiles(contextUsage) });
+    if (onJudgement) onJudgement(judgement);
+    return judgement.files.filter((f) => f.by === 'claude-peer').map((f) => f.path);
+  };
+  const output = (hookEventName, text) => (text ? { hookSpecificOutput: { hookEventName, additionalContext: text } } : {});
+  const userPromptSubmit = async (input) => {
+    for (const key of agentsMdInTranscript(input.transcript_path)) injected.add(key);
+    return output('UserPromptSubmit', textOf(await judge()));
+  };
+  // Claude Code runs SessionStart code hooks after a compaction ('compact'), not at a query's start.
+  const sessionStart = async (input) => {
+    if (input.source !== 'compact') return {};
+    injected.clear();
+    return output('SessionStart', textOf(await judge()));
+  };
+  const postToolUse = async (input) => {
+    if (input.tool_name !== 'Read' || !judgement?.nested) return {};
+    return output('PostToolUse', textOf(nestedAgentsMd(cwd, input.tool_input?.file_path ?? '', homeDir)));
+  };
+  return {
+    UserPromptSubmit: [{ hooks: [userPromptSubmit] }],
+    SessionStart: [{ hooks: [sessionStart] }],
+    PostToolUse: [{ hooks: [postToolUse] }],
+  };
 }
 
 // 'default': a tool outside allowedTools asks for permission, and with no canUseTool to answer, the
@@ -343,10 +497,13 @@ function endReason(result) {
 //                    memory folder are read from it (os.homedir() unless given)
 //   context          the convention context (--context / --no-context). false reads no settings file
 //                    or CLAUDE.md (settingSources []), no auto memory, and leaves the git status and git
-//                    instructions out of the system prompt, as 0.2.2 left out its whole context block
+//                    instructions out of the system prompt, as 0.2.2 left out its whole context block.
+//                    With it on in a trusted folder the project's AGENTS.md files Claude Code did not load
+//                    are added (agentsMdHooks)
 // Returns { reason: 'success' | 'error' | 'max_turns' | 'budget', result, isError, subtype,
 //   terminalReason, totalCostUsd, numTurns, usage, sessionId, transcriptPath, errors, permissionDenials,
-//   apiError, thrown, stderr }. transcriptPath is null when the query ended before Claude Code took
+//   apiError, thrown, stderr, agentsMd }. agentsMd is judgeAgentsMd's last result, null when the
+//   AGENTS.md hooks were not set or never ran. transcriptPath is null when the query ended before Claude Code took
 //   the prompt. apiError is the SDK's error kind of the last failed API response
 //   ('authentication_failed' for a key the API refused), null when no response failed.
 // totalCostUsd is the SDK's total_cost_usd: on a resumed or forked session it carries the cost the
@@ -384,6 +541,9 @@ export async function runEngineQuery({
     transcriptPath = file;
     if (onTranscriptPath) onTranscriptPath(file);
   };
+  let agentsMd = null;
+  let running = null;
+  const trusted = settingSources.includes('project');
   const options = {
     cwd,
     env,
@@ -392,13 +552,23 @@ export async function runEngineQuery({
     permissionMode: ENGINE_PERMISSION_MODE,
     settingSources,
     systemPrompt: { type: 'preset', preset: 'claude_code', ...(systemPromptAppend ? { append: systemPromptAppend } : {}) },
-    hooks: {
-      ...pathGuardHooks(createPathGuard({ cwd, homeDir, memoryDir, context })),
-      ...transcriptPathHooks(recordTranscriptPath),
-    },
+    hooks: joinHooks(
+      pathGuardHooks(createPathGuard({ cwd, homeDir, memoryDir, context })),
+      transcriptPathHooks(recordTranscriptPath),
+      context && trusted
+        ? agentsMdHooks({
+            cwd,
+            homeDir,
+            contextUsage: () => running.getContextUsage({ detail: 'summary' }),
+            onJudgement: (judgement) => {
+              agentsMd = judgement;
+            },
+          })
+        : {},
+    ),
     includeHookEvents: true,
     strictMcpConfig: true,
-    settings: engineSettings({ context, memoryDir, trusted: settingSources.includes('project') }),
+    settings: engineSettings({ context, memoryDir, trusted }),
     ...sessionOptions(session),
   };
   if (mcpServers) options.mcpServers = mcpServers;
@@ -421,7 +591,8 @@ export async function runEngineQuery({
   let apiError = null;
   let thrown = null;
   try {
-    for await (const message of query({ prompt, options })) {
+    running = query({ prompt, options });
+    for await (const message of running) {
       if (message.session_id) sessionId = message.session_id;
       if (message.type === 'result') result = message;
       // A refused key comes as an assistant message with error 'authentication_failed' and the text
@@ -448,5 +619,55 @@ export async function runEngineQuery({
     apiError,
     thrown: thrown ? String(thrown.message ?? thrown) : null,
     stderr: stderrLines.join('').trim(),
+    agentsMd,
   };
+}
+
+// What a query in cwd would get of the project's AGENTS.md, for `claude-peer doctor --context`. It
+// starts the query's Claude Code with the query's options but sends no prompt, asks it what it loaded
+// (getContextUsage with detail 'summary', which sends no token-count request) and closes it. Returns { state, claudeMd, files: [{ path, by }] }:
+//   state 'off'        the convention context is off: nothing is added
+//         'untrusted'  the folder is not trusted: nothing is added (files have by 'none')
+//         'checked'    files as judgeAgentsMd gives them; by 'unknown' when Claude Code did not answer
+export async function inspectAgentsMd({ cwd, env, homeDir = os.homedir(), context = true, pathToClaudeCodeExecutable } = {}) {
+  if (!context) return { state: 'off', claudeMd: null, files: [] };
+  const settingSources = settingSourcesFor(cwd, homeDir);
+  if (!settingSources.includes('project')) {
+    return { state: 'untrusted', claudeMd: null, files: agentsMdAtStart(cwd, homeDir).files.map((file) => ({ path: file, by: 'none' })) };
+  }
+  let release;
+  const held = new Promise((resolve) => {
+    release = resolve;
+  });
+  const input = async function* () {
+    await held;
+  };
+  const memoryDir = projectMemoryDir(cwd, homeDir);
+  const options = {
+    cwd,
+    env,
+    tools: [],
+    permissionMode: ENGINE_PERMISSION_MODE,
+    settingSources,
+    strictMcpConfig: true,
+    persistSession: false,
+    settings: engineSettings({ context, memoryDir, trusted: true }),
+  };
+  if (pathToClaudeCodeExecutable) options.pathToClaudeCodeExecutable = pathToClaudeCodeExecutable;
+  const q = query({ prompt: input(), options });
+  const drained = (async () => {
+    try {
+      for await (const message of q) void message;
+    } catch {
+      // the query is closed below
+    }
+  })();
+  try {
+    const loaded = await loadedMemoryFiles(() => q.getContextUsage({ detail: 'summary' }));
+    return { state: 'checked', ...judgeAgentsMd({ cwd, homeDir, loaded }) };
+  } finally {
+    release();
+    q.close();
+    await drained;
+  }
 }
