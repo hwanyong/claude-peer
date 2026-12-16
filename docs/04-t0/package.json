@@ -1,0 +1,15 @@
+{
+  "name": "claude-peer-t0-prototype",
+  "private": true,
+  "description": "T0 prototype for docs/04-improvement-plan.md 7.10: pi-tui main-screen conversation view. Not part of the claude-peer package.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "start": "node prototype.mjs"
+  },
+  "dependencies": {
+    "@earendil-works/pi-tui": "1.10.0"
+  }
+}

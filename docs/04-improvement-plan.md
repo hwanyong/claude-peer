@@ -250,6 +250,62 @@ Agent SDK 의 입력 `priority` 를 2026-12-16 에 실측했다(SDK 0.3.341, hai
 - 한국어 IME: pty 에 문자열을 쓰는 방식은 터미널의 IME 조합 단계를 거치지 않으므로, 조합 표시와 마지막 음절은 사용자가 실제 키보드로 확인한다. 단계마다 확인 항목을 적어 둔다.
 - 일부러 깨 보기: 확인하는 화면 상태가 실패를 보이는지 한 번 깨서 본다(예: hardware cursor 이동을 끄면 조합 글자가 다른 자리에 그려지는지).
 
+### 7.10 T0 결과
+
+2026-12-16 에 쟀다. 시제품은 `docs/04-t0/prototype.mjs` 이고 `docs/04-t0/package.json` 이 `@earendil-works/pi-tui` 를 `1.10.0` 으로 고정한다(claude-peer 루트 `package.json` 과 `files` 밖이다. `npm pack --dry-run` 의 목록 16개 파일에 `docs/04-t0` 가 0건이다). API 는 부르지 않는다. 가짜 스트리밍이 한국어 · 영어 · 이모지 · 결합 문자 · 코드 펜스 · 표가 섞인 마크다운을 조각 12개로 40 ms 마다 흘린다.
+
+재는 방법: python `pty.fork()` 로 시제품을 띄워 출력 바이트를 기록하고, 단계마다 바이트 위치를 적었다. 측정 도구가 Kitty 질의(`CSI ? u`)에 `CSI ? 7 u` 를, DA1(`CSI c`)에 `CSI ? 62;22 c` 를 답한다. 화면은 `@xterm/headless` 6.0.0 으로 재생해 읽었다. 시제품의 `T0_LOG` 는 stdin 원본 chunk(`stdin`) · pi-tui 가 나눈 입력(`input`) · 제출(`submit`) · 키 판정(`key`)을 JSON 줄로 적는다. 측정 도구와 산출물은 저장소 밖(job 임시 폴더)에 두었다. 사용자 화면에는 창이나 탭을 띄우지 않았다.
+
+| 번호 | 잰 것 | 방법 | 값 | 7.8절 기대 |
+|---|---|---|---|---|
+| 1 | main screen 에서 끝난 메시지를 한 번만 쓰는가 | 80x24, `T0_FLOOD=2000` 으로 메시지 2,000개를 더한 뒤 한 글자 · 스트리밍 · 폭 변경 | 첫 렌더 253,922 B. 한 글자 프레임 130 · 131 · 130 B. 스트리밍 응답 1개 14프레임 16,266 B(프레임 평균 1,162 B). 폭 변경 전까지 출력 바이트에 `메시지 1000:` 이 1번, 스트리밍 구간에 `메시지 1999:` 가 0번 나온다. 렌더 시간(모의 터미널, 같은 프로세스) 중앙값 0.086 ms(메시지 2,000개) · 0.217 ms(10,000개) | 맞다. 단 터미널 크기가 바뀌면 다시 쓴다(아래 「다른 점」 1) |
+| 2 | DEC 2026 BSU · ESU 짝, DECRQM | 출력 바이트에서 `CSI ? 2026 h` · `CSI ? 2026 l` · `CSI ? 2026 $ p` 를 셌다 | 메시지 2,000개 실행에서 BSU 19 · ESU 19, 구간마다 짝이 맞다. DECRQM 0건. `dist/` 에 `$p` 질의가 없다. hardware cursor 이동은 ESU 뒤에 쓴다(`tui-main-screen.js:640`) | DEC 2026 은 맞다. DECRQM 은 7.3절 규칙과 다르다(「다른 점」 2) |
+| 3 | 차등 렌더링 | 한 글자 입력의 `CSI 2 K` 수. 80x8 과 80x12 에서 스트리밍 | 한 글자에 1줄. 80x12 는 스트리밍 14프레임 15,523 B 로 전체 다시 그리기가 없다. 80x8 은 표의 열 폭이 바뀌어 화면 위의 줄이 바뀌고, 전체 다시 그리기 1번(`CSI 2 J` · `CSI 3 J` 뒤 메시지 2,000개를 다시 출력, 270,074 B) | 맞다(7.3절이 적은 동작) |
+| 4 | East Asian Width 로 접기 | 30x40 · 80x24 에서 입력과 스트리밍 뒤 xterm 버퍼의 soft wrap 줄(`isWrapped`) 수. Unicode 6 과 Unicode 11(`@xterm/addon-unicode11`) 두 가지 | 0줄. 30칸에서 표는 셀 안에서 접히고, 코드 줄의 마지막 한글은 다음 줄로 넘어간다. 깬 판(30칸에 31칸 줄 `가`x15 + `x`)은 1줄 | 맞다 |
+| 5 | hardware cursor 가 caret 자리에 있는가 | 60x12 에서 `가나다라` 입력, ← 두 번, 스트리밍 뒤 `한` 입력. xterm 의 cursorX · cursorY | x=8 → x=4 → x=2(y=9, 입력 줄). 깬 판 `T0_BREAK_CURSOR=1`(`positionHardwareCursor` 를 커서 숨김만 하게 바꿈)은 세 자리 모두 x=60 | 맞다. 커서는 기본으로 숨긴 채 옮긴다(`showHardwareCursor` 기본 `false`, `tui.js:253`) |
+| 6 | bracketed paste | `CSI 200 ~ 첫 줄\r둘째 줄\r셋째 줄 CSI 201 ~` 를 쓰고 Enter. 12줄 붙여넣기. 깬 판은 표시 없이 같은 글자 | 편집기에 3줄로 들어가고 Enter 에 `submit` 1번(`"첫 줄\n둘째 줄\n셋째 줄"`). 12줄은 `[paste #1 +12 lines]` 로 접혀 보이고 제출 값은 12줄 전부. 깬 판은 `submit` 3번(`첫 줄` · `둘째 줄` · `셋째 줄`). 판정은 표시 문자열로만 한다(`stdin-buffer.js` 290 ~ 335). 타이머는 끝나지 않은 escape sequence 에만 쓴다(`stdin-buffer.js:354`) | 맞다 |
+| 7 | Kitty keyboard protocol flag 4, 한글 입력 모드의 Ctrl+C | 시작 출력의 `CSI > 7 u`. `한글` 입력 뒤 `CSI 12618::99;5 u`(ㅊ, base layout `c`, Ctrl) 재생. 깬 판은 base layout 없는 `CSI 12618;5 u` | flags 7(1 · 2 · 4)을 켠다(`terminal.js:13`). base layout 이 있으면 `key ctrl+c` 로 판정해 입력을 비운다. 깬 판은 판정하지 않고 `한글` 이 남는다. Kitty 응답이 없으면 modifyOtherKeys(`CSI > 4;2 m`)를 켜고 `\x03` 을 Ctrl+C 로 판정한다 | 맞다. 단 input listener 가 key release 도 받는다(「다른 점」 3) |
+| 8 | 확정 글자와 `\r` 이 한 chunk | `가나다\r` 를 write 1번. `x가나다라마\rx` 도 1번 | stdin chunk 1개 → `submit "가나다"`. 두 번째는 `submit "x가나다라마"` 뒤 편집기에 `x` 가 남는다 | 맞다 |
+| 9 | 의존성 | `npm install` · `npm ls --all` · `du -sk` · `npm view` · `file` · `codesign -dv` | 패키지 4개: pi-tui 1.10.0 · `marked` 18.0.11 · `marked-cjk-friendly` 0.1.2 · `get-east-asian-width` 1.6.0, 모두 MIT, install script 0개. `node_modules` 3,544 KB(unpacked: pi-tui 2,549,181 B · marked 479,846 B · marked-cjk-friendly 23,700 B · get-east-asian-width 14,592 B). Node 하한 pi-tui ≥22.19.0 · marked ≥20 · 나머지 ≥18 | 맞다 |
+
+native prebuild(pi-tui 패키지 안에 들어 있고 빌드하지 않는다):
+
+| 파일 | 크기 | 쓰는 곳 |
+|---|---|---|
+| `native/darwin/prebuilds/darwin-arm64/darwin-platform.node` | 52,024 B | 클립보드 읽기(`getNativeClipboard`), Apple Terminal 의 Shift+Enter 판정(`terminal.js:305`). ad-hoc linker-signed Mach-O |
+| `native/darwin/prebuilds/darwin-x64/darwin-platform.node` | 22,784 B | 같다 |
+| `native/linux/prebuilds/linux-arm64/linux-platform-x11.node` | 67,240 B | X11 클립보드. `DISPLAY` 가 있을 때만 읽는다 |
+| `native/linux/prebuilds/linux-x64/linux-platform-x11.node` | 18,008 B | 같다 |
+| `native/win32/prebuilds/win32-arm64/win32-platform.node` | 9,216 B | 클립보드, 콘솔 VT 입력(`terminal.js:330`) |
+| `native/win32/prebuilds/win32-x64/win32-platform.node` | 8,704 B | 같다 |
+
+#### 다른 점
+
+1. **터미널 크기가 바뀌면 scrollback 을 지우고 대화 전체를 다시 출력한다.** 폭이 바뀌면 언제나, 높이가 바뀌면 Termux 가 아닐 때(`TERMUX_VERSION` 이 없을 때) `CSI 2 J` · `CSI H` · `CSI 3 J` 를 쓰고 모든 줄을 다시 쓴다(`tui-main-screen.js` 의 `fullRender(true)`). 메시지 2,000개에서 폭 80 → 100 이 297,606 B, 높이 12 → 20 이 257,036 B 다. 시제품을 띄우기 전에 셸이 출력한 60줄(`SHELL-HISTORY-1` ~ `60`)이 폭 변경 뒤 xterm 버퍼에서 0줄이 되었다. 7.2절은 「끝난 메시지는 터미널 scrollback 에 한 번만 쓴다」 「터미널의 검색 · 복사 · scrollback 을 그대로 쓴다」를 기대했다. 평소에는 맞고, 크기 변경과 화면 위 줄의 변경(7.3절)에서는 맞지 않는다. 끄는 옵션은 1.10.0 에 없다. 실제 터미널 앱이 `CSI 3 J` 를 따르는지는 사용자 확인 목록 5번이 본다.
+2. **DECRQM 으로 2026 지원을 묻지 않는다.** BSU · ESU 를 늘 쓴다. 7.3절은 「지원 여부는 DECRQM `CSI ? 2026 $ p` 로 묻는다」였다. 지원하지 않는 터미널은 모르는 DEC private mode 를 무시하므로 화면 결과는 같다.
+3. **input listener(`tui.addInputListener`)는 Kitty key release 를 받는다.** flag 2 를 켜므로 터미널이 release(`CSI 12618::99;5:3 u`)를 보내고, `matchesKey(data, 'ctrl+c')` 가 release 에도 참이다. 거르지 않은 판에서 Ctrl+C 를 한 번 누르고 뗀 것이 두 번으로 세어져, 빈 입력에서 한 번에 종료했다. 포커스된 컴포넌트에는 TUI 가 거른다(`tui.js:869`). 시제품은 listener 첫 줄에서 `isKeyRelease(data)` 를 거른다. 거른 판에서는 release 뒤에도 종료하지 않았다. 이것은 pi-tui 를 쓰는 쪽의 규칙이고 7.8절의 기대와는 어긋나지 않는다. P3 의 키 처리(7.5절)는 이 규칙을 따른다.
+
+#### 사용자 확인 목록
+
+pty 에 문자열을 쓰는 측정은 터미널의 IME 조합 단계를 거치지 않으므로 아래는 실제 키보드로 본다. `~/LOCAL` 은 SMB 공유라 `node_modules` 를 거기 만들지 않고 로컬 임시 폴더에 복사해 설치한다. 이 절이 main 에 합쳐진 뒤 실행하는 명령이다.
+
+```sh
+D="$TMPDIR/claude-peer-t0" && rm -rf "$D" && mkdir -p "$D" && cp ~/LOCAL/01-01_Projects/claude-peer/docs/04-t0/{package.json,package-lock.json,prototype.mjs} "$D"/ && cd "$D" && npm ci --no-audit --no-fund && T0_LOG="$D/t0.log" node prototype.mjs
+```
+
+깬 판은 마지막의 `node prototype.mjs` 앞에 `T0_BREAK_CURSOR=1` 을 붙인다. 종료는 빈 입력에서 Ctrl+C 두 번 또는 `/quit` 이다. `$D/t0.log` 에 입력 · 제출 · 키 판정이 남으므로 결과와 함께 이 파일을 보내 주면 대조한다.
+
+| 번호 | 할 일 | 통과 |
+|---|---|---|
+| 1 | 한글 입력 모드에서 `한글` 을 천천히 친다 | 조합 중인 글자가 입력 줄의 caret 자리(앞 글자 바로 뒤)에 그려진다. 깬 판에서는 다른 자리(줄 끝 · 다른 줄)에 그려진다 |
+| 2 | `가나다` 를 치고 조합을 끝내지 않은 채 바로 Enter | 대화에 `나: 가나다` 가 더해진다. 로그의 `submit` 값이 `가나다` 다 |
+| 3 | 한글 입력 모드에서 글자를 친 뒤 Ctrl+C, 빈 입력에서 Ctrl+C 한 번, 다시 한 번 | 첫 번째는 입력이 비워지고 `ㅊ` 이 입력되지 않는다. 빈 입력의 첫 번째는 「한 번 더 누르면 종료」를 보이고 종료하지 않는다. 두 번째에 종료한다 |
+| 4 | 3줄을 복사해 붙여넣는다. 12줄 이상도 붙여넣는다 | 3줄은 편집기에 3줄로 들어가고 보내지지 않는다. 12줄 이상은 `[paste #1 +N lines]` 로 보인다. Enter 에 한 번 보내진다 |
+| 5 | 시제품을 띄우기 전에 셸에서 `seq 1 50` 을 실행하고, 띄운 뒤 `/flood 200` 을 보내고 창 폭을 바꾼다 | 기록용 항목이다. 폭을 바꾼 뒤 scrollback 을 올려 `1` ~ `50` 이 남는지 적는다(「다른 점」 1 이 터미널 앱에서도 일어나는지) |
+| 6 | `/stream` 을 보내고 스트리밍 중에 글자를 친 뒤 Enter, 다시 친 뒤 Tab | Enter 는 `[steer]`, Tab 은 `[queue]` 로 대화에 더해진다. 응답이 끝나면 `queue → 보냄` 이 이어진다 |
+
+시제품의 Enter · Tab 은 라벨만 붙이고 엔진에 연결하지 않는다(P3).
+
 ## 8. 단계
 
 | 단계 | 하는 일 | 확인 | 일부러 깨 볼 자리 |
