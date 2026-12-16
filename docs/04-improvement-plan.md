@@ -47,6 +47,15 @@
 | card | 세션 소켓이 없어 attach 할 수 없다. 코멘트는 턴 사이의 `--between-turns` 로만 받는다. `exitReason` 은 `finished` · `idle_timeout` · `budget` · `turns` · `stopped` · `error` 6가지 | `src/card.mjs` |
 | Bash 도구 env | 비대화형 변수(`GIT_TERMINAL_PROMPT` · `PAGER` 등)가 0개다. API 키는 scrub 으로 빠진다 | `git grep` |
 | 옛 TUI | `node:readline` 과 ANSI 문자열. alternate screen(`?1049`)을 쓰고, 그릴 때마다 항목 전체를 다시 줄바꿈해 화면 전체를 쓴다(`renderTuiFrame`). 폭을 `String.length` 로 재서(`src/tui.mjs:20` `fit`) 2칸을 차지하는 한글 한 글자를 1칸으로 센다. 세션 소켓 RPC 4개 · 이벤트 8종 | 코드를 읽었다 |
+| SDK 0.3.349 변경 | 실행 파일 2.1.349. E1 · E3 이 쓸 `streamInput` · `interrupt()` · `priority` · `setModel()` · `getContextUsage()` · `canUseTool` 의 시그니처는 같다. 동작 변경 네 가지: prompt 스트림 · `streamInput()` 에 control 메시지를 넣으면 `TypeError` 로 query 가 끝난다(0.3.346). 턴 시작과 겹친 `setModel()` 이 한 턴 동안 무시되던 것을 고쳤다(0.3.345). 인라인 `settings` 를 주고 `pathToClaudeCodeExecutable` 을 주면서 `settingsDelivery` 를 비우면 프로세스마다 `DeprecationWarning` 이 1번 나간다(0.3.345, 기본값은 뒤 판에서 `'initialize'` 로 바뀐다). `$` 등이 든 Bash 명령을 `canUseTool` 로 보내는 breaking change(0.3.347)는 `allowedTools` 에 `Bash` 가 있으면 걸리지 않았다(`echo "home=$HOME" \| wc -c` 가 0.3.341 · 0.3.349 모두 실행됐다) | 두 판의 `sdk.d.ts` diff(519줄), GitHub `anthropics/claude-agent-sdk-typescript` 의 `CHANGELOG.md` 0.3.342 ~ 0.3.349(0.3.342 ~ 0.3.344 는 「parity」 한 줄뿐), `claude --version` |
+| `priority` 를 0.3.349 로 | `next` steer, `later` queue, `now` replace. 0.3.341 과 같다(값마다 1번, `later` · `now` 는 1번 더) | `node docs/04-steer-probe.mjs <0.3.349 설치 폴더> next`(`later` · `now`) |
+| `Options.env` 의 비대화형 변수 12개(6절 E2) | `buildEngineEnv` 의 `extra` 로 넣고 `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` 에서 Bash 자식에 10개가 보였다. `GIT_ASKPASS` · `SSH_ASKPASS` 는 값이 `''` 이든 `/usr/bin/false` 이든 보이지 않았다(scrub 을 끄면 `''` 로 보였다). `GIT_EDITOR` 는 넣지 않아도 `true` 이고 `false` 를 넣어도 `true` 였다(Claude Code 가 덮는다). 넣지 않은 판에서는 `GIT_EDITOR` 를 뺀 11개가 없었다 | Bash 에서 이름마다 `env \| grep -q "^$n="`, 이름만 출력. SDK 0.3.341 · 0.3.349 |
+| Bash 시간 제한 | 기본 120,000 ms. 넘으면 명령을 멈추지 않고 백그라운드로 옮기고, 모델은 「Command did not complete within its 120s timeout and was moved to the background (ID: …). Output is being written to: … If it is still running after 30m in the background, it will be stopped」를 받는다. `BASH_DEFAULT_TIMEOUT_MS=5000` 이면 5초에 옮겼다. 모델이 `timeout` 600000 을 주면 `BASH_MAX_TIMEOUT_MS=8000` 만으로는 줄지 않았고(30초 명령이 끝까지 돌았다) `BASH_DEFAULT_TIMEOUT_MS=3000` 과 함께 주면 8초에 옮겼다. 문자열 prompt 의 query 도 옮긴 명령이 끝나면 result 를 하나 더 내고 그때 끝났다(124초 · 202초에 result 2개). `runEngineQuery` 는 마지막 result 를 돌려주므로 앞의 답이 뒤의 알림 턴 답으로 바뀐다 | Bash `python3 -c "import time; time.sleep(200)"`, 0.3.341 · 0.3.349 같음 |
+| Bash 출력 한도 | 기본 30,000자. `seq 1 6200`(29,893 B)은 그대로, `seq 1 6300`(30,393 B)은 `<persisted-output>` 「Output too large (29.7KB). Full output saved to: <CLAUDE_CONFIG_DIR>/projects/<cwd>/<세션 id>/tool-results/<id>.txt」와 「Preview (first 2KB)」(tool_result 약 2,340자)가 됐다. `BASH_MAX_OUTPUT_LENGTH=2000` 이면 `seq 1 5000`(23.3KB)도 같은 형식이 됐다 | `seq 1 N`, 0.3.341 · 0.3.349 같음 |
+| 자격 증명 없는 원격의 git | 변수를 넣지 않은 지금 엔진에서도 기다리지 않았다. 닫힌 포트 원격(`http://127.0.0.1:9/repo.git`)의 `git push` 는 「Failed to connect」, 401 을 내는 로컬 http 원격의 `git fetch` · `git push` 는 「fatal: could not read Username for 'http://127.0.0.1:18471': Device not configured」로 50 ms 안에 끝났다. 12개를 넣은 판은 문구가 「terminal prompts disabled」로 바뀌고 시간은 같았다. 메시지 없는 `git commit` 은 두 판 모두 「Aborting commit due to empty commit message.」(편집기를 열지 않음). Bash 명령에는 제어 터미널이 없고(`tty` 가 「not a tty」) stdin 이 EOF 다(`cat` 이 바로 끝남, `read` 종료 코드 1, `python3 -c "print(input())"` 는 `EOFError`). 측정 스크립트를 `script -q /dev/null` 의 pty 에서 띄워도 같았다 | 임시 bare 저장소, 401 을 내는 node http 서버, SDK 0.3.341 |
+| SDK `sandbox`(macOS) | `{ enabled: true }` 만으로 추가 권한 · 설치 없이 켜졌다. 작업 폴더 쓰기는 됐고, 밖(임시 폴더 · 임시 HOME)은 「(eval):1: operation not permitted: <경로>」(종료 코드 1), `curl https://example.com` 은 「curl: (56) CONNECT tunnel failed, response 403」과 `<sandbox_violations> deny network-outbound example.com:443 (user denied)` 를 받았다. Bash 호출 하나(curl 제외)가 14 ~ 34 ms 에서 124 ~ 172 ms 로 늘었다. `autoAllowBashIfSandboxed` · `failIfUnavailable` 을 더해도 결과가 같았다 | 끈 판(`enabled: false`)은 세 곳 모두 쓰고 curl 200. 0.3.341 · 0.3.349 같음 |
+| 오래 사는 `query()` | prompt 가 `AsyncIterable` 인 query 의 `claude` 자식 RSS: 첫 턴 직후 182 MB, idle 1분 148 MB, idle 5분 153 MB. 5분 idle 뒤 같은 query 의 다음 턴 첫 바이트 655 ms. 입력을 닫으면 자식 프로세스가 없어졌다. 같은 세션 `resume` 3번의 첫 바이트 957 · 971 · 868 ms, 새 세션 2번 850 · 1,134 ms | `ps -axo pid,ppid,rss` 로 자손 RSS 합, 첫 바이트는 `includePartialMessages` 의 첫 `content_block_delta` 까지. SDK 0.3.341 |
+| `canUseTool`(6절 E3) | `tools` `[Read, Write, Bash]` · `allowedTools` `[Read]` · `permissionMode: 'default'` · scrub 켬에서 Write 호출마다 불렸다. `suggestions` 는 `[{"type":"setMode","mode":"acceptEdits","destination":"session"}]` 하나였다(도구 하나의 허용 규칙이 아니라 세션 전체의 모드 변경이다). `deny` 의 `message` 가 tool_result(`is_error: true`) 문구 그대로 모델에 갔고 result 의 `permission_denials` 에 들어갔다. callback 이 없으면 「Claude requested permissions to write to <경로>, but you haven't granted it yet.」. `allowedTools` 의 이름(Read)마다 SDK 가 `[CLAUDE_SDK_CAN_USE_TOOL_SHADOWED]` 경고를 stderr 에 냈다 | `deny` · `allow` · callback 없음 세 판, 0.3.341. `deny` 는 0.3.349 도 같음 |
 
 첫 요청의 입력 토큰(`input_tokens` + `cache_creation_input_tokens` + `cache_read_input_tokens`, haiku, 「OK」 한 번, `claude-peer ask --json`):
 
@@ -57,6 +66,8 @@
 | `--context`(`~/.claude` 의 CLAUDE.md · rules · skills, 쓰기 도구 포함) | 39,909 |
 
 쓰기 도구 3개가 1,777 토큰, 규약 문맥이 32,688 토큰이다. 시작 비용의 대부분은 도구 목록이 아니라 규약 문맥이다.
+
+위 표의 「SDK 0.3.349 변경」부터 「`canUseTool`」까지 아홉 줄은 2026-12-16 카드 k71 이 쟀다. 조건: SDK 0.3.341(실행 파일 2.1.341)과 0.3.349(2.1.349)를 job 임시 폴더에 설치, 모델 `claude-haiku-5-5`, 임시 `HOME` · `CLAUDE_CONFIG_DIR`, env 는 `src/engine.mjs` 의 `buildEngineEnv`(scrub 켬), `settingSources: []`. 측정 스크립트는 저장소 밖에 두었다(`docs/04-steer-probe.mjs` 만 저장소에 있다). 측정 실행의 `total_cost_usd` 합은 약 $0.04 다.
 
 ## 4. Gemini 조사 대조
 
@@ -89,13 +100,13 @@
 | 상주 모드 | `app-server` stdio · unix · ws JSON-RPC | `--mode rpc`(stdin JSONL) | `serve`(HTTP + SSE) · `acp` | `--acp` | `serve`(peer-bridge) · 세션 소켓 |
 | 실행 중 입력 | `turn/steer{expectedTurnId}` | `steer` · `follow_up` | `delivery: "steer"` · `"queue"` | 앞 프롬프트를 abort 하고 교체 | 없다. serve 는 차례대로 |
 | 헤드리스 승인 요청 | 거부, 종료 코드 1 | 승인 기능이 없다 | 거부하고 사유 문구를 모델에 돌려줌 | `ask_user` 를 deny 로 | `tools` 목록으로 미리 제한 |
-| 셸 시간 제한 | 10,000ms(종료 코드 124) | 없다 | 2분 뒤 백그라운드 | 무출력 300초 | 엔진 기본값(`BASH_DEFAULT_TIMEOUT_MS`, 값은 P0 에서 확인) |
-| 셸 출력 한도 | `truncation_policy` | 2,000줄 · 50KB, 전문은 임시 파일 | 2,000줄 · 50 KiB | 40,000자, 전문은 파일 | 엔진 기본값(`BASH_MAX_OUTPUT_LENGTH`, P0) |
-| 비대화형 셸 env | 고정 10개 | 없다 | 없다 | 13개 + git config | 0개 |
+| 셸 시간 제한 | 10,000ms(종료 코드 124) | 없다 | 2분 뒤 백그라운드 | 무출력 300초 | 120,000 ms 뒤 백그라운드로 옮기고 30분 뒤 멈춤. `BASH_DEFAULT_TIMEOUT_MS` 를 따른다(3절) |
+| 셸 출력 한도 | `truncation_policy` | 2,000줄 · 50KB, 전문은 임시 파일 | 2,000줄 · 50 KiB | 40,000자, 전문은 파일 | 30,000자. 넘으면 전문은 파일, 모델에는 앞 2KB(3절). `BASH_MAX_OUTPUT_LENGTH` 를 따른다 |
+| 비대화형 셸 env | 고정 10개 | 없다 | 없다 | 13개 + git config | 0개. `GIT_EDITOR=true` 는 Claude Code 가 넣는다. Bash 명령에 tty 가 없고 stdin 이 EOF 다(3절) |
 | 세션 ID 지정 · fork | `exec fork <id>` | `--session-id` · `--fork` | `-s` · fork API | `--session-id` | card 가 `sessionId` 로 지정, `--resume` 이 fork |
 | TUI 렌더링 | ratatui, `tui.alternate_screen = auto`, inline 이면 끝난 항목을 scrollback 에 쓴다 | pi-tui, main screen · alternate screen 두 방식 | OpenTUI, alternate screen | Ink fork, 기본 inline | readline, alternate screen, 매번 전체 |
 
-Agent SDK 의 입력 `priority` 를 2026-12-16 에 실측했다(SDK 0.3.341, haiku, 값마다 2번, 두 번 모두 같은 결과). 첫 `Read` 도구 호출을 받은 순간 「최종 답 끝에 STEERED 를 붙여라」를 입력 스트림에 넣었다. 스크립트는 `docs/04-steer-probe.mjs` 이고, 마지막 줄에 `verdict: steer|queue|replace|unknown` 을 낸다.
+Agent SDK 의 입력 `priority` 를 2026-12-16 에 실측했다(SDK 0.3.341, haiku, 값마다 2번, 두 번 모두 같은 결과). 0.3.349 에서 값마다 다시 재 같은 결과를 얻었다(3절). 첫 `Read` 도구 호출을 받은 순간 「최종 답 끝에 STEERED 를 붙여라」를 입력 스트림에 넣었다. 스크립트는 `docs/04-steer-probe.mjs` 이고, 마지막 줄에 `verdict: steer|queue|replace|unknown` 을 낸다.
 
 | `priority` | 결과 | 다른 도구의 같은 기능 |
 |---|---|---|
@@ -116,6 +127,7 @@ Agent SDK 의 입력 `priority` 를 2026-12-16 에 실측했다(SDK 0.3.341, hai
 - 문제: Bash 도구가 git 자격 증명 · ssh 암호 · 페이저 · 편집기를 기다리면 턴이 시간 제한까지 멈춘다. `buildEngineEnv`(`src/engine.mjs:268`)는 그런 변수를 하나도 넣지 않는다.
 - 해결: `buildEngineEnv` 에 Gemini CLI · Crush · Codex 가 쓰는 값을 넣는다: `GIT_TERMINAL_PROMPT=0` · `GIT_ASKPASS=` · `SSH_ASKPASS=` · `GH_PROMPT_DISABLED=1` · `GCM_INTERACTIVE=never` · `PAGER=cat` · `GIT_PAGER=cat` · `GH_PAGER=cat` · `GIT_EDITOR=false` · `EDITOR=false` · `VISUAL=false` · `DEBIAN_FRONTEND=noninteractive`. 시간 제한은 엔진의 `BASH_DEFAULT_TIMEOUT_MS` · `BASH_MAX_TIMEOUT_MS` 로 정한다(이름이 실행 파일에 있는 것만 확인했다. 동작은 P0).
 - 결과: 대화형 프롬프트를 기다리는 명령이 바로 실패해 모델에 오류로 돌아간다.
+- P0 측정(3절 「자격 증명 없는 원격의 git」 · 「`Options.env` 의 비대화형 변수 12개」)은 위 문제 문장과 맞지 않는다: 변수가 없는 지금 엔진에서도 git 이 50 ms 안에 실패했고, 12개 중 `GIT_ASKPASS` · `SSH_ASKPASS` · `GIT_EDITOR` 는 넣어도 Bash 자식의 값이 바뀌지 않았다. E2 를 그대로 할지는 카드 k71 의 질문으로 올렸다.
 
 ### E3 묻기 권한 모드와 거부 사유
 
@@ -152,10 +164,10 @@ Agent SDK 의 입력 `priority` 를 2026-12-16 에 실측했다(SDK 0.3.341, hai
 | 후보 | 출처 | 이유 |
 |---|---|---|
 | 역할별 최소 도구 프로파일(`--profile reviewer\|coder`) | Gemini 개선안 1 | 쓰기 도구 3개가 1,777 토큰이고 규약 문맥이 32,688 토큰이다(3절). 줄일 곳은 도구 목록이 아니라 `--context` 다 |
-| 도구 출력 잘라내기 hook 과 전문 파일 | Gemini 개선안 5 | 엔진에 `BASH_MAX_OUTPUT_LENGTH` 가 있다. P0 에서 엔진의 동작을 잰 뒤에, 모자라면 다시 정한다 |
+| 도구 출력 잘라내기 hook 과 전문 파일 | Gemini 개선안 5 | 엔진이 이미 한다. 30,000자를 넘는 Bash 출력은 전문을 파일에 쓰고 모델에 앞 2KB 와 파일 경로를 준다(3절) |
 | `claude-peer rpc`(세션 RPC 를 stdio 로) | Pi `--mode rpc`, Codex app-server | 쓸 프로그램이 없다. peer-bridge 는 claude-peer 를 띄우지 않고 claude-peer 가 등록한다 |
 | ACP(Agent Client Protocol) | Gemini CLI · Goose · OpenCode · Cline | 쓸 편집기 연동 요청이 없다 |
-| OS 샌드박스 | Gemini 개선안 3, Codex Seatbelt | SDK `sandbox` 옵션이 있다. 칸반 카드 k60 으로 따로 둔다. P0 에서 macOS 동작만 잰다 |
+| OS 샌드박스 | Gemini 개선안 3, Codex Seatbelt | SDK `sandbox` 옵션이 있다. 칸반 카드 k60 으로 따로 둔다. macOS 에서 `{ enabled: true }` 만으로 작업 폴더 밖 쓰기와 네트워크가 막혔다(3절) |
 
 ## 7. 새 TUI
 
@@ -252,8 +264,8 @@ Agent SDK 의 입력 `priority` 를 2026-12-16 에 실측했다(SDK 0.3.341, hai
 
 | 위험 | 크기 | 대응 |
 |---|---|---|
-| 오래 사는 `query()` 의 메모리 | query 하나에 `claude` 자식 176 ~ 187 MB(`docs/03-agent-sdk-migration.md` 2절) | idle 시간 뒤 닫고 다음 입력에 `resume` 한다. serve 의 동시 thread 수에 상한을 둔다 |
-| `priority` 의 뜻이 SDK 판마다 바뀔 수 있다 | 2026-12-16 에 값마다 2번 쟀다 | SDK 판을 정확히 고정하고, 올릴 때 `docs/04-steer-probe.mjs` 를 다시 돌린다 |
+| 오래 사는 `query()` 의 메모리 | query 하나에 `claude` 자식 176 ~ 187 MB(`docs/03-agent-sdk-migration.md` 2절). idle 1분 148 MB · 5분 153 MB 로 늘지 않았다. 닫은 뒤 `resume` 의 첫 바이트 868 ~ 971 ms 로 새 세션(850 ~ 1,134 ms)과 차이가 없었다(3절) | idle 시간 뒤 닫고 다음 입력에 `resume` 한다. serve 의 동시 thread 수에 상한을 둔다 |
+| `priority` 의 뜻이 SDK 판마다 바뀔 수 있다 | 2026-12-16 에 0.3.341 로 값마다 2번, 0.3.349 로 값마다 1 ~ 2번 쟀고 결과가 같았다 | SDK 판을 정확히 고정하고, 올릴 때 `docs/04-steer-probe.mjs` 를 다시 돌린다 |
 | pi-tui breaking change | 1.0.0 뒤 3번 | 정확한 판 고정. 올릴 때 7.9절 확인을 다시 한다 |
 | uk 계약 | `card` 인자 · `cards --json` · 종료 코드 | 필드를 더하기만 한다. 종료 코드를 바꾸면 uk 쪽 문서도 함께 고친다(uhd-kanban 승인 필요) |
 | Node 하한 | pi-tui 가 ≥22.19.0 | `engines` 를 올린다. 이 Mac 은 v26.10.0 |
