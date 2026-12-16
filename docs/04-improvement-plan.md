@@ -1,0 +1,268 @@
+# claude-peer 개선 계획: 헤드리스 · Agent SDK · 새 TUI
+
+작성 · 결정 2026-12-16. 기준은 claude-peer 0.3.0(main `c66a553`), `@anthropic-ai/claude-agent-sdk` 0.3.341, 그 SDK 가 가져오는 Claude Code 엔진 2.1.341 이다. 이 문서는 계획이고, 코드는 아직 바꾸지 않았다. 결정은 10절에 있다.
+
+사용자 지시(2026-12-16): Claude API 전용 워커 역할을 유지하면서 헤드리스 모드 · Agent SDK 사용 · TUI 의 완성도를 높인다. Cline 같은 오픈소스 CLI 코딩 에이전트를 벤치마킹해 개선안을 낸다. TUI 는 지금 것을 고치지 않고 처음부터 다시 만든다.
+
+## 1. 요약
+
+| 묶음 | 항목 | 벤치마킹 근거 |
+|---|---|---|
+| 엔진 | E1 세션마다 오래 사는 `query()` 와 입력 전달 세 가지(steer · queue · 중단 후 교체) | Pi `steer` · `follow_up`, Codex `turn/steer`, OpenCode `delivery` |
+| 엔진 | E2 Bash 도구의 비대화형 env | Gemini CLI · Crush · Codex 의 셸 env |
+| 엔진 | E3 묻기 권한 모드와 거부 사유 반환(`canUseTool`) | OpenCode `PERMISSION_REJECTED_FEEDBACK`, Cline TTY 거부, Codex 승인 목록 |
+| 헤드리스 | H1 이벤트 스키마를 모듈 하나에 정의, `ask --output-format stream-json` | Codex `exec --json`, Gemini `-o stream-json`, Pi `--mode json` |
+| 헤드리스 | H2 종료 이유 · 종료 코드 표 | Cline `finishReason`, Gemini 종료 코드, Pi `agent_settled` |
+| 헤드리스 | H3 card 세션에 세션 소켓(attach · steer) | Claude Code agent view, OpenCode · Crush 서버 |
+| 헤드리스 | H4 usage 에 캐시 적중률 · 컨텍스트 사용량 | Pi `get_session_stats`, Codex `thread/tokenUsage/updated` |
+| TUI | T1 ~ T4 새 TUI(7절) | Codex · Claude Code · Pi · Gemini CLI |
+
+진짜 작업이 아닌 것:
+
+| 항목 | 처리 |
+|---|---|
+| Gemini 조사의 틀린 주장 | 4절에서 정정했다 |
+| 조사용 소스 clone 9개(`du -sh` 합 약 1.8 GB) | job 임시 폴더에 있다. 이 계획이 확정되면 지운다 |
+| 옛 TUI(`src/tui.mjs` 325줄 · `test/tui-session.test.mjs` 466줄) | T4 에서 지운다 |
+
+## 2. 유지할 역할
+
+| 역할 | 지금 구현 | 바꾸지 않는 것 |
+|---|---|---|
+| peer-bridge 워커 | `serve` 가 peer-bridge 브로커 UDS 에 `custom:<name>` 으로 등록한다. 기본 읽기 전용, `--accept-from` 의 발신자만 쓰기 도구를 받는다 | 등록 방식, 읽기 전용 기본값 |
+| uk 카드 실행기 | uk 의 `lib/executors/claude-peer.mjs` 가 `card` 로 띄우고 `cards --json --all` 로 상태를 읽고 `stop` 으로 멈춘다 | 인자 · 종료 코드 · `cards --json` 필드(필드는 더하기만 한다) |
+| 세션마다 모델 · effort | `--model` · `--effort`, TUI 설정 | - |
+| 이어 가기 | `card --resume <id>` 가 `resume` + `forkSession: true` + 새 `sessionId` 로 부른다(`src/card.mjs:686`) | uk recover 계약 |
+| 격리 | `CLAUDE_CONFIG_DIR` 은 `~/.claude-peer/claude-config`, API 키는 자식 env 의 `ANTHROPIC_API_KEY` 로만, `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`, `PARENT_SESSION_ENV` 20개 제거, 경로 검사 hook | 전부 |
+
+## 3. 지금 상태(2026-12-16 실측)
+
+| 항목 | 값 | 확인 방법 |
+|---|---|---|
+| 패키지 | 파일 16개, 압축 90.7 kB, 풀면 295.3 kB, `dependencies` 2개 | `npm pack --dry-run` |
+| SDK 사용 | task 하나가 문자열 prompt 의 `query()` 한 번이다. `Query` 의 `streamInput` · `interrupt()` · `setModel()` · `getContextUsage()` · `rewindFiles()` 와 옵션 `canUseTool` · `sandbox` · `outputFormat` · `enableFileCheckpointing` 을 쓰지 않는다 | `src/engine.mjs` · `sdk.d.ts` 를 읽었다 |
+| SDK 판 | 설치 0.3.341, npm 최신 0.3.349 | `npm view @anthropic-ai/claude-agent-sdk version` |
+| 헤드리스 출력 | `ask --json` 은 끝난 뒤 JSON 객체 하나(`text` · `isError` · `usage` · `costUsd` · `sessionId` · `transcriptPath` 등)를 낸다. 진행 이벤트 출력과 stdin 입력 스트림이 없다 | `bin/claude-peer.mjs` `runAsk` |
+| serve 의 메시지 처리 | 모든 peer 메시지를 `_workQueue` 하나로 차례대로 처리한다(`src/bridge.mjs:505`). 작업 중에 온 메시지는 thread 가 달라도 앞 작업이 끝날 때까지 기다린다 | 코드를 읽었다 |
+| card | 세션 소켓이 없어 attach 할 수 없다. 코멘트는 턴 사이의 `--between-turns` 로만 받는다. `exitReason` 은 `finished` · `idle_timeout` · `budget` · `turns` · `stopped` · `error` 6가지 | `src/card.mjs` |
+| Bash 도구 env | 비대화형 변수(`GIT_TERMINAL_PROMPT` · `PAGER` 등)가 0개다. API 키는 scrub 으로 빠진다 | `git grep` |
+| 옛 TUI | `node:readline` 과 ANSI 문자열. alternate screen(`?1049`)을 쓰고, 그릴 때마다 항목 전체를 다시 줄바꿈해 화면 전체를 쓴다(`renderTuiFrame`). 폭을 `String.length` 로 재서(`src/tui.mjs:20` `fit`) 2칸을 차지하는 한글 한 글자를 1칸으로 센다. 세션 소켓 RPC 4개 · 이벤트 8종 | 코드를 읽었다 |
+
+첫 요청의 입력 토큰(`input_tokens` + `cache_creation_input_tokens` + `cache_read_input_tokens`, haiku, 「OK」 한 번, `claude-peer ask --json`):
+
+| 조건 | 입력 토큰 |
+|---|---|
+| `--read-only --no-context`(Read · Glob · Grep · Skill + `peer_send`) | 5,444 |
+| `--no-context`(Write · Edit · Bash 추가) | 7,221 |
+| `--context`(`~/.claude` 의 CLAUDE.md · rules · skills, 쓰기 도구 포함) | 39,909 |
+
+쓰기 도구 3개가 1,777 토큰, 규약 문맥이 32,688 토큰이다. 시작 비용의 대부분은 도구 목록이 아니라 규약 문맥이다.
+
+## 4. Gemini 조사 대조
+
+| 주장 | 확인 결과 | 근거 |
+|---|---|---|
+| claude-peer 파일 16개 · 90.7 kB | 맞다 | `npm pack --dry-run` |
+| 의존성 `@anthropic-ai/claude-agent-sdk` · `zod` | 맞다 | `package.json` |
+| `PARENT_SESSION_ENV` 19개 | 틀리다. 20개 | `src/child-env.mjs` 를 import 해 배열 길이를 셌다 |
+| serve 기본 읽기 전용 · `--accept-from` · USD 한도 | 맞다 | `claude-peer --help` |
+| NDJSON · RPC · UNIX socket · HTTP 로 구동 | 일부 틀리다. HTTP 는 없다. peer-bridge 브로커 연결과 세션 소켓 둘 다 UDS 위의 JSON 줄이다 | `src/bridge.mjs` · `src/session.mjs` |
+| 개선안 「`uk recover --fork --model --effort`」 | claude-peer 쪽은 이미 있다. `card --resume` 이 fork 하고 `--model` · `--effort` 를 함께 받는다. 남은 것은 uk 쪽 인자다 | `src/card.mjs:686`, help |
+| Pi 패키지 `@earendil-works/pi-coding-agent` | 맞다. 1.10.0(2026-12-11) | `npm view` |
+| 시작 토큰 Claude Code 약 17.5k · Pi 약 2.3k | Pi 는 맞다. Upstash 표(2026-12-14 수정판)는 Claude Code 17,639 · OpenCode 7,240 · fx 6,102 · Pi 2,382 이다. 「17.5k」는 이 표와 맞지 않는다. 표에 센 방법이 적혀 있지 않다 | https://upstash.com/blog/claude-code-vs-opencode-vs-pi-vs-fx |
+| Pi 도구 4개 | 같은 표는 5개 | 위와 같음 |
+| Cline 「auto sandbox」 | 틀리다. `--data-dir` · `CLINE_SANDBOX=1` 은 상태 폴더 격리이고 OS 샌드박스는 없다 | cline `apps/cli/src/utils/helpers.ts:571-600` |
+| Cline 패키지 | npm `cline` 3.0.77. `@cline/cli` 는 실험용 0.0.13 이다 | `npm view` |
+| OpenCode 설정 격리 `XDG_CONFIG_HOME` | 다르다. `OPENCODE_CONFIG_DIR` · `OPENCODE_CONFIG_CONTENT` · `OPENCODE_DISABLE_PROJECT_CONFIG` | opencode `packages/cli/src/server-process.ts:124` |
+| Crush UNIX socket 서버 | 맞다. `crush server --host unix://`(HTTP + SSE) | crush `internal/cmd/server.go` |
+| Goose `CLAUDE_THINKING_TYPE` | 확인하지 못했다. 소스의 effort 변수는 `GOOSE_THINKING_EFFORT` 다 | goose `crates/goose` |
+| Kilo Code CLI 는 OpenCode fork | 맞다 | kilocode `cli.md:379` |
+| OpenHands CLI 중단 | 확인하지 않았다 | - |
+
+## 5. 벤치마킹 결과
+
+조사한 판: Codex CLI 0.178.0 · Pi 1.10.0 · OpenCode 2.5.1 · Gemini CLI 0.74.0 · Goose 1.63.0 · Cline 3.0.77 · Crush 1.0.0 · Kilo Code CLI 7.9.0 · Aider 0.86.2. 각 저장소의 2026-12-10 ~ 16 커밋과 공식 문서를 읽었다. 아래 표는 claude-peer 에 쓸 기능만 옮겼다.
+
+| 기능 | Codex | Pi | OpenCode | Gemini CLI | claude-peer 0.3.0 |
+|---|---|---|---|---|---|
+| 한 번 실행의 출력 | `exec --json`(JSONL) | `--mode json` | `run --format json` | `-o stream-json` | `ask --json`(끝에 객체 하나) |
+| 상주 모드 | `app-server` stdio · unix · ws JSON-RPC | `--mode rpc`(stdin JSONL) | `serve`(HTTP + SSE) · `acp` | `--acp` | `serve`(peer-bridge) · 세션 소켓 |
+| 실행 중 입력 | `turn/steer{expectedTurnId}` | `steer` · `follow_up` | `delivery: "steer"` · `"queue"` | 앞 프롬프트를 abort 하고 교체 | 없다. serve 는 차례대로 |
+| 헤드리스 승인 요청 | 거부, 종료 코드 1 | 승인 기능이 없다 | 거부하고 사유 문구를 모델에 돌려줌 | `ask_user` 를 deny 로 | `tools` 목록으로 미리 제한 |
+| 셸 시간 제한 | 10,000ms(종료 코드 124) | 없다 | 2분 뒤 백그라운드 | 무출력 300초 | 엔진 기본값(`BASH_DEFAULT_TIMEOUT_MS`, 값은 P0 에서 확인) |
+| 셸 출력 한도 | `truncation_policy` | 2,000줄 · 50KB, 전문은 임시 파일 | 2,000줄 · 50 KiB | 40,000자, 전문은 파일 | 엔진 기본값(`BASH_MAX_OUTPUT_LENGTH`, P0) |
+| 비대화형 셸 env | 고정 10개 | 없다 | 없다 | 13개 + git config | 0개 |
+| 세션 ID 지정 · fork | `exec fork <id>` | `--session-id` · `--fork` | `-s` · fork API | `--session-id` | card 가 `sessionId` 로 지정, `--resume` 이 fork |
+| TUI 렌더링 | ratatui, `tui.alternate_screen = auto`, inline 이면 끝난 항목을 scrollback 에 쓴다 | pi-tui, main screen · alternate screen 두 방식 | OpenTUI, alternate screen | Ink fork, 기본 inline | readline, alternate screen, 매번 전체 |
+
+Agent SDK 의 입력 `priority` 를 2026-12-16 에 실측했다(SDK 0.3.341, haiku, 값마다 2번, 두 번 모두 같은 결과). 첫 `Read` 도구 호출을 받은 순간 「최종 답 끝에 STEERED 를 붙여라」를 입력 스트림에 넣었다. 스크립트는 `docs/04-steer-probe.mjs` 이고, 마지막 줄에 `verdict: steer|queue|replace|unknown` 을 낸다.
+
+| `priority` | 결과 | 다른 도구의 같은 기능 |
+|---|---|---|
+| 지정 안 함 · `'next'` | result 1개, 답에 STEERED 가 있다. 진행 중 턴의 다음 모델 호출에 반영됐다 | Pi `steer`, OpenCode `delivery: "steer"` |
+| `'later'` | result 2개. 첫 답에는 없고 둘째 답에만 있다. 턴이 끝난 뒤 실행됐다 | Pi `follow_up`, OpenCode `delivery: "queue"` |
+| `'now'` | 진행 중 턴이 빈 답으로 끝나고 새 턴이 처음부터 다시 돌았다 | Gemini ACP 의 교체 |
+
+## 6. 개선 항목
+
+### E1 세션마다 오래 사는 `query()` 와 입력 전달 세 가지
+
+- 문제: task 하나가 `query()` 한 번이라 진행 중인 턴에 입력을 넣을 수 없다. serve 는 같은 thread 의 후속 메시지도, 다른 thread 의 메시지도 앞 작업이 끝날 때까지 기다린다. TUI 는 작업 중에 입력을 받지 못한다.
+- 해결: 세션(TUI 세션 · serve 의 thread · card)마다 `AsyncIterable<SDKUserMessage>` 를 prompt 로 둔 `query()` 하나를 유지한다. 입력 전달은 세 가지로 정한다: steer 는 `priority: 'next'`, queue 는 `'later'`, 중단 후 교체는 `'now'`. 중단만 할 때는 `interrupt()` 를 부른다. 세션이 idle 로 정한 시간을 넘기면 `query()` 를 닫고, 다음 입력에서 지금처럼 thread 파일의 SDK 세션 id 로 `resume` 한다. serve 는 thread 마다 `query()` 를 두어, 같은 thread 의 후속 메시지는 steer 로 넣고 다른 thread 는 따로 돈다(동시 실행 수 상한을 둔다).
+- 결과: TUI 의 작업 중 입력, serve 의 후속 메시지, card 코멘트가 모두 진행 중인 턴에 반영된다.
+
+### E2 Bash 도구의 비대화형 env
+
+- 문제: Bash 도구가 git 자격 증명 · ssh 암호 · 페이저 · 편집기를 기다리면 턴이 시간 제한까지 멈춘다. `buildEngineEnv`(`src/engine.mjs:268`)는 그런 변수를 하나도 넣지 않는다.
+- 해결: `buildEngineEnv` 에 Gemini CLI · Crush · Codex 가 쓰는 값을 넣는다: `GIT_TERMINAL_PROMPT=0` · `GIT_ASKPASS=` · `SSH_ASKPASS=` · `GH_PROMPT_DISABLED=1` · `GCM_INTERACTIVE=never` · `PAGER=cat` · `GIT_PAGER=cat` · `GH_PAGER=cat` · `GIT_EDITOR=false` · `EDITOR=false` · `VISUAL=false` · `DEBIAN_FRONTEND=noninteractive`. 시간 제한은 엔진의 `BASH_DEFAULT_TIMEOUT_MS` · `BASH_MAX_TIMEOUT_MS` 로 정한다(이름이 실행 파일에 있는 것만 확인했다. 동작은 P0).
+- 결과: 대화형 프롬프트를 기다리는 명령이 바로 실패해 모델에 오류로 돌아간다.
+
+### E3 묻기 권한 모드와 거부 사유
+
+- 문제: 지금 권한은 두 가지(읽기 전용 · 쓰기)이고 `tools` 목록으로만 정한다. TUI 에서 쓰기 도구를 한 번씩 승인할 방법이 없다.
+- 해결: TUI 에 세 번째 모드 「묻기」를 둔다. 쓰기 도구를 `tools` 에 넣고 `allowedTools` 에서는 빼서, 요청이 `canUseTool` 로 오게 한다. TUI 는 승인 대화를 띄우고(7.6절), 헤드리스(serve · card · ask)는 묻기 모드를 쓰지 않는다. 경로 검사 hook 이 거부한 것은 거부 사유를 모델에 돌려주고, 거부 수를 result 에 적는다.
+- 결과: TUI 사용자가 쓰기를 한 번씩 허용할 수 있고, 헤드리스는 지금처럼 기다리지 않는다.
+
+### H1 이벤트 스키마 한 곳과 `ask --output-format stream-json`
+
+- 문제: 세션 소켓 이벤트(`turn.start` · `text.delta` · `tool.start` · `tool.end` · `turn.end` · `peer.inbound` · `peer.rejected` · `config.updated`)의 모양이 `src/engine-runner.mjs` 와 `src/tui.mjs` 에 나뉘어 있다. `ask` 는 진행을 내지 않는다.
+- 해결: 이벤트 이름 · 필드를 모듈 하나(`src/events.mjs`)에 정의하고, 세션 소켓 · card 소켓(H3) · `ask --output-format stream-json` 이 같은 정의를 쓴다. 마지막 줄은 `result` 이벤트(`finish_reason` · `usage` · `cost_usd` · `session_id`)다. 이벤트에 `protocol` 판 번호를 둔다. SDK 메시지를 그대로 내보내지 않는다: SDK 판마다 모양이 바뀌고, TUI 가 이미 읽는 이벤트와 두 벌이 된다.
+- 결과: TUI 와 헤드리스 호출자가 같은 이벤트를 읽는다. `ask --json` 은 그대로 둔다.
+
+### H2 종료 이유 · 종료 코드 표
+
+- 문제: card 는 `exitReason` 6가지를 상태 파일에 적지만 `ask` 의 종료 코드는 성공 · 실패 두 가지다.
+- 해결: `finish_reason` 을 card 의 `exitReason` 과 같은 값으로 두고 `ask` 에 `interrupted` · `denied` 를 더한다. `ask` 의 종료 코드를 이유별로 나눈다. 값은 P1 에서 정해 `docs/executor-contract.md` 에 적는다.
+- 결과: 호출자가 stderr 를 읽지 않고 종료 코드로 원인을 가른다.
+
+### H3 card 세션에 세션 소켓
+
+- 문제: card 는 세션 소켓이 없어 attach 할 수 없고, 진행을 보려면 transcript 파일을 읽어야 한다.
+- 해결: card worker 가 serve · tui 처럼 `SessionHost` 를 띄운다. 새 TUI 의 세션 목록(T3)이 card 를 보이고 attach · steer 한다. card 코멘트는 지금처럼 `--between-turns` 로도 받는다.
+- 결과: card 세션을 TUI 에서 보고, 작업 중에 지시를 넣는다.
+
+### H4 usage 보고
+
+- 문제: `cards --json` 은 비용만 낸다. 캐시 적중 여부와 컨텍스트 사용량을 볼 수 없다.
+- 해결: card 상태 파일과 `cards --json` 에 누계 `input_tokens` · `output_tokens` · `cache_read_input_tokens` · `cache_creation_input_tokens` 와 `cache_hit_ratio` 를 더한다. TUI 상태 줄은 `getContextUsage({ detail: 'summary' })` 로 컨텍스트 사용률을 보인다. uk 카드에 이 값을 적는 것은 uhd-kanban 변경이라 이 계획에 넣지 않는다.
+- 결과: 카드마다 캐시 적중률을 수로 본다.
+
+### 채택하지 않는 것
+
+| 후보 | 출처 | 이유 |
+|---|---|---|
+| 역할별 최소 도구 프로파일(`--profile reviewer\|coder`) | Gemini 개선안 1 | 쓰기 도구 3개가 1,777 토큰이고 규약 문맥이 32,688 토큰이다(3절). 줄일 곳은 도구 목록이 아니라 `--context` 다 |
+| 도구 출력 잘라내기 hook 과 전문 파일 | Gemini 개선안 5 | 엔진에 `BASH_MAX_OUTPUT_LENGTH` 가 있다. P0 에서 엔진의 동작을 잰 뒤에, 모자라면 다시 정한다 |
+| `claude-peer rpc`(세션 RPC 를 stdio 로) | Pi `--mode rpc`, Codex app-server | 쓸 프로그램이 없다. peer-bridge 는 claude-peer 를 띄우지 않고 claude-peer 가 등록한다 |
+| ACP(Agent Client Protocol) | Gemini CLI · Goose · OpenCode · Cline | 쓸 편집기 연동 요청이 없다 |
+| OS 샌드박스 | Gemini 개선안 3, Codex Seatbelt | SDK `sandbox` 옵션이 있다. 칸반 카드 k60 으로 따로 둔다. P0 에서 macOS 동작만 잰다 |
+
+## 7. 새 TUI
+
+### 7.1 구조
+
+- TUI 는 세션 소켓의 클라이언트다. `tui` 는 같은 프로세스에서 `SessionHost` 를 띄우고 자기 소켓에 붙는다. `attach` 는 serve · card 의 소켓에 붙는다. 이 나눔은 지금과 같고 Codex(app-server) · OpenCode(serve) · Crush(server) 와 같다.
+- 세션 소켓 프로토콜을 판 2 로 넓힌다. 더하는 RPC: `session.prompt{text, delivery: steer|queue|replace}` · `session.interrupt` · `session.permission.respond{requestId, decision}` · `session.context` · `session.resume{sdkSessionId}`. 더하는 이벤트: `permission.request` · `queue.changed` · `usage.updated` · `turn.end{finish_reason}`. 옛 TUI 가 유일한 클라이언트이므로 같은 판에서 함께 바꾼다.
+- 옛 `src/tui.mjs` 의 코드는 옮기지 않는다.
+
+### 7.2 화면 두 가지
+
+| 화면 | 터미널 모드 | 내용 | 참고 |
+|---|---|---|---|
+| 대화 | main screen(inline) | 끝난 메시지 · 도구 호출은 터미널 scrollback 에 한 번만 쓴다. 다시 그리는 것은 아래쪽 영역(스트리밍 중인 마지막 메시지, 입력 편집기, 상태 줄)뿐이다 | Codex `insert_history.rs`, pi `TuiMainScreen`, Aider `live_window`, Ink `<Static>` |
+| 세션 목록 | alternate screen | serve · tui · card 세션을 상태별(입력 대기 · 작업 중 · idle · 끝남)로 묶는다. Space 로 최근 출력을 보고 그 자리에서 답한다. Enter 로 attach 하고, 빈 입력에서 ← 로 목록에 돌아온다 | Claude Code agent view |
+
+대화 화면을 inline 으로 두면 터미널의 검색 · 복사 · scrollback 을 그대로 쓴다. 옛 TUI 는 alternate screen 이라 종료하면 대화가 화면에서 사라진다.
+
+### 7.3 렌더링 규칙
+
+- 프레임마다 동기화 출력으로 감싼다: BSU `CSI ? 2026 h` · ESU `CSI ? 2026 l`. 지원 여부는 DECRQM `CSI ? 2026 $ p` 로 묻는다.
+- 차등 렌더링: 바뀐 첫 줄부터 다시 쓴다. 다시 그리는 영역은 화면 높이 안에 둔다(pi-tui 는 바뀐 첫 줄이 화면에 보이는 범위보다 위에 있으면 전체를 다시 그린다).
+- 폭은 Unicode East Asian Width 로 잰다.
+- 스트리밍 마크다운은 줄바꿈 단위로 확정해 내보낸다. 코드 펜스와 표는 닫힐 때까지 보류한다(Codex `code_fence.rs` · `table_holdback.rs`).
+- 도구 호출은 한 줄로 접어 보이고 Ctrl+O 로 펼친다.
+
+### 7.4 입력 편집기와 한국어 IME
+
+터미널은 IME 조합 이벤트를 프로그램에 보내지 않고, 조합 중인 글자를 hardware cursor 자리에 그린다. 그래서 아래 규칙을 지킨다.
+
+| 규칙 | 지키지 않은 도구의 이슈 |
+|---|---|
+| 렌더가 끝날 때마다 hardware cursor 를 입력 caret 자리로 옮긴다(pi `CURSOR_MARKER`) | Claude Code 2.0.68 · 2.1.84 변경 기록 |
+| 입력 chunk 를 동기식 편집 버퍼에 차례대로 적용한 뒤 Enter 를 판정한다 | Gemini CLI #30126(확정 글자와 `\r` 이 같은 chunk 로 와서 마지막 음절이 빠짐) |
+| 붙여넣기는 bracketed paste(`CSI ? 2004 h`)로만 판정한다. 시간 기반 판정을 하지 않는다 | Gemini CLI `bufferFastReturn`, pi #11177 |
+| 단축키는 Kitty keyboard protocol flag 4(base layout key)의 물리 키로 판정한다 | OpenCode #21163(한글 입력 모드에서 Ctrl+C 가 Ctrl+ㅊ 로 입력됨) |
+
+편집기 기능: 여러 줄(Ctrl+J 는 모든 터미널, Shift+Enter 는 Kitty 프로토콜 터미널), 10줄 넘는 붙여넣기는 `[paste #1 +50 lines]` 로 접어 보임, Ctrl+R 히스토리 검색, Ctrl+G 외부 편집기, `@` 파일 · `/` 명령 자동완성.
+
+### 7.5 키
+
+| 키 | 동작 |
+|---|---|
+| Enter | 보낸다. 작업 중이면 steer(E1, `priority: 'next'`) |
+| Tab | 자동완성 목록이 없고 작업 중이면 queue(`'later'`) |
+| Esc | 진행 중 턴을 중단한다(`interrupt()`) |
+| Ctrl+C | 입력을 비운다. 빈 입력에서 두 번이면 종료 |
+| Shift+Tab | 권한 모드를 돈다: 읽기 전용 → 묻기 → 쓰기 |
+| Ctrl+O | 도구 출력 펼치기 |
+| Ctrl+T | 세션 목록 화면 |
+| Ctrl+L | 다시 그리기 |
+
+슬래시 명령: `/model`(`setModel()` 로 세션을 다시 띄우지 않고 바꾼다) · `/effort` · `/resume`(SDK `listSessions()`) · `/config`(API 키 · base URL · 한도. 옛 설정 폼을 대신한다) · `/sessions`.
+
+### 7.6 승인 대화(E3)
+
+묻기 모드에서 `canUseTool` 요청이 오면 목록을 띄운다: 이번만 허용 · 이 세션에서 같은 요청 허용(`canUseTool` 의 `suggestions` 를 `updatedPermissions` 로 돌려준다) · 거부 · 거부하고 지시 입력. 항목마다 숫자 단축키를 둔다(Codex `approval_overlay.rs`). 승인 대화 중 한국어 입력도 같은 편집기를 쓴다(Claude Code 2.1.339 가 고친 문제).
+
+### 7.7 상태 줄
+
+모델 · effort · 권한 모드 · 컨텍스트 사용률(`getContextUsage`) · 세션 비용과 한도 · peer-bridge 핸들 · queue 에 쌓인 입력 수.
+
+### 7.8 렌더링 기반
+
+| 안 | 장점 | 단점 |
+|---|---|---|
+| A. `@earendil-works/pi-tui` 1.10.0 정확한 판 고정 | main screen · alternate screen 두 방식, DEC 2026, bracketed paste, `CURSOR_MARKER`, Kitty 키, 마크다운(`marked` + `marked-cjk-friendly`)이 있다. ESM JS 라 빌드가 없다. MIT | `dependencies` 가 3개 늘고(`get-east-asian-width` · `marked` · `marked-cjk-friendly`) native prebuild 가 들어온다. 1.0.0(2026-10-01) 뒤 1.1.0 · 1.2.0 · 1.6.0 에서 breaking change. Node ≥22.19.0(claude-peer 는 지금 ≥22.13.0) |
+| B. 직접 구현 | 의존성이 늘지 않는다 | 렌더러 · 편집기 · 마크다운 · 폭 계산을 새로 쓴다. 전용 모듈이 있는데 다시 구현하는 것이 된다 |
+| C. Ink 8.0.0 | 사용자가 많다 | React ≥19.3 peer 의존성, JSX 변환 또는 `createElement`. React 상태가 비동기로 반영돼 IME 마지막 음절 누락 사례가 있다(Gemini CLI #30126). Claude Code · Gemini CLI 둘 다 렌더러를 고치거나 fork 했다 |
+| 제외 | OpenTUI 0.9.18(Node ≥26.4.0, Zig native, 0.x), neo-blessed(마지막 릴리스 2018-06-13), terminal-kit | - |
+
+권장은 A 다. P0 의 T0 시제품으로 한국어 IME · 긴 scrollback · 깜빡임을 잰 뒤 확정한다.
+
+### 7.9 확인 방법
+
+단위 시험을 쓰지 않는다(사용자 전역 규약 §16). 단계마다 실제 실행으로 확인한다.
+
+- 실제 터미널: Doghoodie 1.1 Test 빌드의 탭에서 `claude-peer tui --no-bridge` 를 띄우고 화면 텍스트를 읽어 확인한다.
+- 한국어 IME: pty 에 문자열을 쓰는 방식은 터미널의 IME 조합 단계를 거치지 않으므로, 조합 표시와 마지막 음절은 사용자가 실제 키보드로 확인한다. 단계마다 확인 항목을 적어 둔다.
+- 일부러 깨 보기: 확인하는 화면 상태가 실패를 보이는지 한 번 깨서 본다(예: hardware cursor 이동을 끄면 조합 글자가 다른 자리에 그려지는지).
+
+## 8. 단계
+
+| 단계 | 하는 일 | 확인 | 일부러 깨 볼 자리 |
+|---|---|---|---|
+| P0 | 측정만 한다: SDK 0.3.349 변경 내용, `Options.env` 의 변수가 Bash 도구 env 에 보이는지, `BASH_DEFAULT_TIMEOUT_MS` · `BASH_MAX_OUTPUT_LENGTH` 의 동작, `sandbox` 옵션의 macOS 동작, idle 인 `query()` 의 메모리와 닫고 `resume` 하는 시간. T0: pi-tui 로 대화 화면 시제품 | 이 문서 3절에 값을 더한다 | - |
+| P1 | E1 · E2 · E3 · H2 | TUI 없이 세션 소켓으로 steer · queue · 중단을 보낸다. Bash 에서 `git push`(자격 증명 없는 원격)가 바로 실패한다 | `priority` 대응을 바꾸면 `docs/04-steer-probe.mjs` 의 `verdict` 가 달라지는지 본다 |
+| P2 | H1 · H3 · H4 | `ask --output-format stream-json` 의 마지막 줄이 `result`. `attach <card>` 로 붙고 steer 를 보낸다. `cards --json` 에 캐시 필드 | card 소켓을 끄면 attach 가 실패를 낸다 |
+| P3 | 새 TUI 대화 화면(7.2 ~ 7.7, 세션 목록 제외) | 7.9절 | hardware cursor 이동을 끈다 |
+| P4 | 세션 목록 화면 · attach · peek · `/resume` | serve · card 세션이 목록에 보이고 attach 된다 | - |
+| P5 | 옛 TUI 지움(`src/tui.mjs` · `test/tui-session.test.mjs`), README, 0.4.0 | `git grep` 으로 옛 export 를 부르는 곳이 0건 | - |
+
+## 9. 위험
+
+| 위험 | 크기 | 대응 |
+|---|---|---|
+| 오래 사는 `query()` 의 메모리 | query 하나에 `claude` 자식 176 ~ 187 MB(`docs/03-agent-sdk-migration.md` 2절) | idle 시간 뒤 닫고 다음 입력에 `resume` 한다. serve 의 동시 thread 수에 상한을 둔다 |
+| `priority` 의 뜻이 SDK 판마다 바뀔 수 있다 | 2026-12-16 에 값마다 2번 쟀다 | SDK 판을 정확히 고정하고, 올릴 때 `docs/04-steer-probe.mjs` 를 다시 돌린다 |
+| pi-tui breaking change | 1.0.0 뒤 3번 | 정확한 판 고정. 올릴 때 7.9절 확인을 다시 한다 |
+| uk 계약 | `card` 인자 · `cards --json` · 종료 코드 | 필드를 더하기만 한다. 종료 코드를 바꾸면 uk 쪽 문서도 함께 고친다(uhd-kanban 승인 필요) |
+| Node 하한 | pi-tui 가 ≥22.19.0 | `engines` 를 올린다. 이 Mac 은 v26.10.0 |
+
+## 10. 결정
+
+2026-12-16 에 사용자가 아래 네 가지를 권장안대로 정했다.
+
+1. TUI 렌더링 기반: A pi-tui. 필요한 터미널 처리가 이미 있고 빌드가 없다. 대가는 의존성 3개와 잦은 breaking change 다. P0 의 T0 시제품 결과가 7.8절의 기대와 다르면 다시 정한다.
+2. 대화 화면 모드: inline. 터미널 scrollback · 검색 · 복사를 그대로 쓴다.
+3. 작업 중 Enter: steer. 진행 중인 턴의 다음 모델 호출에 반영된다. queue 는 Tab 에 둔다.
+4. 구현 진행: claude-peer 칸반 카드로 나눠 claude-peer 세션이 진행한다.
