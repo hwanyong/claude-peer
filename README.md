@@ -224,12 +224,14 @@ With the context on, Claude Code reads the instructions it reads at session star
 | `Skill` tool | offered | offered | not offered |
 | Read-only folders outside the working folder | readable | readable | not readable |
 | Git status and git instructions in the system prompt | Claude Code's | `includeGitInstructions: false` | `includeGitInstructions: false` |
+| The project's `AGENTS.md` that Claude Code did not load | added | not added | not added |
 
 - `"user"` reads the engine's config folder `~/.claude-peer/claude-config`, given to Claude Code as `CLAUDE_CONFIG_DIR`. claude-peer creates it with mode 700 and keeps in it symbolic links `CLAUDE.md`, `rules` and `skills` to the same names in `~/.claude` (`prepareEngineConfigDir`). A name `~/.claude` does not have gets no link, and a real file or folder under one of these names is left as it is. `settings.json` and `plugins/` are not linked, so the user's hooks, permissions and plugins do not run in claude-peer's queries. Claude Code also writes its session files (`projects/<folder>/<session id>.jsonl`) in this folder.
 - `"project"` reads the `CLAUDE.md` files of the working folder and its parents and the project's `.claude` folder, `.claude/settings.json` and its hooks included. It is given only when Claude Code's trust dialog was accepted for the working folder or a parent (`~/.claude.json` `projects[<path>].hasTrustDialogAccepted`, `src/conventions.mjs` `isTrustedFolder`). Claude Code run by the SDK reads `.claude/settings.json` and runs its hooks whatever the trust record says, so claude-peer decides it as 0.2.2 did.
 - Git: in a folder that is not trusted the query has no git status, as in 0.2.2. Claude Code 2.1.341 then runs no `git status` or `git log` there, only `git ls-files` and `git remote`. Every git command it runs turns off the repository's fsmonitor and hooks (`-c core.fsmonitor= -c core.hooksPath=/dev/null`), and in a trusted folder it takes the status with the repository's filters off.
 - `@path` imports of a project file whose target is outside the working folder (also another folder of the same repository, or a symbolic link to outside), and `.claude/rules` files linked to outside the project, are held back by Claude Code. It reads the external-import approval from its own `.claude.json` in the engine's config folder, so an approval recorded in `~/.claude.json` does not load them; 0.2.2 loaded them then.
 - Auto memory: `~/.claude/projects/<main repository path, non-alphanumerics as ->/memory` (worktrees share the main repository's folder), given as `autoMemoryDirectory` when the folder exists. Claude Code reads its `MEMORY.md`; the path guard refuses `Write` and `Edit` in the folder, so claude-peer does not write memory files.
+- `AGENTS.md`: Claude Code loads a project's `AGENTS.md` through its AGENTS.md mod (turned on and off by a feature flag on Anthropic's side) or a `CLAUDE.md` import (`@AGENTS.md`). When the prompt is submitted, claude-peer asks the query's Claude Code which instruction files it loaded (`getContextUsage()` `memoryFiles`) and adds, as hook `additionalContext`, the files the mod would load that it did not. Those are `AGENTS.md` and `.claude/AGENTS.md` of every folder from the filesystem root down to the working folder, none when one of those folders has `CLAUDE.md`, `CLAUDE.local.md` or `.claude/CLAUDE.md` (`~/.claude/CLAUDE.md` does not count), and, after a `Read` of a file below the working folder, those of the folders in between. A link whose real path is outside its own folder is not added. A resumed session that already holds a file does not get it again; after a compaction it gets it again. Claude Code 2.1.341 loaded none in claude-peer's session (it counts `~/.claude/CLAUDE.md` when its config folder is not `~/.claude`), so claude-peer adds them; 2.1.349 loads them, so claude-peer adds none. `claude-peer doctor --context` names each file and who gives it (`src/engine.mjs` `inspectAgentsMd`).
 
 Every tool call goes through a path guard, an SDK `PreToolUse` hook that compares real paths (`src/engine.mjs` `createPathGuard`):
 
@@ -382,7 +384,7 @@ peer-bridge (`pbridged`) is a local broker that lets multiple AI coding agents (
 | `listModels` | `src/models-api.mjs` | One `GET /v1/models` request; returns the parsed JSON response |
 | `probeEngine` | `src/engine-runner.mjs` | Runs one read-only engine query (`doctor --probe-api`, `models --probe`) |
 | `resolveClaudeExecutable`, `claudeExecutableVersion` | `src/engine.mjs` | Path and `--version` of the Claude Code executable (`doctor`) |
-| `runEngineQuery`, `settingSourcesFor`, `projectMemoryDir`, `prepareEngineConfigDir`, `defaultEngineConfigDir` | `src/engine.mjs` | One SDK query and the convention-context choices it uses |
+| `runEngineQuery`, `inspectAgentsMd`, `settingSourcesFor`, `projectMemoryDir`, `prepareEngineConfigDir`, `defaultEngineConfigDir` | `src/engine.mjs` | One SDK query and the convention-context choices it uses |
 | `PARENT_SESSION_ENV`, `dropParentSessionEnv` | `src/child-env.mjs` | Moved from `src/tools.mjs`, unchanged |
 | `resolveSafePath` | `src/paths.mjs` | Moved from `src/tools.mjs`, unchanged |
 | `DEFAULT_MAX_THREADS` | `src/config.mjs` | Default of `--max-threads` (256) |
@@ -569,12 +571,14 @@ contract 작업은 이 두 줄 뒤에 `[peer-bridge task …]` 줄이 그대로 
 | `Skill` 도구 | 준다 | 준다 | 주지 않는다 |
 | 작업 폴더 밖의 읽기 전용 폴더 | 읽는다 | 읽는다 | 읽지 않는다 |
 | 시스템 프롬프트의 git status · git 지시문 | Claude Code 기본 | `includeGitInstructions: false` | `includeGitInstructions: false` |
+| Claude Code 가 넣지 않은 프로젝트 `AGENTS.md` | 넣는다 | 넣지 않는다 | 넣지 않는다 |
 
 - `"user"` 는 엔진의 설정 폴더 `~/.claude-peer/claude-config` 를 읽는다. 이 폴더는 `CLAUDE_CONFIG_DIR` 로 Claude Code 에 준다. claude-peer 가 권한 700 으로 만들고, 그 안에 `~/.claude` 의 같은 이름을 가리키는 심볼릭 링크 `CLAUDE.md` · `rules` · `skills` 를 둔다(`prepareEngineConfigDir`). `~/.claude` 에 없는 이름은 링크를 만들지 않고, 그 이름의 실제 파일 · 폴더가 이미 있으면 그대로 둔다. `settings.json` · `plugins/` 는 링크하지 않으므로 사용자의 훅 · 권한 · 플러그인은 claude-peer 의 query 에서 실행되지 않는다. Claude Code 는 세션 파일(`projects/<폴더>/<세션 id>.jsonl`)도 이 폴더에 쓴다.
 - `"project"` 는 작업 폴더와 상위 폴더의 `CLAUDE.md` 와 프로젝트의 `.claude` 폴더(`.claude/settings.json` 과 그 훅 포함)를 읽는다. 작업 폴더나 상위 폴더에 Claude Code 의 신뢰 확인이 있을 때만 준다(`~/.claude.json` 의 `projects[<경로>].hasTrustDialogAccepted`, `src/conventions.mjs` `isTrustedFolder`). SDK 가 실행한 Claude Code 는 신뢰 기록과 관계없이 `.claude/settings.json` 을 읽고 그 훅을 실행하므로, claude-peer 가 0.2.2 와 같은 규칙으로 판정한다.
 - git: 신뢰하지 않은 폴더의 query 에는 0.2.2 처럼 git status 가 없다. 그때 Claude Code 2.1.341 은 그 폴더에서 `git status` · `git log` 를 실행하지 않고 `git ls-files` · `git remote` 만 실행한다. Claude Code 가 실행하는 git 명령은 모두 저장소의 fsmonitor 와 훅을 끄고(`-c core.fsmonitor= -c core.hooksPath=/dev/null`), 신뢰한 폴더의 git status 는 저장소의 filter 를 끄고 읽는다.
 - 프로젝트 파일의 `@path` import 중 대상이 작업 폴더 밖인 것(같은 저장소의 다른 폴더, 밖을 가리키는 심볼릭 링크 포함)과 프로젝트 밖으로 링크된 `.claude/rules` 파일은 Claude Code 가 넣지 않는다. Claude Code 는 외부 import 승인을 엔진 설정 폴더의 자기 `.claude.json` 에서 읽으므로, `~/.claude.json` 에 기록된 승인으로는 넣지 않는다. 0.2.2 는 그 승인이 있으면 넣었다.
 - auto memory: `~/.claude/projects/<main 저장소 경로의 영숫자 아닌 문자를 - 로>/memory`(worktree 는 main 저장소의 폴더를 같이 쓴다). 그 폴더가 있으면 `autoMemoryDirectory` 로 준다. Claude Code 가 그 `MEMORY.md` 를 읽고, 경로 가드가 그 폴더의 `Write` · `Edit` 를 거부하므로 claude-peer 는 메모리 파일을 쓰지 않는다.
+- `AGENTS.md`: Claude Code 는 프로젝트의 `AGENTS.md` 를 AGENTS.md mod(Anthropic 쪽 기능 플래그로 켜고 끈다)나 `CLAUDE.md` 의 import(`@AGENTS.md`)로 넣는다. claude-peer 는 프롬프트를 넣는 시점에 query 의 Claude Code 에 넣은 지시문 파일을 묻고(`getContextUsage()` 의 `memoryFiles`), mod 가 넣을 파일 중 Claude Code 가 넣지 않은 것을 hook 의 `additionalContext` 로 넣는다. mod 가 넣을 파일은 파일 시스템 루트부터 작업 폴더까지 폴더마다의 `AGENTS.md` · `.claude/AGENTS.md` 이고, 그 폴더 중 하나에 `CLAUDE.md` · `CLAUDE.local.md` · `.claude/CLAUDE.md` 가 있으면 하나도 없다(`~/.claude/CLAUDE.md` 는 세지 않는다). 작업 폴더 아래의 파일을 `Read` 하면 그 사이 폴더의 것을 더한다. 실제 경로가 자기 폴더 밖인 링크는 넣지 않는다. resume 한 세션이 이미 가진 파일은 다시 넣지 않고, compact 뒤에는 다시 넣는다. Claude Code 2.1.341 은 claude-peer 의 세션에서 하나도 넣지 않았으므로(설정 폴더가 `~/.claude` 가 아니면 `~/.claude/CLAUDE.md` 를 센다) claude-peer 가 넣는다. 2.1.349 는 넣으므로 claude-peer 는 넣지 않는다. `claude-peer doctor --context` 가 파일마다 누가 넣는지 낸다(`src/engine.mjs` `inspectAgentsMd`).
 
 모든 도구 호출은 경로 가드를 거친다. 경로 가드는 real path 를 비교하는 SDK `PreToolUse` 훅이다(`src/engine.mjs` `createPathGuard`).
 
@@ -703,7 +707,7 @@ claude-peer stop <sessionId|shortId>
 | `listModels` | `src/models-api.mjs` | `GET /v1/models` 요청 한 번. JSON 응답을 파싱해 반환한다 |
 | `probeEngine` | `src/engine-runner.mjs` | 읽기 전용 엔진 query 하나를 실행한다(`doctor --probe-api` · `models --probe`) |
 | `resolveClaudeExecutable` · `claudeExecutableVersion` | `src/engine.mjs` | Claude Code 실행 파일의 경로와 `--version`(`doctor`) |
-| `runEngineQuery` · `settingSourcesFor` · `projectMemoryDir` · `prepareEngineConfigDir` · `defaultEngineConfigDir` | `src/engine.mjs` | SDK query 하나와 그 query 가 쓰는 규약 문맥 값 |
+| `runEngineQuery` · `inspectAgentsMd` · `settingSourcesFor` · `projectMemoryDir` · `prepareEngineConfigDir` · `defaultEngineConfigDir` | `src/engine.mjs` | SDK query 하나와 그 query 가 쓰는 규약 문맥 값 |
 | `PARENT_SESSION_ENV` · `dropParentSessionEnv` | `src/child-env.mjs` | `src/tools.mjs` 에서 그대로 옮겼다 |
 | `resolveSafePath` | `src/paths.mjs` | `src/tools.mjs` 에서 그대로 옮겼다 |
 | `DEFAULT_MAX_THREADS` | `src/config.mjs` | `--max-threads` 기본값(256) |

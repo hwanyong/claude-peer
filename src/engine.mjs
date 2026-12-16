@@ -295,9 +295,12 @@ function agentsMdHooks({ cwd, homeDir, contextUsage, onJudgement }) {
     return output('UserPromptSubmit', textOf(await judge()));
   };
   // Claude Code runs SessionStart code hooks after a compaction ('compact'), not at a query's start.
+  // What this query's UserPromptSubmit added is kept after the compaction boundary, so the transcript
+  // is read again instead of starting from nothing.
   const sessionStart = async (input) => {
     if (input.source !== 'compact') return {};
     injected.clear();
+    for (const key of agentsMdInTranscript(input.transcript_path)) injected.add(key);
     return output('SessionStart', textOf(await judge()));
   };
   const postToolUse = async (input) => {

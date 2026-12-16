@@ -387,6 +387,109 @@ P0 항목 열한 가지(자동 compact · `settingSources` 와 CLAUDE.md · 응�
 
 0.2.2 에는 `--version` 옵션이 없었다. P5 의 확인 명령이 그 출력을 쓰므로 `bin/claude-peer.mjs` 에 더했다(`package.json` 의 `version` 을 읽는다).
 
+### 2.11 프로젝트 `AGENTS.md`(카드 k73)
+
+2026-12-16 에 카드 k73 에서 쟀다. 조건:
+- SDK 0.3.341(실행 파일 2.1.341)과 SDK 0.3.349(실행 파일 2.1.349). 두 판 모두 job tmp 에 `npm ci` · `npm i` 로 설치했다.
+- 모델 요청은 127.0.0.1 의 모의 Messages API 로 보냈고 키는 지어낸 문자열이다. 표식은 `[A-Z]{6}-\d{4}` 꼴로 파일마다 다르게 두고, 도구가 있는 요청 본문에서 셌다. 임시 `HOME`. 사용자 조건과 같게 `~/.claude/CLAUDE.md` 를 두고 작업 폴더를 `~/.claude.json` 에서 신뢰한 폴더로 적었다.
+- 확인 스크립트는 저장소 밖 job tmp 의 `mock-api.mjs` · `exp1.mjs` ~ `exp5.mjs`(Claude Code 만) · `check.mjs`(claude-peer `ask` · `card` · `doctor`) · `check2.mjs`(resume · compact) · `real.mjs`(실제 API) 다.
+
+#### 실행 파일에서 읽은 것
+
+2.1.341 실행 파일의 JS 는 바이트코드로 묶여 있어 함수 본문은 읽을 수 없었고, 문자열 상수와 식별자만 읽었다(`python3` 로 바이트 위치를 찾았다).
+- 기능 플래그 `tengu_agents_md_mod` 옆의 설명: `AGENTS.md as project instructions: by default loaded where the project has no CLAUDE.md; by its instructionFiles option, loaded beside CLAUDE.md, left out, or with the project instructions dropped`.
+- 모드 문자열: `"claude-md-or-agents-md": AGENTS.md if a project has no CLAUDE.md` · `claude-md-and-agents-md` · `"managed-only": only auto-memory and your organization's files load at start`.
+- 식별자: `AGENTS_NAMES` · `CLAUDE_NAMES` · `isClaudeFileOnWalk` · `walkOf` · `NESTED_EVENT` · `agentsMdOnRead`.
+
+범위(조상 · 하위 폴더 · 어떤 CLAUDE 파일이 막는가)는 이것만으로 정할 수 없어 아래처럼 실행해서 쟀다. query 의 `settings` 옵션(flag settings)으로 `instructionFiles` 를 줘도 결과가 같았고, `managed-only` 에서도 `AGENTS.md` 가 들어갔다.
+
+#### 기능 플래그
+
+임시 `HOME` 의 Claude Code 2.1.341 이 받아 온 `cachedGrowthBookFeatures.tengu_agents_md_mod` 는 `true` 였다(API 키 세션). 설정 폴더의 `.claude.json` 에 `cachedFeatureFlags` · `cachedGrowthBookFeatures` 의 이 값을 `false` 로 심으면 mod 가 꺼진 판이 됐다(`AGENTS.md` 만 둔 폴더에서 표식 0번). 아래 확인의 「flag off」 판은 이렇게 만들었다.
+
+#### mod 가 넣는 파일(2.1.341, 설정 폴더 `~/.claude`)
+
+| 폴더에 둔 것 | 요청에 들어간 것 |
+|---|---|
+| 작업 폴더에 `AGENTS.md` 만 | `AGENTS.md`(`project instructions, checked into the codebase`) |
+| `~/work/AGENTS.md` · `repo/AGENTS.md` · `repo/a/AGENTS.md` · `repo/a/b/AGENTS.md`, 작업 폴더 `repo/a/b` | 네 개 모두, 루트 쪽부터. 저장소 루트 위의 `~/work/AGENTS.md` 도 들어갔다 |
+| 같은 폴더에 `AGENTS.md` 와 `.claude/AGENTS.md` | 둘 다, `AGENTS.md` 먼저 |
+| `repo/CLAUDE.md` 와 `repo/a/AGENTS.md`, 작업 폴더 `repo/a` | `CLAUDE.md` 만 |
+| `AGENTS.md` 와 `CLAUDE.local.md` | 둘 다 없음(`settingSources` 에 `local` 이 없어 `CLAUDE.local.md` 도 넣지 않았다) |
+| `AGENTS.md` 와 `.claude/CLAUDE.md` · 저장소 위 `~/work/CLAUDE.md` | 그 `CLAUDE.md` 만 |
+| `AGENTS.md` 와 작업 폴더 아래 `sub/CLAUDE.md` | `AGENTS.md` |
+| `AGENTS.md` 와 설정 폴더의 `CLAUDE.md`(사용자 CLAUDE.md) | 둘 다 |
+| 하위 폴더 `sub/deep/x.txt` 를 `Read` | 다음 요청에 `sub/AGENTS.md` · `sub/deep/AGENTS.md`. `Write` 로는 더하지 않았다 |
+| 자기 `CLAUDE.md` 가 있는 하위 폴더의 파일을 `Read` | 그 폴더의 `CLAUDE.md` 만 |
+| 작업 폴더 밖(형제 폴더)의 파일을 `Read` | 더하지 않았다 |
+| `CLAUDE.md` 가 `@AGENTS.md` 를 import | `CLAUDE.md` 와 `AGENTS.md`, 한 번씩 |
+
+claude-peer 의 조건(설정 폴더 `~/.claude-peer/claude-config`, 그 안의 `CLAUDE.md` 는 `~/.claude/CLAUDE.md` 의 링크, 작업 폴더가 `HOME` 아래)에서 2.1.341 은 `AGENTS.md` 를 넣지 않았다. `~/.claude/CLAUDE.md` 를 `HOME` 폴더의 `.claude/CLAUDE.md` 로 세어 「경로 위의 CLAUDE 파일」로 판정한 것이다. 2.1.349 는 같은 조건에서 `AGENTS.md` 를 넣었다. peer-bridge-main 이 2026-12-15 ~ 16 에 잰 「API 키 세션에서 켜지지 않는다」는 이 판정과 맞는다. 사용자 `CLAUDE.md` 자체는 두 판 모두 `memoryFiles` 에 `User` 하나(`.claude-peer/claude-config/CLAUDE.md`)이고 요청 본문에 한 번이다(`exp5.mjs`).
+
+#### Claude Code 가 넣은 것을 실행 중에 알아내는 방법
+
+| 후보 | mod 로 넣은 `AGENTS.md` | `@AGENTS.md` import | 쓸 수 있는 시점 |
+|---|---|---|---|
+| `InstructionsLoaded` SDK 코드 hook | 오지 않았다 | 오지 않았다 | - |
+| `InstructionsLoaded` settings command hook | 오지 않았다 | `include` 로 왔다 | - |
+| `getContextUsage()` 의 `memoryFiles` | 있다 | 있다 | 프롬프트 전, 그리고 `UserPromptSubmit` hook 안 |
+| 같은 것, `Read` 뒤 `PostToolUse` hook 안 | 하위 폴더 것은 아직 없다 | - | - |
+
+`getContextUsage()` 를 골랐다. `detail` 기본값 `'full'` 은 부를 때마다 `/v1/messages/count_tokens` 요청 세 건을 보냈고, `detail: 'summary'` 는 0건이며 `memoryFiles` 는 같았다. 그래서 `'summary'` 를 쓴다. 하위 폴더 파일은 `PostToolUse` 시점에 알 수 없으므로 시작 때의 판정을 따른다. 시작 파일을 Claude Code 가 하나도 넣지 않았으면(mod 가 이 세션에서 `AGENTS.md` 를 넣지 않는다는 뜻이다) 하위 폴더 파일도 claude-peer 가 넣고, 시작 파일이 없으면 하위 폴더 파일을 넣지 않는다. Claude Code 에 묻지 못하면 넣지 않고 경고를 낸다(`[claude-peer] Claude Code did not report its instruction files; not added: …`). 「API 키 세션은 mod 가 꺼져 있다」 같은 고정 규칙을 두지 않은 이유는 위 표에서 2.1.341 과 2.1.349 의 결과가 달랐기 때문이다.
+
+#### 넣는 자리
+
+| 자리 | 같은 query 안 | resume 한 다음 query | compact 뒤 | 판정 시점 |
+|---|---|---|---|---|
+| Claude Code 의 CLAUDE.md | messages[0] | messages[0](요청마다 새로 붙인다) | messages[0] | - |
+| `systemPrompt` `append` | system | system | system | 프로세스를 띄우기 전. `memoryFiles` 를 알기 전이다 |
+| `UserPromptSubmit` `additionalContext` | Claude Code 2.1.341 이 environment 와 같은 system 역할 메시지에 넣는다 | transcript 에 `hook_additional_context` 로 남아 다시 들어간다 | 사라진다 | `memoryFiles` 를 안 뒤 |
+
+`UserPromptSubmit` · `SessionStart`(`source: 'compact'`) · `PostToolUse`(`Read`) 의 `additionalContext` 를 골랐다. `systemPrompt` 는 판정보다 먼저 정해야 하고, 프로젝트 파일 내용을 system prompt 에 올리게 된다. hook 의 단점 두 가지는 이렇게 막았다.
+- 다음 query 에서 반복: `UserPromptSubmit` 에서 transcript 의 마지막 `compact_boundary` 뒤 `hook_additional_context` 를 읽어, 같은 경로 · 같은 내용(SHA-256 앞 12자)이 있으면 넣지 않는다. 내용이 바뀌면 새로 넣는다.
+- compact 뒤 사라짐: Claude Code 는 compact 뒤 SDK 코드 hook `SessionStart` 를 `source: 'compact'` 로 부른다(query 시작 때는 부르지 않았다). 그때 transcript 를 다시 읽고 빠진 파일을 넣는다. 같은 query 의 `UserPromptSubmit` 가 넣은 글은 compact 뒤에도 남으므로 transcript 를 읽지 않고 비우면 두 번이 됐다(아래 확인 4 의 깬 판).
+
+프롬프트 캐시: hook 의 글은 그 세션의 첫 요청부터 같은 자리에 남으므로 다음 요청의 앞부분이 같다. compact 는 원래 캐시를 새로 쓴다.
+
+실제 경로가 자기 폴더 밖인 링크(`AGENTS.md` → `~/secret.txt`)는 claude-peer 가 넣지 않는다(`src/conventions.mjs` `agentsMdIn`). Claude Code 의 mod 는 두 판 모두 그 링크를 따라가 내용을 넣었다(flag on, 사용자 CLAUDE.md 없음).
+
+#### 확인
+
+| # | 명령 | 정상 판 | 깬 판 |
+|---|---|---|---|
+| 1 | `check.mjs <repo> agentsOnly ask` · `card` | 마지막 요청 `{"CLUSER-0011":1,"AGROOT-0001":1}`. `ask` 의 본문에 `added by claude-peer` 1번 | `UserPromptSubmit` 가 `{}` 를 반환: `{"CLUSER-0011":1}` |
+| 2 | `check.mjs <repo> importing ask` · `card` | `{"CLUSER-0011":1,"CLROOT-0002":1,"AGROOT-0001":1}` | 판정이 늘 `claude-peer` 를 내게 함: `"AGROOT-0001":2` |
+| 2b | 사용자 CLAUDE.md 없이 flag on / off, `agentsOnly ask` | on: `AGROOT` 1번, Claude Code 머리말 1 · claude-peer 머리말 0. off: claude-peer 머리말 1 | 위 깬 판, flag on: `"AGROOT-0001":2` |
+| 3 | `check.mjs <repo> untrusted ask` · `card`, `agentsOnly noctx` | `{"CLUSER-0011":1}`, `--no-context` 는 표식 0 | hook 을 늘 걺: `untrusted` 둘 다 `AGROOT` 1번, `--no-context` 1번 |
+| 4 | `ancestors` · `ancestorsBlocked` · `nested` · `nestedOwn` · `outside` · `linkOut` · `linkIn` ask | `AGWORK` · `AGROOT` · `AGDOTC` · `AGSUBA` 한 번씩 / `CLAUDE.local.md` 가 있으면 0 / Read 뒤 `AGNEST` · `AGDEEP` 한 번씩 / 자기 `CLAUDE.md` 가 있는 폴더는 `CLNEST` 만 / 형제 폴더 0 / 밖 링크 0, 안 링크 1. 링크 두 경우를 뺀 것은 2.1.349 실행 파일(`CLAUDE_PEER_CLAUDE_EXECUTABLE`)로도 같은 수 | 링크 거르기를 뺌: `"SECRET-0021":1` |
+| 4b | `check2.mjs <repo>`(같은 thread 의 query 세 개, 셋째가 compact 로 시작) | 세 query 모두 `AGROOT` 1번. 셋째 앞에 내용을 바꾸면 compact 뒤 바뀐 내용 1번 | transcript 를 읽지 않음: 둘째부터 2번. `SessionStart` 가 `{}`: compact 뒤 0번. `SessionStart` 가 transcript 를 읽지 않음(내용을 바꾼 판): compact 뒤 2번 |
+| 5 | `node docs/05-agents-md-probe.mjs <SDK 폴더> [agents-only\|import]` | 0.3.341 `agents-only`: `verdict: once-by-claude-peer`. 0.3.341 `import` · 0.3.349 두 입력: `verdict: once-by-claude-code` | import 입력에서 판정이 `once-by-claude-peer` 에서 `once-by-claude-code` 로 바뀌었다 |
+| 6 | `check.mjs <repo> <case> doctor` | `AGENTS.md:    ~/work/repo/AGENTS.md (claude-peer adds it)` / `(Claude Code loads it)` / `none (~/work/repo/CLAUDE.md is on the path, so Claude Code's AGENTS.md mod loads none)` / `(not added: folder not trusted)` / 문맥 끔 `off (context off)`. messages 요청 0건 | `detail` 기본값: messages 요청 3건(`count_tokens`) |
+| 7 | `real.mjs <repo>`(실제 API, haiku) | `judgement: work/repo/AGENTS.md by claude-peer`, 답 `"PELICAN-7301"`, $0.001250 | - |
+
+`npm test`: 59개 통과, 종료 코드 0. 비용: 실제 API $0.001250(확인 7 한 번).
+
+#### SDK 판을 올릴 때
+
+P1 이 SDK 를 0.3.349 로 올릴 때처럼 `@anthropic-ai/claude-agent-sdk` 판을 바꾸면, 새 판을 job tmp 같은 저장소 밖 폴더에 설치하고 아래를 돌린다. 모의 API 와 지어낸 키를 쓰므로 비용은 0 이다.
+
+```
+node docs/05-agents-md-probe.mjs <SDK 폴더> agents-only
+node docs/05-agents-md-probe.mjs <SDK 폴더> import
+```
+
+`<SDK 폴더>` 는 `node_modules/@anthropic-ai/claude-agent-sdk` 를 가진 폴더다. 마지막 줄이 판정이다.
+
+| 마지막 줄 | 뜻 | 할 일 |
+|---|---|---|
+| `verdict: once-by-claude-peer` | Claude Code 가 넣지 않았고 claude-peer 가 한 번 넣었다 | 없음 |
+| `verdict: once-by-claude-code` | Claude Code 가 넣었고 claude-peer 는 넣지 않았다 | 없음 |
+| `verdict: twice` | 두 번 들어갔다. Claude Code 가 넣은 파일을 claude-peer 의 판정(`getContextUsage()` 의 `memoryFiles`)이 알아내지 못했다 | `memoryFiles` 를 대신할 판정 방법을 찾는다 |
+| `verdict: missing` | 들어가지 않았다 | probe 의 `memoryFiles` 줄과 `judgement` 줄을 본다 |
+| `verdict: error` | query 가 실패했다 | probe 의 stderr 를 본다 |
+
+`import` 입력은 판과 관계없이 `once-by-claude-code` 여야 한다. 첫 줄 `claude-code-only: marks=… memoryFiles=…` 는 claude-peer 없이 Claude Code 만 돌린 결과다. `agents-only` 입력에서 이 값이 앞 판과 다르면 위 「mod 가 넣는 파일」 표를 새 판으로 다시 잰다.
+
 ## 3. 대응표
 
 | 기능 | 0.2.2 | 0.3.0 |

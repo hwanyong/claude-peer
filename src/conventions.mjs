@@ -287,8 +287,10 @@ function claudeMdIn(dir, homeReal) {
   return null;
 }
 
+// A link whose real path is outside dir is left out: an AGENTS.md linked to ~/.ssh/id_ed25519 would
+// otherwise send that file to the API.
 function agentsMdIn(dir) {
-  return AGENTS_MD_NAMES.map((name) => path.join(dir, name)).filter(isFile);
+  return AGENTS_MD_NAMES.map((name) => path.join(dir, name)).filter((file) => isFile(file) && isPathInside(dir, realKey(file)));
 }
 
 // The AGENTS.md files of a session in cwd at its start, by real path, root first. claudeMd is the
