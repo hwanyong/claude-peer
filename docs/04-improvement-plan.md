@@ -124,10 +124,11 @@ Agent SDK 의 입력 `priority` 를 2026-12-16 에 실측했다(SDK 0.3.341, hai
 
 ### E2 Bash 도구의 비대화형 env
 
-- 문제: Bash 도구가 git 자격 증명 · ssh 암호 · 페이저 · 편집기를 기다리면 턴이 시간 제한까지 멈춘다. `buildEngineEnv`(`src/engine.mjs:268`)는 그런 변수를 하나도 넣지 않는다.
-- 해결: `buildEngineEnv` 에 Gemini CLI · Crush · Codex 가 쓰는 값을 넣는다: `GIT_TERMINAL_PROMPT=0` · `GIT_ASKPASS=` · `SSH_ASKPASS=` · `GH_PROMPT_DISABLED=1` · `GCM_INTERACTIVE=never` · `PAGER=cat` · `GIT_PAGER=cat` · `GH_PAGER=cat` · `GIT_EDITOR=false` · `EDITOR=false` · `VISUAL=false` · `DEBIAN_FRONTEND=noninteractive`. 시간 제한은 엔진의 `BASH_DEFAULT_TIMEOUT_MS` · `BASH_MAX_TIMEOUT_MS` 로 정한다(이름이 실행 파일에 있는 것만 확인했다. 동작은 P0).
-- 결과: 대화형 프롬프트를 기다리는 명령이 바로 실패해 모델에 오류로 돌아간다.
-- P0 측정(3절 「자격 증명 없는 원격의 git」 · 「`Options.env` 의 비대화형 변수 12개」)은 위 문제 문장과 맞지 않는다: 변수가 없는 지금 엔진에서도 git 이 50 ms 안에 실패했고, 12개 중 `GIT_ASKPASS` · `SSH_ASKPASS` · `GIT_EDITOR` 는 넣어도 Bash 자식의 값이 바뀌지 않았다. E2 를 그대로 할지는 카드 k71 의 질문으로 올렸다.
+- 문제: Bash 도구의 명령에는 제어 터미널이 없고 stdin 이 EOF 라서, 터미널 프롬프트(git 자격 증명 · ssh 암호 · `read`)는 지금도 기다리지 않고 바로 실패한다(3절 「자격 증명 없는 원격의 git」: 50 ms 안에 「could not read Username …: Device not configured」). 남은 것은 두 가지다. 오류 문구가 원인(대화형 프롬프트를 막았다는 것)을 말하지 않는다. tty 밖의 프롬프트(Git Credential Manager 의 GUI 창 등)는 tty 가 없어도 뜰 수 있는데 이 Mac 에 GCM 이 없어 재지 않았다. `buildEngineEnv`(`src/engine.mjs:268`)는 그런 변수를 하나도 넣지 않는다.
+- 해결: `buildEngineEnv` 에 3절에서 Bash 자식에 그 값으로 보인 9개를 넣는다: `GIT_TERMINAL_PROMPT=0` · `GH_PROMPT_DISABLED=1` · `GCM_INTERACTIVE=never` · `PAGER=cat` · `GIT_PAGER=cat` · `GH_PAGER=cat` · `EDITOR=false` · `VISUAL=false` · `DEBIAN_FRONTEND=noninteractive`. 시간 제한은 엔진의 `BASH_DEFAULT_TIMEOUT_MS` · `BASH_MAX_TIMEOUT_MS` 를 따른다(3절 「Bash 시간 제한」: 기본 120,000 ms 뒤 백그라운드로 옮긴다).
+- 넣지 않는 것: `GIT_ASKPASS=` · `SSH_ASKPASS=` 는 `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` 이 값과 관계없이 지워 Bash 자식에 보이지 않았다. `GIT_EDITOR=false` 는 Claude Code 가 `true` 로 덮어 값이 바뀌지 않았다(메시지 없는 `git commit` 은 이미 「Aborting commit due to empty commit message.」로 끝난다). 셋 다 효과가 없는 값이라 넣지 않는다.
+- 결과: git 자격 증명 오류가 「terminal prompts disabled」로 원인을 말하고, GCM 이 있는 Mac 에서 GUI 창을 띄우지 않는다.
+- 결정: 2026-12-16 카드 k71 의 질문(c4)에 메인 세션이 이 범위(9개)로 답했다(c5).
 
 ### E3 묻기 권한 모드와 거부 사유
 
