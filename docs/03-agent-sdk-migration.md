@@ -490,6 +490,25 @@ node docs/05-agents-md-probe.mjs <SDK 폴더> import
 
 `import` 입력은 판과 관계없이 `once-by-claude-code` 여야 한다. 첫 줄 `claude-code-only: marks=… memoryFiles=…` 는 claude-peer 없이 Claude Code 만 돌린 결과다. `agents-only` 입력에서 이 값이 앞 판과 다르면 위 「mod 가 넣는 파일」 표를 새 판으로 다시 잰다.
 
+### 2.12 0.3.1 배포 확인
+
+2026-12-16 에 카드 k74 에서 쟀다. publish 전이다. 0.3.0 뒤의 배포 대상 변경은 2.11절(프로젝트 `AGENTS.md`)과 README 다. 조건은 2.10절과 같다(`npm install -g <tarball> --prefix <job tmp>/prefix`, `env -i`, 임시 `HOME`, 격리 `pbridged`, `doctor` 는 더미 키, `ask` 는 실제 API haiku). 임시 `HOME` 은 `/private/tmp` 아래에 뒀다. 실제 홈 폴더 아래에 두면 `~/.claude/CLAUDE.md` 가 작업 폴더의 경로 위에 있게 된다.
+
+| # | 항목 | 결과 | 대조(실패해야 하는 판) |
+|---|---|---|---|
+| 1 | `claude-peer --version` | `0.3.1`, 종료 코드 0 | - |
+| 2 | `claude-peer doctor --context`, 신뢰한 폴더(`AGENTS.md` 만), 임시 `HOME` 에 `.claude/CLAUDE.md` 있음 | `AGENTS.md: … (claude-peer adds it)`, 실행 파일은 prefix 안의 2.1.341 | 신뢰하지 않은 폴더: `(not added: folder not trusted)`. 임시 `HOME` 에 `.claude/CLAUDE.md` 가 없는 판: `(Claude Code loads it)` |
+| 3 | `claude-peer ask … --context --max-turns 1` | 확인용 단어 `MARLIN-7431`, `turns=1`, 종료 코드 0 | 신뢰하지 않은 폴더: `Stopped: reached max_turns limit (1).`, 종료 코드 1 |
+| 4 | tarball 파일 목록 | 16개. `docs/` · `test/` · `kanban/` · `.claude/` 로 시작하는 파일 0개 | 같은 정규식을 `git ls-files` 에 적용하면 13개 |
+
+3번에 `--max-turns 1` 을 준 이유: 그 옵션 없이는 haiku 가 도구로 `AGENTS.md` 를 읽어 신뢰하지 않은 폴더에서도 같은 단어를 답했다(`turns=3`).
+
+크기(macOS arm64):
+- tarball `claude-peer-0.3.1.tgz` 96,404 B, 파일 16개, 풀면 313.5 kB, shasum `543208ddb7a764b6bee9a7201d2cfea1914fc0ed`.
+- 설치: 패키지 106개. `npm install <tarball>` 뒤 `du -sh node_modules` 375M, 전역 prefix 설치의 `du -sh <prefix>` 380M. SDK 판은 2.10절과 같은 0.3.341 이고, `du` 값은 설치 방법에 따라서도 달랐다(실행 파일 패키지가 `npm ci` 설치에서 301M, `npm install` 에서 306M, 전역 prefix 에서 311M. 파일 크기는 313,691,088 B).
+
+`npm test`: 59개 통과, 종료 코드 0. 비용: 실제 API $0.010854(`ask` 여섯 번).
+
 ## 3. 대응표
 
 | 기능 | 0.2.2 | 0.3.0 |
