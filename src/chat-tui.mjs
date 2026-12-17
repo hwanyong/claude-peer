@@ -18,6 +18,7 @@ import {
   wrapTextWithAnsi,
 } from '@earendil-works/pi-tui';
 import { displayText } from './display-text.mjs';
+import { EVENTS } from './events.mjs';
 import { settledMarkdown } from './markdown-stream.mjs';
 
 const ESC = '\x1b[';
@@ -392,8 +393,8 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
     if (!evt || typeof evt !== 'object') return;
     const label = threadLabel(evt.threadId);
     switch (evt.type) {
-      case 'turn.start':
-      case 'turn.input': {
+      case EVENTS.TURN_START:
+      case EVENTS.TURN_INPUT: {
         if (evt.origin == 'background') {
           if (!label) view.backgroundTurns += 1;
           addLine(dim(`${label ? `[${label}] ` : ''}(a background command ended; Claude continues)`));
@@ -404,11 +405,11 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
           view.echoes.splice(echo, 1);
           return;
         }
-        const kind = evt.type == 'turn.input' ? 'steer' : evt.delivery == 'queue' ? null : evt.delivery;
+        const kind = evt.type == EVENTS.TURN_INPUT ? 'steer' : evt.delivery == 'queue' ? null : evt.delivery;
         addUserMessage(displayText(evt.prompt ?? ''), [label, kind].filter(Boolean).join(' ') || null);
         return;
       }
-      case 'text.delta': {
+      case EVENTS.TEXT_DELTA: {
         let stream = view.streams.get(evt.threadId);
         if (!stream) {
           if (label) history.addChild(new Text(dim(`[${label}]`), 1, 0));
@@ -420,7 +421,7 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
         render();
         return;
       }
-      case 'tool.start': {
+      case EVENTS.TOOL_START: {
         finishStream(evt.threadId);
         const tool = new ToolCall(view, evt);
         if (evt.id) view.tools.set(evt.id, tool);
@@ -428,7 +429,7 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
         render();
         return;
       }
-      case 'tool.end': {
+      case EVENTS.TOOL_END: {
         const tool = view.tools.get(evt.id);
         if (!tool) return;
         tool.end(evt);
@@ -436,7 +437,7 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
         render();
         return;
       }
-      case 'turn.end': {
+      case EVENTS.TURN_END: {
         finishStream(evt.threadId);
         view.costUsd += Number(evt.costUsd) || 0;
         if (!label) {
@@ -450,25 +451,25 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
         render();
         return;
       }
-      case 'permission.request':
+      case EVENTS.PERMISSION_REQUEST:
         view.permissions.push(evt);
         if (view.permissions.length == 1) showPrompt();
         render();
         return;
-      case 'permission.resolved':
+      case EVENTS.PERMISSION_RESOLVED:
         if (view.instructing == evt.requestId) endInstruction();
         if (view.permissions[0]?.requestId == evt.requestId) showPrompt();
         view.permissions = view.permissions.filter((p) => p.requestId != evt.requestId);
         render();
         return;
-      case 'config.updated':
+      case EVENTS.CONFIG_UPDATED:
         if (evt.settings) view.settings = { ...evt.settings };
         render();
         return;
-      case 'peer.inbound':
+      case EVENTS.PEER_INBOUND:
         addLine(dim(`[peer <- ${displayText(evt.senderHandle || evt.from || '?')}] ${displayText(evt.preview || '')}`));
         return;
-      case 'query.waiting':
+      case EVENTS.QUERY_WAITING:
         notify(`waiting for a free query (--max-queries ${evt.maxQueries})`);
         return;
       default:
