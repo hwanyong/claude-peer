@@ -31,8 +31,17 @@ function codePointLabel(ch) {
   return `U+${ch.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}`;
 }
 
+// Control characters other than newline and tab. A model's answer, a tool's output or a peer's message
+// could carry ESC sequences that move the cursor or recolor lines, and so draw over the permission prompt
+// or the status line; they are shown as U+XXXX instead. Line separators end a line in some terminals.
+const CONTROL = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029]/gu;
+
+// Text from outside (events, tool input and output, settings) as it is drawn. The new TUI's own styles
+// are added after it: a styled string must not go through it, as its ESC would be shown as U+001B.
 export function displayText(text) {
   return String(text ?? '')
+    .replace(/\r\n/g, '\n')
+    .replace(CONTROL, codePointLabel)
     .normalize('NFC')
     .replace(CONJOINING_JAMO, (ch) => COMPATIBILITY_JAMO.get(ch) ?? codePointLabel(ch));
 }

@@ -87,6 +87,10 @@ const DECISION_LABELS = Object.freeze({
   deny_with_instruction: 'Deny and tell Claude what to do instead',
 });
 
+// Milliseconds after a permission prompt appears in which its keys do nothing: a number or Enter typed
+// for the editor just as the prompt appeared must not answer it.
+const PROMPT_GUARD_MS = 400;
+
 // Lines of one tool call shown by Ctrl+O; the rest is counted.
 const TOOL_LINES_MAX = 200;
 
@@ -170,7 +174,7 @@ class PermissionPrompt {
     if (reason) lines.push(...wrapTextWithAnsi(dim(`   ${displayText(reason)}`), width));
     request.decisions.forEach((decision, i) => {
       const label = ` ${i + 1}. ${DECISION_LABELS[decision] ?? decision}`;
-      lines.push(truncateToWidth(i == this.view.choice ? inverse(label) : label, width));
+      lines.push(truncateToWidth(this.view.choiceMoved && i == this.view.choice ? inverse(label) : label, width));
     });
     if (this.view.instructing) lines.push(cyan(' Type what Claude should do instead and press Enter. Esc goes back.'));
     return lines;
@@ -188,8 +192,8 @@ class StatusLines {
   render(width) {
     const view = this.view;
     const s = view.settings;
-    const parts = [s.model || '?'];
-    if (s.effort) parts.push(`effort ${s.effort}`);
+    const parts = [displayText(s.model || '?')];
+    if (s.effort) parts.push(`effort ${displayText(s.effort)}`);
     parts.push(permissionMode(s));
     // what changes while a turn runs comes before what stays: a narrow line is cut from the end
     parts.push(`queue ${view.queued.filter((q) => !q.started).length}`);
@@ -197,9 +201,9 @@ class StatusLines {
     parts.push(`context ${view.context ? `${view.context.percentage}%` : '-'}`);
     parts.push(`$${Number(view.costUsd).toFixed(4)}`);
     if (Number(s.maxBudgetUsd) > 0) parts.push(`limit $${Number(s.maxBudgetUsd).toFixed(2)}/task`);
-    parts.push(view.handle || 'no peer-bridge');
+    parts.push(displayText(view.handle || 'no peer-bridge'));
     return [
-      truncateToWidth(` ${displayText(parts.join(' · '))}`, width),
+      truncateToWidth(` ${parts.join(' · ')}`, width),
       truncateToWidth(dim(` ${displayText(view.notice || KEY_HINT)}`), width),
     ];
   }
@@ -235,7 +239,11 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
     tools: new Map(),
     // permission.request events waiting for an answer; the first is shown
     permissions: [...(snapshot.pendingPermissions || [])],
+    // the answer ↑/↓ chose; Enter takes it only once the user moved it (no answer is chosen by default)
     choice: 0,
+    choiceMoved: false,
+    // when the shown request appeared (PROMPT_GUARD_MS)
+    promptShownAt: Date.now(),
     // requestId of the permission request whose instruction the editor takes (deny_with_instruction)
     instructing: null,
     // the editor's text while it takes an instruction, put back afterwards
@@ -268,8 +276,9 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
     view.notice = text;
     render();
   };
-  const addLine = (text) => {
-    history.addChild(new Text(displayText(text), 1, 0));
+  // line: a styled line; each value in it from outside has gone through displayText
+  const addLine = (line) => {
+    history.addChild(new Text(line, 1, 0));
     render();
   };
   const addUserMessage = (text, label = null) => {
@@ -278,7 +287,8 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
     history.addChild(box);
     render();
   };
-  const threadLabel = (threadId) => (threadId && threadId != THREAD ? threadId : null);
+  // a thread other than THREAD (a peer's), as drawn
+  const threadLabel = (threadId) => (threadId && threadId != THREAD ? displayText(threadId) : null);
 
   const finishStream = (threadId) => {
     const stream = view.streams.get(threadId);
@@ -306,7 +316,7 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
     try {
       await clientConn.request(method, { prompt: text, threadId: THREAD }, 0);
     } catch (err) {
-      addLine(red(`[error] ${method}: ${err.message}`));
+      addLine(red(`[error] ${method}: ${displayText(err.message)}`));
     } finally {
       view.inflight.delete(id);
       view.queued = view.queued.filter((q) => q.id != id);
@@ -318,7 +328,7 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
     try {
       await clientConn.request('session.permission', { requestId, decision, ...(message ? { message } : {}) });
     } catch (err) {
-      addLine(red(`[error] session.permission: ${err.message}`));
+      addLine(red(`[error] session.permission: ${displayText(err.message)}`));
     }
   };
 
@@ -327,6 +337,13 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
     editor.setText(view.draft);
     view.draft = '';
     render();
+  };
+
+  // A request became the shown one: no answer chosen, and its keys wait PROMPT_GUARD_MS.
+  const showPrompt = () => {
+    view.choice = 0;
+    view.choiceMoved = false;
+    view.promptShownAt = Date.now();
   };
 
   const choose = (index) => {
@@ -394,7 +411,7 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
       case 'text.delta': {
         let stream = view.streams.get(evt.threadId);
         if (!stream) {
-          if (label) history.addChild(new Text(dim(`[${displayText(label)}]`), 1, 0));
+          if (label) history.addChild(new Text(dim(`[${label}]`), 1, 0));
           stream = new AnswerStream();
           view.streams.set(evt.threadId, stream);
           history.addChild(stream.component);
@@ -427,7 +444,7 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
           const next = view.queued.find((q) => !q.started);
           if (evt.origin != 'background' && next) next.started = true;
         }
-        if (evt.error) addLine(red(`${label ? `[${label}] ` : ''}[error] ${evt.error}`));
+        if (evt.error) addLine(red(`${label ? `[${label}] ` : ''}[error] ${displayText(evt.error)}`));
         else if (evt.stopReason == 'interrupted') addLine(dim(`${label ? `[${label}] ` : ''}(interrupted)`));
         if (!label) refreshContext();
         render();
@@ -435,13 +452,13 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
       }
       case 'permission.request':
         view.permissions.push(evt);
-        if (view.permissions.length == 1) view.choice = 0;
+        if (view.permissions.length == 1) showPrompt();
         render();
         return;
       case 'permission.resolved':
         if (view.instructing == evt.requestId) endInstruction();
+        if (view.permissions[0]?.requestId == evt.requestId) showPrompt();
         view.permissions = view.permissions.filter((p) => p.requestId != evt.requestId);
-        view.choice = 0;
         render();
         return;
       case 'config.updated':
@@ -449,7 +466,7 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
         render();
         return;
       case 'peer.inbound':
-        addLine(dim(`[peer <- ${evt.senderHandle || evt.from || '?'}] ${evt.preview || ''}`));
+        addLine(dim(`[peer <- ${displayText(evt.senderHandle || evt.from || '?')}] ${displayText(evt.preview || '')}`));
         return;
       case 'query.waiting':
         notify(`waiting for a free query (--max-queries ${evt.maxQueries})`);
@@ -488,19 +505,22 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
 
     const request = view.permissions[0];
     if (request && !view.instructing) {
+      const settled = Date.now() - view.promptShownAt >= PROMPT_GUARD_MS;
       const number = Number(data);
       if (Number.isInteger(number) && number >= 1 && number <= request.decisions.length) {
-        choose(number - 1);
+        if (settled) choose(number - 1);
         return { consume: true };
       }
       if (matchesKey(data, 'up') || matchesKey(data, 'down')) {
         const step = matchesKey(data, 'up') ? -1 : 1;
-        view.choice = (view.choice + step + request.decisions.length) % request.decisions.length;
+        view.choice = view.choiceMoved ? (view.choice + step + request.decisions.length) % request.decisions.length : 0;
+        view.choiceMoved = true;
         render();
         return { consume: true };
       }
       if (matchesKey(data, 'enter')) {
-        choose(view.choice);
+        if (settled && view.choiceMoved) choose(view.choice);
+        else notify(`Answer the permission prompt: 1 ~ ${request.decisions.length}, or ↑/↓ then Enter`);
         return { consume: true };
       }
     }
@@ -510,7 +530,7 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
         return { consume: true };
       }
       if (!view.working()) return undefined;
-      clientConn.request('session.interrupt', { threadId: THREAD }).catch((err) => addLine(red(`[error] session.interrupt: ${err.message}`)));
+      clientConn.request('session.interrupt', { threadId: THREAD }).catch((err) => addLine(red(`[error] session.interrupt: ${displayText(err.message)}`)));
       return { consume: true };
     }
     if (matchesKey(data, 'tab') && view.working() && !view.instructing && editor.getText().trim()) {
@@ -531,7 +551,7 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
           if (res?.settings) view.settings = { ...res.settings };
           render();
         })
-        .catch((err) => addLine(red(`[error] session.configure: ${err.message}`)));
+        .catch((err) => addLine(red(`[error] session.configure: ${displayText(err.message)}`)));
       return { consume: true };
     }
     if (matchesKey(data, 'ctrl+o')) {
@@ -553,7 +573,7 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
     return composed == data ? undefined : { data: composed };
   });
 
-  addLine(`${bold('claude-peer')} ${dim(snapshot.cwd || process.cwd())}`);
+  addLine(`${bold('claude-peer')} ${dim(displayText(snapshot.cwd || process.cwd()))}`);
   if (!view.settings.hasApiKey) {
     addLine(red('No API key: set CLAUDE_PEER_API_KEY or ~/.config/claude-peer/.env, or enter one with `claude-peer tui --classic` (Settings).'));
   }

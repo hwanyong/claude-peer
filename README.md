@@ -74,7 +74,7 @@ The conversation screen draws in the terminal's main screen: finished answers an
 | Ctrl+O | Show or hide the input and output of tool calls |
 | Ctrl+L | Redraw |
 
-In the ask mode a tool call that writes waits for a permission prompt with number keys: 1 allow once, 2 allow the same request (the same tool on the same file or command) for the rest of the session, 3 deny, 4 deny and type what Claude should do instead. The status line shows the model, effort, permission mode, queued prompts, context window use, the session's cost and the per-task limit, and the peer-bridge handle. Slash commands and the settings modal are in `tui --classic` for now.
+In the ask mode a tool call that writes waits for a permission prompt with number keys: 1 allow once, 2 allow the same request (the same tool on the same file or command) for the rest of the session, 3 deny, 4 deny and type what Claude should do instead. Keys typed in the first 0.4 s after the prompt appears are ignored, and Enter answers only after ↑/↓ chose an answer, so a number or Enter typed for the editor does not answer it. Text from the model, tools and peers is drawn with its control characters (ESC and the other C0 and C1 codes, except newline and tab) shown as `U+XXXX`. The status line shows the model, effort, permission mode, queued prompts, context window use, the session's cost and the per-task limit, and the peer-bridge handle. Slash commands and the settings modal are in `tui --classic` for now.
 
 `tui --classic` and `attach`:
 
