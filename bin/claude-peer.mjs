@@ -26,6 +26,7 @@ import {
   projectMemoryDir,
   resolveBrokerSockPath,
   resolveClaudeExecutable,
+  runChatTui,
   runInteractiveTui,
   settingSourcesFor,
   summarizeUsage,
@@ -56,6 +57,7 @@ const BOOLEAN_FLAGS = new Set([
   'json',
   'probe-api',
   'no-bridge',
+  'classic',
   'probe',
   'context',
   'no-context',
@@ -143,7 +145,9 @@ function printHelp() {
 
 Usage:
   claude-peer serve --name <role> [options]      Run as a peer-bridge worker (+ attachable session)
-  claude-peer tui [--name <role>] [--no-bridge]  Interactive TUI (registers on peer-bridge unless --no-bridge)
+  claude-peer tui [--name <role>] [--no-bridge] [--classic]
+                                                 Interactive TUI (registers on peer-bridge unless --no-bridge);
+                                                 --classic runs the old full-screen TUI
   claude-peer attach [<name|session_id>]         Attach a TUI to a running serve/tui/card session
   claude-peer sessions [--json]                  List active local sessions
   claude-peer models [--probe] [--json]          List available models (+ pricing, optional live probe)
@@ -206,6 +210,8 @@ Options:
   --sock <path>            peer-bridge broker socket path (default: sock_path of "pbridge daemon status --json")
   --origin <mode>          Peer origin: spawned (default) | attached
   --no-bridge              (tui) Do not register on peer-bridge; local-only mode
+  --classic                (tui) The old full-screen TUI (Settings form, /slash commands) instead of the
+                           conversation screen
   --probe                  (models) Run a tiny engine query with each model
   --probe-api              (doctor) Run a tiny engine query to verify the executable, API key and API
   --json                   Machine-readable JSON output (card: one line with sessionId, shortId,
@@ -861,7 +867,9 @@ async function runTui(flags) {
 
   try {
     clientConn = await connectSessionClient({ sockPath: sessionHost.sockPath });
-    await runInteractiveTui({ clientConn });
+    // The conversation screen (src/chat-tui.mjs); --classic keeps the old TUI until P5 removes it.
+    if (flags.classic) await runInteractiveTui({ clientConn });
+    else await runChatTui({ clientConn });
   } finally {
     try {
       clientConn?.close();

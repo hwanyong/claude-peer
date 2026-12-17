@@ -552,6 +552,21 @@ export class EngineTaskRunner {
     return { interrupted: await live.interrupt() };
   }
 
+  // The context window use of threadId's query (session.context): { percentage, totalTokens,
+  // maxTokens, model } from Claude Code's getContextUsage with detail 'summary', which answers from the
+  // last response's usage and sends no token-count request. null when the thread has no open query
+  // (none started yet, or closed when idle) or Claude Code did not answer.
+  async contextUsage(threadId) {
+    const live = this._threads.get(threadId)?.live;
+    if (!live || live.inputEnded) return null;
+    try {
+      const usage = await live.contextUsage();
+      return { percentage: usage.percentage, totalTokens: usage.totalTokens, maxTokens: usage.rawMaxTokens, model: usage.model };
+    } catch {
+      return null;
+    }
+  }
+
   // A tool call of thread's query in the ask mode (src/engine.mjs askingCanUseTool). A request the
   // local user allowed for the session runs at once; any other is sent as permission.request and waits
   // for answerPermission. signal aborts when the turn is stopped: the request is then answered as

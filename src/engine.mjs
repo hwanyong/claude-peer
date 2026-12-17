@@ -649,6 +649,8 @@ function engineQueryOptions({
 //                          the SDK's interrupt() returned only once the background turn's response
 //                          ended, card k85), so the `claude` child is stopped as close() does and the
 //                          turn that answers a background command ends without a turn.end
+//   contextUsage()         Claude Code's getContextUsage({ detail: 'summary' }): the context window use
+//                          from the last response's usage, without a token-count request
 //   endInput()             no more input: Claude Code ends once its turns and background commands end
 //                          (measured: it waited for the background command and its turn)
 //   close()                stops the `claude` child now
@@ -876,6 +878,9 @@ export function openEngineQuery({
       state.interrupting = true;
       await running.interrupt();
       return true;
+    },
+    contextUsage() {
+      return record.contextUsage();
     },
     endInput() {
       state.inputEnded = true;

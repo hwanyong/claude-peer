@@ -70,3 +70,4 @@ export {
   renderTuiFrame,
   runInteractiveTui,
 } from './tui.mjs';
+export { runChatTui } from './chat-tui.mjs';

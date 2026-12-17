@@ -274,6 +274,12 @@ export class SessionHost {
         }
         return this.engine.answerPermission(requestId, { decision, message });
       }
+      // The context window use of a thread's query (EngineTaskRunner contextUsage): { context }, null
+      // while the thread has no open query.
+      case 'session.context': {
+        const { threadId = 'tui' } = params;
+        return { context: await this.engine.contextUsage(threadId) };
+      }
       case 'session.configure': {
         if (!this.configurable) {
           throw Object.assign(new Error('session.configure is not taken by this session: its settings come from its command line'), { code: -32601 });

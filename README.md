@@ -2,18 +2,18 @@
 
 **English** | [한국어](#한국어)
 
-> **claude-peer** is a coding agent for the Anthropic Claude API, built on the Claude Agent SDK. It runs autonomous AI coding tasks from the command line or as a background worker, streams results in a live terminal UI, and connects to the [peer-bridge](../peer-bridge) broker so multiple AI agents can collaborate. MIT licensed, Node.js; its npm dependencies are `@anthropic-ai/claude-agent-sdk` and `zod`.
+> **claude-peer** is a coding agent for the Anthropic Claude API, built on the Claude Agent SDK. It runs autonomous AI coding tasks from the command line or as a background worker, streams results in a live terminal UI, and connects to the [peer-bridge](../peer-bridge) broker so multiple AI agents can collaborate. MIT licensed, Node.js; its npm dependencies are `@anthropic-ai/claude-agent-sdk`, `zod` and `@earendil-works/pi-tui`.
 
 [![npm version](https://img.shields.io/npm/v/claude-peer.svg)](https://www.npmjs.com/package/claude-peer)
-[![Node.js >= 22.13.0](https://img.shields.io/badge/node-%3E%3D22.13.0-brightgreen)](package.json)
-[![dependencies: 2](https://img.shields.io/badge/dependencies-2-blue)](package.json)
+[![Node.js >= 22.19.0](https://img.shields.io/badge/node-%3E%3D22.19.0-brightgreen)](package.json)
+[![dependencies: 3](https://img.shields.io/badge/dependencies-3-blue)](package.json)
 [![license: MIT](https://img.shields.io/badge/license-MIT-lightgrey)](LICENSE)
 
 ## What is claude-peer?
 
 claude-peer is an **AI coding agent runtime** built on the Claude Agent SDK (`@anthropic-ai/claude-agent-sdk`). Each task is one SDK query, which the SDK runs in the Claude Code executable it installs (`src/engine.mjs`, `src/engine-runner.mjs`). claude-peer adds the peer-bridge connection, the TUI, card sessions, and its own limits on paths, tools and the settings Claude Code reads. It can:
 
-- Run as an **interactive TUI** with real-time SSE token streaming and live settings editing.
+- Run as an **interactive TUI** with real-time SSE token streaming, steer and queue while Claude works, and a permission prompt for the ask mode.
 - Run as a **background worker** (`serve`) that takes tasks from the local [peer-bridge](../peer-bridge) broker (`pbridged`) as a `custom:<name>` peer.
 - Execute coding tasks with Claude Code's tools `Read`, `Glob`, `Grep`, `Skill`, `Write`, `Edit` and `Bash`, and `peer_send` for peer messaging.
 
@@ -21,8 +21,8 @@ claude-peer is an **AI coding agent runtime** built on the Claude Agent SDK (`@a
 
 | | |
 |---|---|
-| **Runtime** | Node.js >= 22.13.0 (ESM) |
-| **Dependencies** | `@anthropic-ai/claude-agent-sdk` 0.3.349 (runs Claude Code 2.1.349), `zod` 4.6.7 |
+| **Runtime** | Node.js >= 22.19.0 (ESM) |
+| **Dependencies** | `@anthropic-ai/claude-agent-sdk` 0.3.349 (runs Claude Code 2.1.349), `zod` 4.6.7, `@earendil-works/pi-tui` 1.10.0 |
 | **API** | Anthropic Messages API, through Claude Code; `/v1/models` for the model list |
 | **Models** | All 14 Claude models: fable, opus, sonnet, haiku + full `/v1/models` list |
 | **Effort levels** | `low` \| `medium` \| `high` \| `xhigh` \| `max` |
@@ -50,15 +50,33 @@ cd claude-peer && npm install && node ./bin/claude-peer.mjs tui
 mkdir -p ~/.config/claude-peer
 cp .env.example ~/.config/claude-peer/.env   # CLAUDE_PEER_API_KEY=sk-ant-...
 
-# Option B: no key needed — the TUI opens the settings modal automatically
-claude-peer tui
+# Option B: no key needed; the classic TUI opens the settings modal automatically
+claude-peer tui --classic
 ```
 
 ### 2. Interactive mode (TUI)
 
 ```bash
-claude-peer tui        # streaming chat + tool timeline + live settings
+claude-peer tui            # conversation screen in the terminal's main screen
+claude-peer tui --classic  # the old full-screen TUI with the settings modal
 ```
+
+The conversation screen draws in the terminal's main screen: finished answers and tool calls stay in the terminal's scrollback, where the terminal's search and copy work. Your messages are drawn in a gray block (256-color background 238, text 255).
+
+| Key | Action |
+|---|---|
+| Enter | Send. While Claude works: steer, the text goes into the running turn |
+| Tab | While Claude works: queue, the text runs as its own turn after the running one |
+| Shift+Enter (terminals with the Kitty keyboard protocol), Ctrl+J | New line |
+| Esc | Stop the running turn |
+| Ctrl+C | Clear the input. Twice on an empty input: exit |
+| Shift+Tab | Permission mode: read-only, ask, write |
+| Ctrl+O | Show or hide the input and output of tool calls |
+| Ctrl+L | Redraw |
+
+In the ask mode a tool call that writes waits for a permission prompt with number keys: 1 allow once, 2 allow the same request (the same tool on the same file or command) for the rest of the session, 3 deny, 4 deny and type what Claude should do instead. The status line shows the model, effort, permission mode, queued prompts, context window use, the session's cost and the per-task limit, and the peer-bridge handle. Slash commands and the settings modal are in `tui --classic` for now.
+
+`tui --classic` and `attach`:
 
 - `Ctrl+S` / `/settings` — settings modal (model, effort, API key, base URL, read-only, budgets)
 - `/models` — fetch the live model list from Anthropic `/v1/models`
@@ -92,8 +110,9 @@ claude-peer doctor         # config, API key, broker
 |---|---|---|
 | `@anthropic-ai/claude-agent-sdk` | 0.3.349 | The engine: `query()` runs each task in Claude Code 2.1.349. npm installs the Claude Code executable for the platform as an optional dependency (`@anthropic-ai/claude-agent-sdk-<platform>-<arch>`) |
 | `zod` | 4.6.7 | The input schema of the `peer_send` tool (`createSdkMcpServer`) |
+| `@earendil-works/pi-tui` | 1.10.0 | The conversation screen of `tui` (`src/chat-tui.mjs`): main-screen rendering, the editor, markdown. It brings `marked`, `marked-cjk-friendly` and `get-east-asian-width` |
 
-Measured on macOS arm64 (2026-12-16): `npm install` of the `npm pack` file added 106 packages, and `du -sh node_modules` printed 384M. Of that, `@anthropic-ai/claude-agent-sdk-darwin-arm64` (the Claude Code executable) is 315M, `@anthropic-ai/sdk` 32M, `zod` 8.1M, `@modelcontextprotocol` 6.1M and `@anthropic-ai/claude-agent-sdk` 5.2M. The claude-peer package itself is 16 files, 97.3 kB packed and 315.7 kB unpacked (`npm pack --dry-run`).
+Measured on macOS arm64 (2026-12-17): `npm install` of the `npm pack` file added 110 packages, and `du -sh node_modules` printed 387M. Of that, `@anthropic-ai/claude-agent-sdk-darwin-arm64` (the Claude Code executable) is 315M, `@anthropic-ai/sdk` 32M, `zod` 8.1M, `@modelcontextprotocol` 6.1M, `@anthropic-ai/claude-agent-sdk` 5.2M and `@earendil-works/pi-tui` 2.9M. The claude-peer package itself is 19 files, 123.1 kB packed and 399.0 kB unpacked (`npm pack`).
 
 claude-peer runs the executable of the platform package. To run another one, set its path:
 
@@ -136,7 +155,7 @@ claude-peer uses peer-bridge only through its CLI and broker protocol.
 - Socket path: `--sock`, then `sockPath` in `config.json`, then `sock_path` of `pbridge daemon status --json` (`PBRIDGE_HOME` applies). If `pbridge` is not on `PATH` or prints no `sock_path`, the command fails and asks for `--sock`. On Windows `pbridge` is a script shim that is not run without a shell, so pass `--sock` or set `sockPath`.
 - Protocol: claude-peer registers only when `daemon.ping` answers `protocol_version` 1 (a broker without the field counts as 0). Otherwise `serve` exits with code 1, `tui` continues in local-only mode, and `doctor` reports it. Restart the broker: `pbridge daemon stop && pbridge daemon start`.
 - `claude-peer doctor` shows `sock_path`, how it was found (`sock_source`) and `protocol_version`.
-- A registered peer reports its model, effort and provider (`anthropic-api`, or the `host:port` of the base URL). When `/model`, `/effort`, `/baseurl` or the settings modal (in `tui` or `attach`) changes one of them, they are sent again with `peer.heartbeat`. A broker without these `peer.heartbeat` fields keeps the values from registration.
+- A registered peer reports its model, effort and provider (`anthropic-api`, or the `host:port` of the base URL). When `/model`, `/effort`, `/baseurl` or the settings modal (in `tui --classic` or `attach`) changes one of them, they are sent again with `peer.heartbeat`. A broker without these `peer.heartbeat` fields keeps the values from registration.
 
 ### Peer access control (`serve`, `tui`)
 
@@ -196,6 +215,8 @@ How an input goes into a running turn of its thread:
 | interrupt | `session.interrupt` | - | The running turn stops (`stopReason` `interrupted`) |
 
 With no turn running, steer, queue and replace all start a turn. A steer goes into a running turn only if the turn's query was opened with the same settings (read-only, model, limits); otherwise it waits for the turn to end and runs in a new query with its own settings, and a replace stops the running turn (`stopReason` `interrupted`) first. Each method takes `{ prompt, threadId }` (`threadId` defaults to `tui`; `session.interrupt` takes only `threadId`) and answers with the result of the turn the prompt went into, with `delivered` (`started` or `steered`) and `turnId`.
+
+`session.context` takes `{ threadId }` (default `tui`) and answers `{ context }`: the context window use of the thread's query, `{ percentage, totalTokens, maxTokens, model }` from Claude Code's `getContextUsage` with detail `summary`, which counts from the last response's usage and sends no token-count request. `context` is `null` while the thread has no open query. The status line of `tui` shows `percentage`.
 
 **Bash commands moved to the background.** Claude Code moves a Bash command that runs past its timeout (`BASH_DEFAULT_TIMEOUT_MS`, 120000 ms by default) to the background; when it ends, Claude Code runs one more turn to answer it. That turn's answer does not replace the task's answer:
 
@@ -332,7 +353,7 @@ Before 0.3.0, claude-peer read these files itself and put them in a context bloc
 
 ### Real-time streaming TUI
 
-SSE token streaming, a tool-execution timeline, and incoming peer-bridge tasks render on one screen. Background `serve` workers open a session socket automatically, so `claude-peer attach` (or `[Enter]` in `pbridge tui`) reconnects you at any time.
+SSE token streaming, a tool-execution timeline, and incoming peer-bridge tasks render on one screen. `tui` draws in the terminal's main screen, so finished messages stay in the terminal's scrollback; `tui --classic` and `attach` use the old full-screen TUI. Background `serve` workers open a session socket automatically, so `claude-peer attach` (or `[Enter]` in `pbridge tui`) reconnects you at any time.
 
 ### Card sessions (`card`)
 
@@ -415,13 +436,13 @@ These are separate from `CLAUDE_PEER_MAX_BUDGET_USD` / `CLAUDE_PEER_MAX_TURNS` (
 ## FAQ
 
 **Does claude-peer require any npm dependencies?**
-Yes, two: `@anthropic-ai/claude-agent-sdk` 0.3.349, which installs the Claude Code executable for the platform, and `zod` 4.6.7. See "Dependencies and install size".
+Yes, three: `@anthropic-ai/claude-agent-sdk` 0.3.349, which installs the Claude Code executable for the platform, `zod` 4.6.7, and `@earendil-works/pi-tui` 1.10.0 for the TUI. See "Dependencies and install size".
 
 **Which Claude models does claude-peer support?**
 All models exposed by the Anthropic `/v1/models` endpoint (14 as of 2026), including the aliases `fable`, `opus`, `sonnet` and `haiku`. Any other value is passed on as a model ID; a bare word with no hyphen or digit is rejected as an unknown model.
 
 **Can claude-peer run without an API key configured up front?**
-Yes. Running `claude-peer tui` without a key opens the settings modal, where you can enter the key, pick a model, and save to `~/.config/claude-peer/.env` or `~/.config/claude-peer/config.json`.
+Yes. Running `claude-peer tui --classic` without a key opens the settings modal, where you can enter the key, pick a model, and save to `~/.config/claude-peer/.env` or `~/.config/claude-peer/config.json`.
 
 **How do I keep claude-peer from modifying files?**
 `serve` is read-only unless started with `--allow-write`. For `tui` and `ask`, start with `--read-only` (or toggle `/readonly on` in the TUI). Tasks from peers are read-only unless `--allow-write` is set and the sender is listed in `--accept-from`. Only `Read`, `Glob`, `Grep`, `Skill` (with the convention context on) and (when registered on peer-bridge) `peer_send` remain available.
@@ -467,13 +488,13 @@ peer-bridge (`pbridged`) is a local broker that lets multiple AI coding agents (
 
 ## 한국어
 
-> **claude-peer**는 Claude Agent SDK 위에 만든 Anthropic Claude API 코딩 에이전트입니다. 명령줄 또는 백그라운드 워커로 자율 코딩 태스크를 실행하고, 실시간 스트리밍 TUI로 결과를 확인하며, [peer-bridge](../peer-bridge) 브로커에 연결해 여러 AI 에이전트가 협업할 수 있습니다. MIT 라이선스, Node.js. npm 의존성은 `@anthropic-ai/claude-agent-sdk` · `zod` 두 개입니다.
+> **claude-peer**는 Claude Agent SDK 위에 만든 Anthropic Claude API 코딩 에이전트입니다. 명령줄 또는 백그라운드 워커로 자율 코딩 태스크를 실행하고, 실시간 스트리밍 TUI로 결과를 확인하며, [peer-bridge](../peer-bridge) 브로커에 연결해 여러 AI 에이전트가 협업할 수 있습니다. MIT 라이선스, Node.js. npm 의존성은 `@anthropic-ai/claude-agent-sdk` · `zod` · `@earendil-works/pi-tui` 세 개입니다.
 
 ### claude-peer란?
 
 Claude Agent SDK(`@anthropic-ai/claude-agent-sdk`) 위의 코딩 에이전트 런타임입니다. 태스크 하나가 SDK query 하나이고, SDK 가 설치한 Claude Code 실행 파일이 그 query 를 실행합니다(`src/engine.mjs` · `src/engine-runner.mjs`). claude-peer 는 peer-bridge 연결 · TUI · 카드 세션과, 경로 · 도구 · Claude Code 가 읽는 설정의 제한을 더합니다.
 
-- **실시간 스트리밍 TUI**: SSE 토큰 스트리밍, 도구 실행 타임라인, 설정 직접 입력(`tui` / `attach`)
+- **실시간 스트리밍 TUI**: SSE 토큰 스트리밍, 도구 실행 타임라인, 작업 중 steer · queue, 묻기 모드의 승인 대화(`tui`), 설정 직접 입력(`tui --classic` / `attach`)
 - **백그라운드 워커**: 로컬 peer-bridge 브로커(`pbridged`)에 `custom:<name>` 피어로 직결, 수신 태스크 자동 실행(`serve`)
 - **도구**: Claude Code 의 `Read` · `Glob` · `Grep` · `Skill` · `Write` · `Edit` · `Bash` 와 peer 메시지용 `peer_send`
 
@@ -483,7 +504,7 @@ Claude Agent SDK(`@anthropic-ai/claude-agent-sdk`) 위의 코딩 에이전트 �
 npm install -g claude-peer
 # clone 에서 실행하면: git clone https://github.com/hwanyong/claude-peer.git && cd claude-peer && npm install
 
-# API 키 설정: 사용자 설정 폴더에 .env 작성 또는 키 없이 TUI 실행(설정 모달이 자동으로 열림)
+# API 키 설정: 사용자 설정 폴더에 .env 작성 또는 키 없이 claude-peer tui --classic 실행(설정 모달이 자동으로 열림)
 mkdir -p ~/.config/claude-peer
 cp .env.example ~/.config/claude-peer/.env    # CLAUDE_PEER_API_KEY=sk-ant-...
 claude-peer tui
@@ -515,8 +536,9 @@ claude-peer attach coder
 |---|---|---|
 | `@anthropic-ai/claude-agent-sdk` | 0.3.349 | 엔진. `query()` 가 태스크마다 Claude Code 2.1.349 를 실행한다. npm 은 플랫폼의 Claude Code 실행 파일을 optional dependency(`@anthropic-ai/claude-agent-sdk-<platform>-<arch>`)로 설치한다 |
 | `zod` | 4.6.7 | `peer_send` 도구의 입력 스키마(`createSdkMcpServer`) |
+| `@earendil-works/pi-tui` | 1.10.0 | `tui` 의 대화 화면(`src/chat-tui.mjs`): main screen 렌더링 · 편집기 · 마크다운. `marked` · `marked-cjk-friendly` · `get-east-asian-width` 를 함께 설치한다 |
 
-macOS arm64 실측(2026-12-16): `npm pack` 파일을 `npm install` 하면 패키지 106개가 추가되고 `du -sh node_modules` 는 384M 이다. 그중 `@anthropic-ai/claude-agent-sdk-darwin-arm64`(Claude Code 실행 파일) 315M, `@anthropic-ai/sdk` 32M, `zod` 8.1M, `@modelcontextprotocol` 6.1M, `@anthropic-ai/claude-agent-sdk` 5.2M 이다. claude-peer 패키지 자체는 파일 16개, 압축 97.3 kB, 풀면 315.7 kB 다(`npm pack --dry-run`).
+macOS arm64 실측(2026-12-17): `npm pack` 파일을 `npm install` 하면 패키지 110개가 추가되고 `du -sh node_modules` 는 387M 이다. 그중 `@anthropic-ai/claude-agent-sdk-darwin-arm64`(Claude Code 실행 파일) 315M, `@anthropic-ai/sdk` 32M, `zod` 8.1M, `@modelcontextprotocol` 6.1M, `@anthropic-ai/claude-agent-sdk` 5.2M, `@earendil-works/pi-tui` 2.9M 이다. claude-peer 패키지 자체는 파일 19개, 압축 123.1 kB, 풀면 399.0 kB 다(`npm pack`).
 
 claude-peer 는 플랫폼 패키지의 실행 파일을 실행한다. 다른 실행 파일을 쓰려면 경로를 준다.
 
@@ -613,6 +635,8 @@ claude-peer doctor --json   # read_only, allow_write, accept_from
 | interrupt | `session.interrupt` | - | 진행 중인 턴을 멈춘다(`stopReason` `interrupted`) |
 
 돌고 있는 턴이 없으면 steer · queue · replace 모두 턴을 시작한다. steer 는 진행 중인 턴의 query 가 같은 설정(read-only · 모델 · 한도)으로 열렸을 때만 그 턴에 들어간다. 설정이 다르면 그 턴이 끝나기를 기다려 자기 설정의 새 query 에서 돌고, replace 는 진행 중인 턴을 먼저 멈춘다(`stopReason` `interrupted`). 각 메서드는 `{ prompt, threadId }` 를 받고(`threadId` 기본값 `tui`, `session.interrupt` 는 `threadId` 만), 입력이 들어간 턴의 결과를 `delivered`(`started` 또는 `steered`) · `turnId` 와 함께 돌려준다.
+
+`session.context` 는 `{ threadId }`(기본값 `tui`)를 받고 `{ context }` 를 돌려준다. 그 스레드 query 의 컨텍스트 창 사용량 `{ percentage, totalTokens, maxTokens, model }` 이고, Claude Code 의 `getContextUsage`(detail `summary`)가 마지막 응답의 usage 로 세며 토큰 계산 요청을 보내지 않는다. 스레드에 열린 query 가 없으면 `context` 가 `null` 이다. `tui` 의 상태 줄이 `percentage` 를 보인다.
 
 **백그라운드로 옮겨진 Bash 명령.** Claude Code 는 시간 제한(`BASH_DEFAULT_TIMEOUT_MS`, 기본 120000 ms)을 넘긴 Bash 명령을 백그라운드로 옮기고, 그 명령이 끝나면 턴을 하나 더 돈다. 그 턴의 답은 작업의 답을 바꾸지 않는다.
 
