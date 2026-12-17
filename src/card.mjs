@@ -19,7 +19,7 @@ import path from 'node:path';
 import { NO_RUNNING_TURN, createEngineRunner, finishReason, formatCacheHitRatio, summarizeUsage } from './engine-runner.mjs';
 import { EVENTS } from './events.mjs';
 import { dropParentSessionEnv } from './child-env.mjs';
-import { SessionHost } from './session.mjs';
+import { SessionHost, removeSessionFiles } from './session.mjs';
 
 export const CARD_EXECUTOR = 'claude-peer';
 // Executor state contract 1 v1 (the document belongs to skill-kanban). exitReason is null while the
@@ -652,8 +652,9 @@ function remainingLimits(state, usedTurns, spentUsd) {
 // background commands have ended.
 // The session socket (cardInputs, card k79, docs/executor-contract.md section 8): attach sees the
 // events and sends inputs. A steer goes into the running task's turn and its model calls count in that
-// task's turns; any other prompt is queued and runs as a task of its own after the running one (before
-// the --between-turns command runs again), counted against the limits as every task is.
+// task's turns; any other prompt, and a steer that turn did not take, is queued and runs as a task of
+// its own after the running one (before the --between-turns command runs again), counted against the
+// limits as every task is.
 // Returns the process exit code.
 export async function runCardWorker({ sessionId, prompt, cfg, dir = resolveCardsDir() }) {
   process.env.UK_SESSION_ID = sessionId;
@@ -673,11 +674,14 @@ export async function runCardWorker({ sessionId, prompt, cfg, dir = resolveCards
     maxBudgetUsd: state.maxBudgetUsd,
     maxTurns: state.maxTurns,
     includePartialMessages: false,
+    recallLateSteers: true,
   });
   const inputs = cardInputs(engine);
-  // A card without its socket still runs as before: attach is the only thing it lacks.
-  let host = new SessionHost({ sessionId, name: state.name, engine, cwd: state.cwd, threadId: THREAD_ID, inputs, configurable: false });
+  // A card without its socket still runs as before: attach is the only thing it lacks, and the state
+  // file has no sockPath.
+  let host = null;
   try {
+    host = new SessionHost({ sessionId, name: state.name, engine, cwd: state.cwd, threadId: THREAD_ID, inputs, configurable: false });
     await host.start();
     state.sockPath = host.sockPath;
     writeCardState(dir, state);
@@ -686,15 +690,20 @@ export async function runCardWorker({ sessionId, prompt, cfg, dir = resolveCards
     host = null;
   }
 
-  // The socket goes before the final state is written: once the state is final no input is taken.
-  const finish = async (patch) => {
-    inputs.end(`card session ${state.shortId} ended: ${patch.state}`);
-    await host?.stop();
-    Object.assign(state, { pid: null, status: null, endedAt: Date.now(), sockPath: null }, patch);
-    writeCardState(dir, state);
-    process.stderr.write(
-      `[claude-peer card] ${state.shortId} state=${state.state} exitReason=${state.exitReason} cost=$${Number(state.costUsd).toFixed(6)} cache=${formatCacheHitRatio(state.usage?.cache_hit_ratio)}\n`,
-    );
+  // Once: a signal during the final write does not write it again. Inputs are refused first, and the
+  // socket is closed (after the refusals are sent) before the final state is written.
+  let finishing = null;
+  const finish = (patch) => {
+    finishing ??= (async () => {
+      inputs.end(`card session ${state.shortId} ended: ${patch.state}`);
+      await host?.stop();
+      Object.assign(state, { pid: null, status: null, endedAt: Date.now() }, 'sockPath' in state ? { sockPath: null } : {}, patch);
+      writeCardState(dir, state);
+      process.stderr.write(
+        `[claude-peer card] ${state.shortId} state=${state.state} exitReason=${state.exitReason} cost=$${Number(state.costUsd).toFixed(6)} cache=${formatCacheHitRatio(state.usage?.cache_hit_ratio)}\n`,
+      );
+    })();
+    return finishing;
   };
   // Ends the --between-turns command that is running now.
   let stopBetweenTurns = null;
@@ -706,6 +715,7 @@ export async function runCardWorker({ sessionId, prompt, cfg, dir = resolveCards
     process.on(signal, async () => {
       if (stopping) return;
       stopping = true;
+      inputs.end(`card session ${state.shortId} ended: stopped`);
       await stopBetweenTurns?.(signal);
       await engine.abort();
       await finish({ state: 'stopped', exitReason: 'stopped', costUsd: engine.totalCostUsd, usage: engine.getUsageSummary() });
@@ -742,16 +752,14 @@ export async function runCardWorker({ sessionId, prompt, cfg, dir = resolveCards
         writeCardState(dir, state);
       }
     });
-    // Before the state is final the session's query is ended: done waits for the Bash commands it moved
-    // to the background and the turns Claude Code runs when they end (their cost counts), failed and
-    // blocked stop it at once.
-    const endEngine = async (ended) => {
+    // Before the state is final the inputs are refused and the session's query is ended: done waits for
+    // the Bash commands it moved to the background and the turns Claude Code runs when they end (their
+    // cost counts), failed and blocked stop it at once.
+    const end = async (ended) => {
+      inputs.end(`card session ${state.shortId} ended: ${ended.state}`);
       if (ended.state === 'done') await engine.close();
       else await engine.abort();
       if (stopping) await new Promise(() => {});
-    };
-    const end = async (ended) => {
-      await endEngine(ended);
       await finish({ ...ended, costUsd: engine.totalCostUsd, sessionCostUsd: previousSessionCostUsd, usage: engine.getUsageSummary() });
     };
     // The next task: { prompt, waiter } (waiter: the attach input the task runs, if it is one).
@@ -769,6 +777,9 @@ export async function runCardWorker({ sessionId, prompt, cfg, dir = resolveCards
       inputs.taskRunning = true;
       const result = await engine.runTask(next.prompt, { threadId: THREAD_ID, session, previousSessionCostUsd, onTranscriptPath });
       inputs.taskRunning = false;
+      // The steers sent into the task's turn are answered, taken back (queued) or, if Claude Code ran
+      // one as a turn of its own, counted (cardInputs) before anything depends on the totals.
+      await inputs.settle();
       next.waiter?.resolve(result);
       // A task ended by a stop (engine.abort) does not decide the state: the signal handler writes it.
       if (stopping) await new Promise(() => {});
@@ -777,14 +788,16 @@ export async function runCardWorker({ sessionId, prompt, cfg, dir = resolveCards
       if (result.transcriptPath) session = { resume: sessionId };
       Object.assign(state, { costUsd: engine.totalCostUsd, sessionCostUsd: previousSessionCostUsd, usage: engine.getUsageSummary() });
       writeCardState(dir, state);
-      const ended = finalState(result);
+      // The task's own end decides first; a done task is failed or blocked by a steer's own turn.
+      const own = finalState(result);
+      const ended = own.state === 'done' ? (inputs.failure ?? own) : own;
       if (ended.state === 'done' && inputs.hasQueued()) {
         next = inputs.takeQueued();
         continue;
       }
       if (ended.state !== 'done' || !state.betweenTurns) {
         await end(ended);
-        return result.isError ? 1 : 0;
+        return result.isError || ended.state !== 'done' ? 1 : 0;
       }
 
       const betweenTurns = async () => {
@@ -819,9 +832,12 @@ export async function runCardWorker({ sessionId, prompt, cfg, dir = resolveCards
       if (out.prompt !== undefined) {
         // trimmed as 0.2.2's runTurn trimmed every prompt (the command's output ends with a newline)
         next = { prompt: out.prompt.trim(), waiter: null };
-      } else if (inputs.hasQueued()) {
+      } else if (out.idle) {
+        // the command printed nothing and an attach input came
         next = inputs.takeQueued();
       } else {
+        // The command's exit code ends the session (contract: done for 4, failed for any other failure);
+        // the queued inputs are refused.
         await end(out);
         return out.state === 'done' ? 0 : 1;
       }
@@ -836,26 +852,61 @@ export async function runCardWorker({ sessionId, prompt, cfg, dir = resolveCards
 // Where the inputs of a card's session socket go (SessionHost inputs). The card's loop starts every
 // turn (runCardWorker), so an input never starts one by itself:
 //   steer         goes into the running task's turn (EngineTaskRunner intoRunningTurn); with no task
-//                 running it is queued. A steer Claude Code took only after that turn ended ran a turn
-//                 of its own, whose turns count as extraTurns
+//                 running it is queued. A steer that turn did not take is taken back by the engine
+//                 (recallLateSteers, delivered 'recalled') and queued first; the turns and cost of a turn
+//                 it had already started, which the engine's interrupt ended, count as extraTurns and in
+//                 the cost. A steer Claude Code ran as a turn of its own all the same (delivered
+//                 'started') counts the same way, and a failure or limit of that turn ends the card
+//                 (failure)
 //   queue, prompt queued: the loop runs it as the next task, and its RPC answers with that task's result
 //   replace       not taken: it would end the running task, which is session.interrupt
 //   interrupt     ends the running task's turn (finish_reason interrupted: failed / error)
-// end() refuses every later input and the queued ones.
+// settle() resolves once every steer sent so far has its result. end() refuses every later input and
+// the queued ones.
 function cardInputs(engine) {
   const queued = [];
+  const inflight = new Set();
   let ended = null;
+  const enqueue = (prompt, { first = false } = {}) =>
+    new Promise((resolve, reject) => {
+      const item = { prompt, waiter: { resolve, reject } };
+      if (first) queued.unshift(item);
+      else queued.push(item);
+      inputs.onQueued?.();
+    });
+  // A steer sent into the running turn: its result, or a queued task's when it was taken back.
+  const steer = async (prompt) => {
+    let requeued = null;
+    const sent = (async () => {
+      const result = await engine.runTask(prompt, { threadId: THREAD_ID, delivery: 'steer', intoRunningTurn: true });
+      if (result.delivered === 'steered') return result;
+      inputs.extraTurns += result.turns;
+      if (result.delivered === 'recalled') {
+        requeued = ended ? Promise.reject(new Error(ended)) : enqueue(prompt, { first: true });
+        return null;
+      }
+      const after = finalState(result);
+      if (after.state !== 'done') inputs.failure ??= after;
+      return result;
+    })();
+    // In flight until the engine has answered it: a taken-back steer then waits as a queued task, which
+    // runs only after settle().
+    inflight.add(sent);
+    const done = () => inflight.delete(sent);
+    sent.then(done, done);
+    const result = await sent;
+    return result ?? (await requeued);
+  };
   const inputs = {
     taskRunning: false,
     extraTurns: 0,
+    // the final state patch of a steer's own turn that did not end done
+    failure: null,
     onQueued: null,
     hasQueued: () => queued.length > 0,
     takeQueued: () => queued.shift(),
-    enqueue(prompt) {
-      return new Promise((resolve, reject) => {
-        queued.push({ prompt, waiter: { resolve, reject } });
-        inputs.onQueued?.();
-      });
+    async settle() {
+      while (inflight.size) await Promise.allSettled([...inflight]);
     },
     async runTask(prompt, { delivery }) {
       if (ended) throw new Error(ended);
@@ -864,19 +915,17 @@ function cardInputs(engine) {
       }
       if (delivery === 'steer' && inputs.taskRunning) {
         try {
-          const result = await engine.runTask(prompt, { threadId: THREAD_ID, delivery: 'steer', intoRunningTurn: true });
-          if (result.delivered === 'started') inputs.extraTurns += result.turns;
-          return result;
+          return await steer(prompt);
         } catch (err) {
           if (err?.code !== NO_RUNNING_TURN) throw err;
         }
       }
-      return inputs.enqueue(prompt);
+      return enqueue(prompt);
     },
     interrupt: () => engine.interrupt(THREAD_ID),
     end(reason) {
-      ended = reason;
-      for (const item of queued.splice(0)) item.waiter.reject(new Error(reason));
+      ended ??= reason;
+      for (const item of queued.splice(0)) item.waiter.reject(new Error(ended));
     },
   };
   return inputs;
@@ -908,14 +957,16 @@ export async function stopCard({ dir = resolveCardsDir(), id }) {
   if (isCardProcessAlive(card.pid, card.sessionId)) signalGroup('SIGKILL');
 
   const current = readCardState(dir, card.sessionId);
-  if (current.state !== 'stopped' || current.pid !== null) {
+  // A worker that got SIGKILL left its session socket and the state's sockPath.
+  if (current.sockPath) removeSessionFiles(path.dirname(current.sockPath), card.sessionId);
+  if (current.state !== 'stopped' || current.pid !== null || current.sockPath) {
     Object.assign(current, {
       state: 'stopped',
       exitReason: 'stopped',
       pid: null,
       status: null,
       endedAt: current.endedAt ?? Date.now(),
-    });
+    }, current.sockPath ? { sockPath: null } : {});
     writeCardState(dir, current);
   }
   return { state: current, wasRunning: true };

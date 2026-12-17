@@ -130,14 +130,16 @@ Anthropic Messages API 의 프롬프트 캐싱 문서(Prompt caching · `usage` 
 
 ## 8. 카드의 세션 소켓
 
-2026-12-17 카드 k79 가 `docs/04-improvement-plan.md` 6절 H3 으로 정했다. 카드 worker(`claude-peer card-worker`, `src/card.mjs` `runCardWorker`)는 `serve` · `tui` 와 같은 `SessionHost` 를 띄운다. 이벤트는 6절과 같고 `threadId` 는 `card` 다.
+2026-12-17 카드 k79 가 `docs/04-improvement-plan.md` 6절 H3 으로 정했고, 같은 날 검토 카드 k87 의 결과로 고쳤다. 카드 worker(`claude-peer card-worker`, `src/card.mjs` `runCardWorker`)는 `serve` · `tui` 와 같은 `SessionHost` 를 띄운다. 이벤트는 6절과 같고 `threadId` 는 `card` 다.
 
 ### 경로와 수명
 
 - 소켓은 세션 폴더(`CLAUDE_PEER_SESSION_DIR`, 없으면 `/tmp/claude-peer-<uid>`)의 `<카드 sessionId>.sock` 이다. 세션 메타데이터 `<카드 sessionId>.json` 의 `name` 은 카드의 `--name` 이므로 `claude-peer attach <카드 이름 또는 카드 sessionId>` 로 붙는다. `claude-peer sessions` 에도 보인다.
-- 카드 상태 파일에 `sockPath` 필드를 더했다. worker 가 소켓을 연 뒤 그 경로를 적고, 카드가 끝날 때(`done` · `failed` · `blocked` · `stopped`) 소켓 · 메타데이터 · 이벤트 로그를 지운 뒤 `null` 로 적는다. 소켓을 지우는 일은 마지막 상태를 쓰기 전에 하므로, 상태가 마지막 값이면 소켓 파일은 없다. SIGKILL 로 끝난 worker 의 파일은 다음에 `SessionHost` 를 여는 프로세스가 지운다(pid 가 없는 메타데이터).
+- 카드 상태 파일에 `sockPath` 필드를 더했다. worker 가 소켓을 연 뒤 그 경로를 적는다. 카드가 끝날 때(`done` · `failed` · `blocked` · `stopped`) 소켓 · 메타데이터 · 이벤트 로그를 지운 뒤 마지막 상태와 함께 `null` 로 적는다. 그래서 상태가 마지막 값이면 소켓 파일은 없다.
+- `claude-peer stop` 이 SIGTERM 에 끝나지 않은 worker 에 SIGKILL 을 보냈으면, `stop` 이 그 세션의 파일을 지우고 `sockPath` 를 `null` 로 적는다. 그 밖의 이유로 SIGKILL 된 worker 는 `sockPath` 를 남기고, 파일은 다음에 `SessionHost` 를 여는 프로세스가 지운다(pid 가 없는 메타데이터). 그 사이 `attach` 는 pid 가 없는 세션을 고르지 않으므로 `No active session matching` 으로 끝난다.
+- 소켓을 열지 못하면 카드는 소켓 없이 지금처럼 돌고, worker 로그에 `[claude-peer card] <shortId> session socket not opened: <사유>` 를 적는다. 상태 파일에는 `sockPath` 키가 없다. 사유는 세 가지를 따로 낸다: 소켓 경로가 그 OS 의 unix 소켓 경로 한도(macOS 103 바이트, Linux 107 바이트)를 넘음(`CLAUDE_PEER_SESSION_DIR` 를 짧은 폴더로 주라는 문장을 붙인다), 살아 있는 다른 프로세스가 같은 session id 의 세션을 열고 있음(`already served by pid <n>`), 세션 폴더를 쓸 수 없음.
+- `SessionHost` 는 파일 이름으로 쓸 수 없는 session id(`/` 가 들어 있거나 `.` 으로 시작함)를 거절한다.
 - `cards --json` 은 바꾸지 않았다. 필드 22개의 차례 · 값이 k79 전과 같고 `sockPath` 는 내지 않는다. 세션 목록(P4)은 세션 폴더의 메타데이터를 읽는다.
-- 소켓을 열지 못하면(세션 폴더에 쓸 수 없음 등) 카드는 소켓 없이 지금처럼 돌고, worker 로그에 `[claude-peer card] <shortId> session socket not opened: <사유>` 를 적는다. 상태 파일의 `sockPath` 는 적지 않는다.
 
 ### 입력
 
@@ -145,21 +147,32 @@ Anthropic Messages API 의 프롬프트 캐싱 문서(Prompt caching · `usage` 
 
 | RPC | 카드 작업의 턴이 진행 중일 때 | 진행 중인 턴이 없을 때(between-turns 명령 · idle) |
 |---|---|---|
-| `session.steer` | 그 턴에 들어간다(`turn.input`). 답은 그 턴의 결과다(`delivered: "steered"`, 같은 `turnId`) | 대기열에 넣는다 |
+| `session.steer` | 그 턴에 들어간다(`turn.input`). 답은 그 턴의 결과다(`delivered: "steered"`, 같은 `turnId`). 그 턴이 받지 않았으면 대기열의 맨 앞에 넣는다(아래 「턴이 받지 않은 steer」) | 대기열에 넣는다. idle 이면 기다림을 바로 끝낸다 |
 | `session.queue` · `session.prompt` | 대기열에 넣는다 | 대기열에 넣는다. idle 이면 기다림을 바로 끝낸다 |
 | `session.replace` | 거절(-32602). `session.interrupt` 뒤 `session.queue` 를 쓴다 | 거절 |
 | `session.interrupt` | 진행 중인 턴을 멈춘다. 1절 `interrupted` 줄대로 카드는 `failed` · `error`, `detail` 은 `Stopped: interrupted.` | `{ interrupted: false }` |
 | `session.configure` | 거절(-32601). 카드의 설정 · 한도는 `card` 의 인자로 정한다 | 거절 |
 
 - 대기열의 입력은 지금 작업이 `done` 으로 끝나면 다음 작업으로 하나씩 돈다. between-turns 명령을 다시 돌리기 전에 돈다. `--between-turns` 가 없는 카드도 대기열이 빌 때까지 돈 뒤 끝난다. 그 RPC 의 답은 그 작업의 결과다.
-- 작업이 `done` 이 아니게 끝나거나 카드가 끝나면, 대기열에 남은 입력과 그 뒤의 입력은 `card session <shortId> ended: <state>` 오류로 끝난다.
+- between-turns 명령이 출력 없이 0 으로 끝났을 때(idle)만 대기열의 입력이 다음 작업이 된다. 명령이 4 · 그 밖의 종료 코드 · 신호 · timeout 으로 끝났으면 대기열과 상관없이 skill-kanban 계약대로 카드를 끝낸다(4: `done` · `finished`, 그 밖: `failed` · `error`).
+- 다음 작업을 시작하려는데 한도가 남지 않았으면, 그 작업이 대기열의 입력이면 그 RPC 는 `card session <shortId> is blocked: <turns|budget>`(-32000)으로 끝난다.
+- 카드가 끝나기로 정해지면 그 순간부터 새 입력과 대기열에 남은 입력은 `card session <shortId> ended: <state>`(-32000)로 끝난다. query 를 닫는 동안(백그라운드 명령을 기다리는 동안 포함) 온 입력도 같다. 소켓은 이 오류 응답을 클라이언트에 쓴 뒤 닫는다(`SessionHost.stop` 이 각 연결을 `end()` 하고 1초까지 기다린다).
 - 묻기 모드는 켜지지 않는다(4절). 카드의 엔진은 `askAllowed` 가 없다.
+- 옛 TUI(`attach`)는 `/steer <문장>` · `/queue <문장>` · `/interrupt` 를 보낸다. Enter 는 `session.prompt` 다. 들어간 steer 는 `You (steer) > <문장>` 으로 그린다(`turn.input`).
+- `attach` 머리 줄의 예산(`$<쓴 값>/$<한도>`)의 한도는 지금 작업의 남은 예산이다. 카드는 작업마다 남은 한도로 엔진 설정을 바꾸고(`config.updated`), 머리 줄은 그 값을 보인다. 카드 전체의 한도는 상태 파일의 `maxBudgetUsd` · `maxTurns` 다.
+
+### 턴이 받지 않은 steer
+
+Claude Code 는 steer 를 진행 중인 턴의 다음 모델 호출에 넣는다. 그 턴의 마지막 응답이 도착하는 중에 온 steer 는 넣을 다음 호출이 없어, 그대로 두면 같은 query 에서 따로 턴을 돈다. 그 턴은 query 를 연 작업의 `maxTurns` 를 새로 세므로 카드 전체 한도를 넘을 수 있다(k87 재현: `--max-turns 1` 에 API 요청 2번).
+
+그래서 카드의 엔진은 `recallLateSteers` 로 연다(`src/engine.mjs` `openEngineQuery`). 턴의 결과가 그 턴에 보낸 steer 를 받았다고 하지 않으면, 엔진은 바로 `interrupt({ cancelQueued: true })` 를 보낸다. Claude Code 는 대기열의 그 입력을 버리고 응답의 `cancelled` 에 적는다. 이미 그 입력으로 턴을 시작했으면 그 턴을 멈춘다. 어느 쪽이든 그 steer 의 작업 결과는 `delivered: "recalled"` 이고, 카드는 그 문장을 대기열의 맨 앞에 넣어 다음 작업으로 돌린다. 그 RPC 의 답은 그 작업의 결과다.
 
 ### 턴 수 셈
 
-카드의 `maxTurns` · `maxBudgetUsd` 는 그 카드의 모든 작업을 합친 한도이고, 작업마다 남은 값을 그 작업의 query 한도로 준다(k76). 소켓의 입력은 아래처럼 센다.
+카드의 `maxTurns` · `maxBudgetUsd` 는 그 카드의 모든 작업을 합친 한도이고, 작업마다 남은 값을 그 작업의 query 한도로 준다(k76).
 
-- steer 는 따로 세지 않는다. 진행 중인 턴에 들어가므로 그 입력이 부른 모델 호출은 그 작업의 결과 `turns`(SDK `num_turns`)에 들어가고, 그 작업의 남은 `maxTurns` 안에서 돈다.
-- 대기열의 입력은 다른 작업과 같다. 시작 전에 남은 한도를 보고, 다 썼으면 `blocked` 로 끝난다. 그 결과 `turns` 를 카드의 셈에 더한다.
-- steer 를 보낸 순간 턴이 진행 중이었지만 Claude Code 가 그 턴이 끝난 뒤에 받았으면, 그 입력은 같은 query 에서 따로 턴을 돈다(답의 `delivered: "started"`). 이 턴의 `turns` 도 카드의 셈에 더한다. 비용은 모든 턴처럼 `costUsd` 에 들어간다.
+- 턴에 들어간 steer 는 따로 세지 않는다. 그 입력이 부른 모델 호출은 그 작업의 결과 `turns`(SDK `num_turns`)에 들어가고, 그 작업의 남은 `maxTurns` 안에서 돈다.
+- 대기열의 입력과 턴이 받지 않은 steer 는 다른 작업과 같다. 시작 전에 남은 한도를 보고, 다 썼으면 `blocked` 로 끝난다. 그 결과 `turns` 를 카드의 셈에 더한다.
+- 작업이 끝나면 카드는 그 작업에 보낸 steer 가 모두 답을 받을 때까지(턴에 들어감 · 거둬들임 · 따로 돈 턴의 끝) 기다린 뒤 한도를 계산하고 끝낼지 정한다. 엔진의 interrupt 가 멈춘 턴의 `turns` · 비용도 카드의 셈에 더한다.
+- Claude Code 가 `cancel_queued` 를 모르는 판이라 steer 가 따로 턴을 돌았으면(`delivered: "started"`) 그 턴의 `turns` 와 비용을 카드의 셈에 더한다. 그 턴이 `done` 이 아닌 상태로 끝났으면(오류 · 한도) 카드는 그 상태로 끝난다. 이 경우 그 턴 하나가 남은 `maxTurns` 를 넘을 수 있다.
 - uk 계약(상태 파일 · `cards --json` 의 기존 필드와 값, `exitReason`, between-turns 명령의 종료 코드)은 바뀌지 않는다. 소켓으로 멈춘 턴은 SIGTERM 이 아니므로 `stopped` 가 아니라 1절 표의 `failed` · `error` 다.

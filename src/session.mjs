@@ -16,6 +16,19 @@ export function makeSessionId() {
 
 // A log without metadata cannot be attributed to a pid, so only its age tells it is stale.
 const ORPHAN_LOG_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+// The longest unix socket path the platform takes (sockaddr_un sun_path, less its NUL): 104 bytes on
+// macOS and the BSDs, 108 on Linux.
+const MAX_SOCKET_PATH_BYTES = process.platform === 'linux' ? 107 : 103;
+// A session id is a file name in the session folder.
+const SESSION_ID = /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/;
+// How long stop() waits for a client to read what was written to it before the socket is destroyed.
+const CLIENT_CLOSE_WAIT_MS = 1_000;
+
+// Removes the files of a session: socket, event log, and the metadata last (while it exists, a failed
+// removal is retried by the next start(), removeDeadSessions).
+export function removeSessionFiles(sessionDir, sessionId) {
+  for (const ext of ['.sock', '.jsonl', '.json']) fs.rmSync(path.join(sessionDir, sessionId + ext), { force: true });
+}
 
 function rpcError(code, message) {
   return { code, message };
@@ -42,6 +55,9 @@ export class SessionHost {
     configurable = true,
   } = {}) {
     if (!engine) throw new Error('SessionHost requires an "engine"');
+    if (typeof sessionId !== 'string' || !SESSION_ID.test(sessionId)) {
+      throw new Error(`Session id ${JSON.stringify(sessionId)} is not a file name: use letters, digits, ".", "_" and "-", not starting with "."`);
+    }
     this.sessionId = sessionId;
     this.name = name;
     this.engine = engine;
@@ -104,7 +120,16 @@ export class SessionHost {
         throw new Error(`Unsafe session directory "${this.sessionDir}"`);
       }
     }
+    const bytes = Buffer.byteLength(this.sockPath);
+    if (bytes > MAX_SOCKET_PATH_BYTES) {
+      throw new Error(`Session socket path ${this.sockPath} is ${bytes} bytes, over the ${MAX_SOCKET_PATH_BYTES} a unix socket path may have here; set CLAUDE_PEER_SESSION_DIR to a shorter folder`);
+    }
     removeDeadSessions(this.sessionDir);
+    // A live process's session of the same id keeps its socket (removeDeadSessions removed a dead one's).
+    const owner = readMetadataPid(this.metaPath);
+    if (owner !== null && owner !== process.pid && pidAlive(owner)) {
+      throw new Error(`Session ${this.sessionId} is already served by pid ${owner} (${this.sockPath})`);
+    }
     try {
       fs.rmSync(this.sockPath, { force: true });
     } catch {
@@ -282,7 +307,23 @@ export class SessionHost {
       this.unsubscribe();
       this.unsubscribe = null;
     }
-    for (const socket of this.clients) socket.destroy();
+    // Replies already given (a refusal of the session's end) are written before the sockets close:
+    // they are queued once the pending promise callbacks have run, and end() sends them before FIN.
+    await new Promise((resolve) => setImmediate(resolve));
+    await Promise.all(
+      [...this.clients].map(
+        (socket) =>
+          new Promise((resolve) => {
+            if (socket.destroyed) return resolve();
+            const timer = setTimeout(() => socket.destroy(), CLIENT_CLOSE_WAIT_MS);
+            socket.once('close', () => {
+              clearTimeout(timer);
+              resolve();
+            });
+            socket.end();
+          }),
+      ),
+    );
     this.clients.clear();
     if (this.server) {
       const server = this.server;
@@ -299,9 +340,17 @@ export class SessionHost {
         });
       }
     }
-    fs.rmSync(this.sockPath, { force: true });
-    fs.rmSync(this.metaPath, { force: true });
-    fs.rmSync(this.logPath, { force: true });
+    removeSessionFiles(this.sessionDir, this.sessionId);
+  }
+}
+
+// The pid of a session's metadata file, null when there is none or it cannot be read.
+function readMetadataPid(metaPath) {
+  try {
+    const pid = JSON.parse(fs.readFileSync(metaPath, 'utf8'))?.pid;
+    return Number.isInteger(pid) ? pid : null;
+  } catch {
+    return null;
   }
 }
 
@@ -332,8 +381,7 @@ function removeDeadSessions(sessionDir) {
       if (ext === '.json') {
         const meta = JSON.parse(fs.readFileSync(path.join(sessionDir, file), 'utf8'));
         if (meta?.sessionId !== id || pidAlive(meta.pid)) continue;
-        // metadata goes last: while it exists, a failed removal is retried by the next start()
-        for (const e of ['.sock', '.jsonl', '.json']) fs.rmSync(path.join(sessionDir, id + e), { force: true });
+        removeSessionFiles(sessionDir, id);
       } else if (!present.has(`${id}.json`)) {
         const logPath = path.join(sessionDir, file);
         if (Date.now() - fs.statSync(logPath).mtimeMs > ORPHAN_LOG_MAX_AGE_MS) fs.rmSync(logPath, { force: true });

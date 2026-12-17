@@ -394,6 +394,27 @@ export function createEngineRunner(cfg, overrides = {}) {
   });
 }
 
+// A task result of no turn (runTask): nothing ran and nothing was spent.
+function emptyResult(totalCostUsd = 0) {
+  return {
+    text: '',
+    isError: false,
+    denials: 0,
+    authFailed: false,
+    apiError: null,
+    turns: 0,
+    stopReason: null,
+    usage: { ...ZERO_USAGE },
+    costUsd: 0,
+    totalCostUsd,
+    sessionCostUsd: 0,
+    sessionId: null,
+    transcriptPath: null,
+    turnId: null,
+    background: false,
+  };
+}
+
 // The deliveries of an input (src/engine.mjs INPUT_PRIORITY): with a turn running in the thread, steer
 // goes into it, queue runs after it, replace ends it and runs instead.
 export const TASK_DELIVERIES = Object.freeze(['steer', 'queue', 'replace']);
@@ -426,6 +447,9 @@ export class EngineTaskRunner {
   //   includePartialMessages   stream the answer's text to the attach screen as it arrives
   //   askAllowed      the ask mode may be turned on (setting `ask`, updateSettings): only `tui` gives it.
   //                   serve, card and ask have no one to answer a permission request (E3)
+  //   recallLateSteers   a steer its turn did not take is taken back, not run as a turn of its own
+  //                   (src/engine.mjs openEngineQuery): its task resolves with delivered 'recalled'. Only a
+  //                   card gives it (src/card.mjs cardInputs)
   constructor({
     name = null,
     apiKey = '',
@@ -448,6 +472,7 @@ export class EngineTaskRunner {
     homeDir = os.homedir(),
     includePartialMessages = true,
     askAllowed = false,
+    recallLateSteers = false,
     logger = console,
   } = {}) {
     if (!cwd) throw new Error('EngineTaskRunner requires a "cwd"');
@@ -458,6 +483,7 @@ export class EngineTaskRunner {
     this.cwd = cwd;
     this.readOnly = Boolean(readOnly);
     this.askAllowed = Boolean(askAllowed);
+    this.recallLateSteers = Boolean(recallLateSteers);
     // The ask mode: a task that may write runs its write tools only after the local user allows each
     // call (permission.request, answerPermission). Off until updateSettings turns it on.
     this.ask = false;
@@ -905,6 +931,7 @@ export class EngineTaskRunner {
       pathToClaudeCodeExecutable: this.claudeExecutable || undefined,
       homeDir: this.homeDir,
       context: this.context,
+      recallLateSteers: this.recallLateSteers,
     });
     thread.live = opened;
     this._emit(makeEvent(EVENTS.QUERY_OPENED, { threadId: thread.id, resumed: thread.resumed }));
@@ -994,8 +1021,9 @@ export class EngineTaskRunner {
   // Resolves when the turn the task went into ends, to { text, isError, denials (tool calls refused in
   // the turn), authFailed, apiError, turns, stopReason, usage, costUsd (that turn), totalCostUsd (this process), sessionCostUsd (the session),
   // sessionId, transcriptPath, turnId (the uuid of the input that started the turn), background (false),
-  // delivered ('started' | 'steered': the task went into a turn another task started) }. Tasks steered
-  // into one turn get the same result.
+  // delivered ('started' | 'steered': the task went into a turn another task started | 'recalled': with
+  // recallLateSteers, a steer its turn did not take, taken back; turns and costUsd are those of the turn
+  // the interrupt ended, 0 when it never ran) }. Tasks steered into one turn get the same result.
   runTask(prompt, { threadId, readOnly = false, session = null, previousSessionCostUsd = 0, onTranscriptPath, delivery = 'queue', intoRunningTurn = false } = {}) {
     if (!threadId) throw new Error('runTask requires a "threadId"');
     if (!TASK_DELIVERIES.includes(delivery)) throw new Error(`runTask: unknown delivery "${delivery}"`);
@@ -1014,21 +1042,10 @@ export class EngineTaskRunner {
     if (!this.apiKey) {
       this._emit(makeEvent(EVENTS.TURN_START, { threadId, prompt }));
       const result = {
+        ...emptyResult(this.totalCostUsd),
         text: `Error: ${MISSING_API_KEY}`,
         isError: true,
-        denials: 0,
-        authFailed: false,
-        apiError: null,
-        turns: 0,
         stopReason: 'error',
-        usage: { ...ZERO_USAGE },
-        costUsd: 0,
-        totalCostUsd: this.totalCostUsd,
-        sessionCostUsd: 0,
-        sessionId: null,
-        transcriptPath: null,
-        turnId: null,
-        background: false,
         delivered: 'started',
       };
       this._emit(makeEvent(EVENTS.TURN_END, { threadId, finish_reason: finishReason(result), ...result, error: result.text }));
@@ -1059,11 +1076,14 @@ export class EngineTaskRunner {
         this.store?.forget(threadId);
         continue;
       }
+      // A steer taken back before it ran (recallLateSteers): no turn, no cost.
+      if (out.reason === 'recalled') return { ...emptyResult(this.totalCostUsd), delivered: 'recalled' };
       const result = out.task ?? this._turnResult(thread, out);
       // With queryIdleSec 0 the query closes when its turn ends, and the task resolves once its claude
       // child has exited, as before the query outlived a task: a caller can then remove the child's
       // folders. A query still running a turn or a background command stays open.
       if (this.queryIdleMs == 0) await this._closeQuiet(thread, live);
+      if (out.recalled) return { ...result, delivered: 'recalled' };
       return { ...result, delivered: result.turnId && result.turnId !== uuid ? 'steered' : 'started' };
     }
   }

@@ -635,6 +635,12 @@ function engineQueryOptions({
 //                    MCP tool (askingCanUseTool). request is { toolName, input, title, description,
 //                    decisionReason, blockedPath, oneTimeOnly }; signal aborts when the turn is stopped.
 //                    Without it the tools of `tools` run without asking (allowedTools)
+//   recallLateSteers a steer that the turn it was sent into did not take (the turn's result does not name
+//                    it) is taken back instead of running as a turn of its own: an interrupt with
+//                    cancel_queued drops it from Claude Code's queue, or ends the turn it already
+//                    started. Its input gets an outcome with recalled true (and, when it never ran,
+//                    reason 'recalled' and no result). A card uses it, whose loop starts every turn
+//                    (src/card.mjs, card k79)
 // Returns an object:
 //   send(text, delivery)   'steer' | 'queue' | 'replace' (INPUT_PRIORITY); returns { uuid, done }, done
 //                          resolving to the outcome (runEngineQuery's fields and userMessageUuids, task)
@@ -674,6 +680,7 @@ export function openEngineQuery({
   homeDir = os.homedir(),
   context = true,
   askPermission,
+  recallLateSteers = false,
 } = {}) {
   if (!cwd) throw new Error('openEngineQuery requires "cwd"');
   if (!env?.CLAUDE_CONFIG_DIR || !env.ANTHROPIC_API_KEY) throw new Error('openEngineQuery requires "env" from buildEngineEnv');
@@ -731,6 +738,9 @@ export function openEngineQuery({
   };
   // uuid -> resolve of the input's done promise
   const waiters = new Map();
+  // uuids of the steer inputs still waiting, and of the ones being taken back (recallLateSteers)
+  const steers = new Set();
+  const recalling = new Set();
   const changed = () => onStateChange?.();
 
   const outcomeOf = (result, extra = {}) => ({
@@ -765,14 +775,46 @@ export function openEngineQuery({
     state.interrupting = false;
     if (!replaced) state.replacing = null;
     const outcome = outcomeOf(message, { interrupted, replaced });
+    if (answered.some((uuid) => recalling.has(uuid))) outcome.recalled = true;
     const background = answered.length === 0;
     outcome.task = onResult?.(outcome, { background }) ?? null;
     for (const uuid of answered) {
       const resolve = waiters.get(uuid);
       waiters.delete(uuid);
+      steers.delete(uuid);
+      recalling.delete(uuid);
       resolve(outcome);
     }
     state.apiError = null;
+    if (recallLateSteers && !background && !outcome.recalled) recallSteers();
+    changed();
+  };
+
+  // The steers still waiting once a turn they were sent into has ended (recallLateSteers). The interrupt
+  // is sent at once: Claude Code starts the next queued input as soon as it has written the result.
+  // Its response lists the inputs it dropped; an input it did not drop ran as a turn, which the
+  // interrupt ended (that turn's result names it, onResultMessage).
+  const recallSteers = async () => {
+    const late = [...steers].filter((uuid) => waiters.has(uuid) && !recalling.has(uuid));
+    if (late.length === 0) return;
+    for (const uuid of late) recalling.add(uuid);
+    state.interrupting = true;
+    let cancelled = [];
+    try {
+      cancelled = (await running.interrupt({ cancelQueued: true }))?.cancelled ?? [];
+    } catch {
+      // the query ended: its inputs get reason 'error' (ended)
+    }
+    for (const uuid of late) {
+      if (!cancelled.includes(uuid) || !waiters.has(uuid)) continue;
+      const resolve = waiters.get(uuid);
+      waiters.delete(uuid);
+      steers.delete(uuid);
+      recalling.delete(uuid);
+      resolve({ ...outcomeOf(null), reason: 'recalled', isError: false, recalled: true, task: null });
+    }
+    // Nothing ran for the interrupt to end: the next result is not an interrupted one.
+    if (![...recalling].some((uuid) => waiters.has(uuid))) state.interrupting = false;
     changed();
   };
 
@@ -818,6 +860,7 @@ export function openEngineQuery({
       if (!priority) throw new Error(`unknown delivery "${delivery}"`);
       const uuid = crypto.randomUUID();
       const done = new Promise((resolve) => waiters.set(uuid, resolve));
+      if (delivery === 'steer') steers.add(uuid);
       if (delivery === 'replace' && (state.turnRunning || waiters.size > 1)) state.replacing = uuid;
       pending.push({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null, uuid, priority, session_id: '' });
       nudge();

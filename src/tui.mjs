@@ -52,6 +52,8 @@ export function applySessionEventToState(state, evt, { replay = false } = {}) {
   const push = (e) => state.entries.push(e);
   switch (evt.type) {
     case EVENTS.TURN_START: closeStreaming(state); push({ kind: 'user', text: `You > ${evt.prompt ?? ''}` }); state.state = 'busy'; break;
+    // a steer that went into the running turn
+    case EVENTS.TURN_INPUT: closeStreaming(state); push({ kind: 'user', text: `You (steer) > ${evt.prompt ?? ''}` }); break;
     case EVENTS.PEER_INBOUND: push({ kind: 'peer', text: `[peer <- ${inboundSender(evt)}] ${evt.preview || ''}` }); break;
     case EVENTS.TEXT_DELTA: {
       const last = state.entries[state.entries.length - 1];
