@@ -15,19 +15,22 @@ import {
   defaultEngineConfigDir,
   finishReason,
   formatCacheHitRatio,
+  formatPeekText,
   dropParentSessionEnv,
   getModelPricing,
   listActiveSessions,
   listModels,
   loadConfig,
   makeSessionId,
+  peekSession,
   prepareEngineConfigDir,
   probeEngine,
   projectMemoryDir,
+  resolveActiveSession,
   resolveBrokerSockPath,
   resolveClaudeExecutable,
-  runChatTui,
   runInteractiveTui,
+  runSessionNavigator,
   settingSourcesFor,
   summarizeUsage,
 } from '../src/index.mjs';
@@ -148,7 +151,10 @@ Usage:
   claude-peer tui [--name <role>] [--no-bridge] [--classic]
                                                  Interactive TUI (registers on peer-bridge unless --no-bridge);
                                                  --classic runs the old full-screen TUI
-  claude-peer attach [<name|session_id>]         Attach a TUI to a running serve/tui/card session
+  claude-peer attach [<name|session_id>] [--classic]
+                                                 Attach a TUI to a running serve/tui/card session;
+                                                 --classic runs the old full-screen TUI
+  claude-peer peek <name|session_id> [--json]    Show a session's recent output (last turn, tools, permissions)
   claude-peer sessions [--json]                  List active local sessions
   claude-peer models [--probe] [--json]          List available models (+ pricing, optional live probe)
   claude-peer ask "<prompt>" [options]           One-shot prompt
@@ -210,8 +216,8 @@ Options:
   --sock <path>            peer-bridge broker socket path (default: sock_path of "pbridge daemon status --json")
   --origin <mode>          Peer origin: spawned (default) | attached
   --no-bridge              (tui) Do not register on peer-bridge; local-only mode
-  --classic                (tui) The old full-screen TUI (Settings form, /slash commands) instead of the
-                           conversation screen
+  --classic                (tui, attach) The old full-screen TUI (Settings form, /slash commands) instead of
+                           the new conversation screen
   --probe                  (models) Run a tiny engine query with each model
   --probe-api              (doctor) Run a tiny engine query to verify the executable, API key and API
   --json                   Machine-readable JSON output (card: one line with sessionId, shortId,
@@ -748,7 +754,7 @@ async function runServe(flags) {
     resolveExit = resolve;
   });
 
-  const sessionHost = new SessionHost({ sessionId, name, engine, cwd: cfg.cwd });
+  const sessionHost = new SessionHost({ sessionId, name, kind: 'serve', engine, cwd: cfg.cwd });
   await sessionHost.start();
   const openCommand = buildOpenCommand(sessionHost.sessionId);
 
@@ -829,7 +835,7 @@ async function runTui(flags) {
   const sessionId = makeSessionId();
   const name = typeof flags.name === 'string' && flags.name.trim() ? flags.name.trim() : 'tui';
   const engine = buildEngine(cfg, { name, askAllowed: true });
-  const sessionHost = new SessionHost({ sessionId, name, engine, cwd: cfg.cwd });
+  const sessionHost = new SessionHost({ sessionId, name, kind: 'tui', engine, cwd: cfg.cwd });
   await sessionHost.start();
 
   let worker = null;
@@ -867,10 +873,16 @@ async function runTui(flags) {
   }
 
   try {
-    clientConn = await connectSessionClient({ sockPath: sessionHost.sockPath });
-    // The conversation screen (src/chat-tui.mjs); --classic keeps the old TUI until P5 removes it.
-    if (flags.classic) await runInteractiveTui({ clientConn });
-    else await runChatTui({ clientConn });
+    // The new TUI (src/chat-tui.mjs + src/sessions-tui.mjs); --classic keeps the old TUI until P5 removes it.
+    if (flags.classic) {
+      clientConn = await connectSessionClient({ sockPath: sessionHost.sockPath });
+      await runInteractiveTui({ clientConn });
+    } else {
+      await runSessionNavigator({
+        initialTarget: { sockPath: sessionHost.sockPath, sessionId: sessionHost.sessionId },
+        ownSessionId: sessionHost.sessionId,
+      });
+    }
   } finally {
     // Once the screen stopped, raw mode is off and Ctrl+C reaches the process as SIGINT: it would end the
     // process before the session socket is removed. It is ignored until then; during engine.abort below
@@ -890,17 +902,44 @@ async function runTui(flags) {
   return 0;
 }
 
-async function runAttach(positionals) {
-  const clientConn = await connectSessionClient({ target: positionals[1] || null });
-  try {
-    await runInteractiveTui({ clientConn });
-  } finally {
+async function runAttach(positionals, flags) {
+  const targetArg = positionals[1] || null;
+  if (flags.classic) {
+    const clientConn = await connectSessionClient({ target: targetArg });
     try {
-      clientConn.close();
-    } catch {
-      // ignore
+      await runInteractiveTui({ clientConn });
+    } finally {
+      try {
+        clientConn.close();
+      } catch {
+        // ignore
+      }
     }
+    return 0;
   }
+  if (targetArg) {
+    const target = resolveActiveSession(targetArg);
+    await runSessionNavigator({ initialTarget: { sockPath: target.sockPath, sessionId: target.sessionId } });
+    return 0;
+  }
+  const active = listActiveSessions();
+  if (active.length === 1) {
+    await runSessionNavigator({ initialTarget: { sockPath: active[0].sockPath, sessionId: active[0].sessionId } });
+    return 0;
+  }
+  if (process.stdin.isTTY && process.stdout.isTTY) {
+    await runSessionNavigator({ openListFirst: true });
+    return 0;
+  }
+  resolveActiveSession(null);
+  return 0;
+}
+
+async function runPeek(positionals, flags) {
+  const targetArg = positionals[1] || null;
+  if (!targetArg) throw new CliUsageError('"peek" requires a session name or id.');
+  const data = await peekSession(targetArg);
+  process.stdout.write(flags.json ? `${JSON.stringify(data, null, 2)}\n` : formatPeekText(data));
   return 0;
 }
 
@@ -1010,7 +1049,8 @@ async function main() {
     else if (cmd === 'ask') code = await runAsk(positionals, flags);
     else if (cmd === 'serve') code = await runServe(flags);
     else if (cmd === 'tui') code = await runTui(flags);
-    else if (cmd === 'attach') code = await runAttach(positionals);
+    else if (cmd === 'attach') code = await runAttach(positionals, flags);
+    else if (cmd === 'peek') code = await runPeek(positionals, flags);
     else if (cmd === 'sessions') code = runSessions(flags);
     else if (cmd === 'models') code = await runModels(flags);
     else if (cmd === 'card') code = await runCard(flags);

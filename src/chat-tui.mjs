@@ -30,6 +30,7 @@ import { EFFORT_LEVELS, KNOWN_MODELS } from './config.mjs';
 import { composedText, displayText } from './display-text.mjs';
 import { EVENTS } from './events.mjs';
 import { settledMarkdown } from './markdown-stream.mjs';
+import { oneLine, toolTarget } from './session-peek.mjs';
 
 const ESC = '\x1b[';
 const style = (code) => (s) => `${ESC}${code}m${s}${ESC}0m`;
@@ -128,7 +129,7 @@ const TOOL_LINES_MAX = 200;
 // outside (kill -INT).
 const QUIT_SIGNALS = Object.freeze(['SIGTERM', 'SIGHUP', 'SIGINT']);
 
-const KEY_HINT = 'Enter send/steer · Tab queue · Esc stop · Shift+Tab mode · Ctrl+R history · Ctrl+G editor · Ctrl+O tools · / commands · @ files · Ctrl+C clear/exit';
+const KEY_HINT = 'Enter send/steer · Tab queue · Esc stop · Shift+Tab mode · Ctrl+T/← sessions · Ctrl+R history · Ctrl+G editor · Ctrl+O tools · / commands · Ctrl+C clear/exit';
 
 // Lines a list (a picker, the history search's matches) shows at once.
 const LIST_ROWS = 8;
@@ -175,21 +176,6 @@ class SecretInput extends Input {
     const stars = '*'.repeat(Math.min(this.getValue().length, 40, Math.max(0, width - 3)));
     return [truncateToWidth(`> ${stars}${this.focused ? CURSOR_MARKER : ''}`, width)];
   }
-}
-
-// What a tool call is about, on one line: the file, the command or the pattern it was given. Only
-// spaces and tabs next to a line break go with it: \s would take U+FEFF and others the permission
-// prompt shows as U+XXXX (displayText strict).
-function toolTarget(input) {
-  if (!input || typeof input !== 'object') return '';
-  const value = input.file_path ?? input.command ?? input.pattern ?? input.path ?? input.url ?? input.description;
-  const text = typeof value === 'string' ? value : JSON.stringify(input);
-  return oneLine(text, ' ');
-}
-
-// text on one line: each line break, with the spaces and tabs next to it, becomes joint.
-function oneLine(text, joint) {
-  return text.replace(/[ \t]*\r?\n[ \t]*/g, joint);
 }
 
 // One tool call: a line with its name, target and state; Ctrl+O shows its input and output under it.
@@ -258,12 +244,15 @@ class PermissionPrompt {
     if (!request) return [];
     const more = this.view.permissions.length > 1 ? dim(` (${this.view.permissions.length - 1} more waiting)`) : '';
     // What Claude asks to run is shown with every invisible and bidirectional character as U+XXXX: the
-    // user judges it from what is drawn (displayText strict)
+    // user judges it from what is drawn (displayText strict). Both session and thread names are shown
+    // so a request from another session or peer thread is never mistaken for another.
     const shown = (text) => displayText(text, { strict: true });
-    // a thread other than the user's own (a peer's message runs in its own thread, and the ask mode
-    // asks for it too): its name comes first, so a peer's request is not taken for the user's
-    const thread = request.threadId && request.threadId != THREAD ? `${yellow(`[${shown(request.threadId)}]`)} ` : '';
-    const lines = [dim('─'.repeat(width)), truncateToWidth(` ${thread}${bold(shown(request.toolName))} asks for permission${more}`, width)];
+    const scopeParts = [
+      this.view.sessionName ? shown(this.view.sessionName) : null,
+      request.threadId ? shown(request.threadId) : null,
+    ].filter(Boolean);
+    const scope = scopeParts.length ? `${yellow(`[${scopeParts.join(' · ')}]`)} ` : '';
+    const lines = [dim('─'.repeat(width)), truncateToWidth(` ${scope}${bold(shown(request.toolName))} asks for permission${more}`, width)];
     const target = toolTarget(request.input);
     if (target) lines.push(...wrapTextWithAnsi(`   ${shown(target)}`, width));
     // Claude Code's description of a Write is the file's own path again, of a Bash call what it does
@@ -335,16 +324,20 @@ class StatusLines {
   invalidate() {}
 }
 
-// Runs the conversation screen on clientConn (connectSessionClient) until the user exits or the session
-// closes. terminal is pi-tui's ProcessTerminal unless given.
-export async function runChatTui({ clientConn, terminal = new ProcessTerminal() } = {}) {
+// Runs the conversation screen on clientConn (connectSessionClient) until the user exits, opens the
+// session list (/sessions, Ctrl+T, or ← on empty input), or the session closes.
+// Resolves to { action: 'exit' | 'sessions' | 'disconnected' }.
+export async function runChatTui({ clientConn, terminal = new ProcessTerminal(), allowSessions = true } = {}) {
   if (!clientConn) throw new Error('clientConn is required');
   const snapshot = await clientConn.request('session.snapshot');
+  const defaultThread = snapshot.threadId || THREAD;
   const tui = new TuiMainScreen(terminal);
   const history = new Container();
   const editor = new ChatEditor(tui, EDITOR_THEME);
 
   const view = {
+    sessionName: snapshot.name || snapshot.sessionId || null,
+    kind: snapshot.kind || null,
     settings: { ...(snapshot.settings || {}) },
     handle: snapshot.handle || null,
     costUsd: Number(snapshot.usage?.total_cost_usd) || 0,
@@ -353,8 +346,13 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
     inflight: new Set(),
     // queue prompts sent while a turn ran: { id, started }; started once the turn before them ended
     queued: [],
-    // background turns of THREAD running (a Bash command Claude Code moved to the background ended)
+    // background turns of defaultThread running (a Bash command Claude Code moved to the background ended)
     backgroundTurns: 0,
+    // turn started by the host itself (e.g. a card) or another attached client on defaultThread
+    remoteBusy: Boolean(
+      (Array.isArray(snapshot.activeThreads) && snapshot.activeThreads.includes(defaultThread)) ||
+        (snapshot.kind === 'card' && snapshot.busy),
+    ),
     // prompts this client drew itself, { id, text }: their turn.start / turn.input events are not drawn
     // again; one whose request failed is taken out
     echoes: [],
@@ -381,7 +379,7 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
     panel: null,
     // the inputs this client sent, as sent (raw), oldest first: Ctrl+R searches them
     sent: [],
-    working: () => view.inflight.size > 0 || view.backgroundTurns > 0,
+    working: () => view.inflight.size > 0 || view.backgroundTurns > 0 || view.remoteBusy,
   };
 
   const permissionPrompt = new PermissionPrompt(view);
@@ -421,8 +419,8 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
     history.addChild(box);
     render();
   };
-  // a thread other than THREAD (a peer's), as drawn
-  const threadLabel = (threadId) => (threadId && threadId != THREAD ? displayText(threadId) : null);
+  // a thread other than defaultThread (a peer's), as drawn
+  const threadLabel = (threadId) => (threadId && threadId != defaultThread ? displayText(threadId) : null);
 
   const finishStream = (threadId) => {
     const stream = view.streams.get(threadId);
@@ -433,7 +431,7 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
 
   const refreshContext = async () => {
     try {
-      const res = await clientConn.request('session.context', { threadId: THREAD });
+      const res = await clientConn.request('session.context', { threadId: defaultThread });
       // null: no open query (closed after --query-idle, or not opened yet)
       view.context = res?.context ?? null;
       render();
@@ -452,7 +450,7 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
     if (queued) view.queued.push({ id, started: false });
     render();
     try {
-      await clientConn.request(method, { prompt: text, threadId: THREAD }, 0);
+      await clientConn.request(method, { prompt: text, threadId: defaultThread }, 0);
     } catch (err) {
       view.echoes = view.echoes.filter((e) => e.id != id);
       addLine(red(`[error] ${method}: ${displayText(err.message)}`));
@@ -603,7 +601,7 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
 
   const resume = async (sdkSessionId, summary = '') => {
     try {
-      await clientConn.request('session.resume', { sdkSessionId, threadId: THREAD });
+      await clientConn.request('session.resume', { sdkSessionId, threadId: defaultThread });
       // the closed query's context use is not the resumed session's
       view.context = null;
       addLine(dim(`(resumed session ${displayText(sdkSessionId)}${summary ? `: ${displayText(summary)}` : ''}; the next message continues it)`));
@@ -819,8 +817,8 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
       run: () => openConfig(),
     },
     sessions: {
-      description: 'the session list (not in this version yet)',
-      run: () => notify('The session list (/sessions, Ctrl+T) is not in this version yet.'),
+      description: 'open the session list (Ctrl+T, or ← on empty input)',
+      run: () => openSessions(),
     },
   };
   const completions = new ChatCompletions({
@@ -843,7 +841,7 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
   };
 
   // Stops the screen and ends runChatTui: with err, runChatTui rejects with it.
-  const quit = (err = null) => {
+  const quit = (err = null, result = { action: 'exit' }) => {
     if (stopped) return;
     stopped = true;
     for (const signal of QUIT_SIGNALS) process.off(signal, onSignal);
@@ -852,7 +850,14 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
     clientConn.setOnDisconnect?.(null);
     tui.stop();
     if (err) rejectDone(err);
-    else resolveDone();
+    else resolveDone(result);
+  };
+  const openSessions = () => {
+    if (!allowSessions) {
+      notify('The session list is not available here');
+      return;
+    }
+    quit(null, { action: 'sessions' });
   };
   const onSignal = () => quit();
   // An error thrown from a timer, as pi-tui's render throws for a line wider than the terminal (after
@@ -874,24 +879,35 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
     sendPrompt(steer ? 'session.steer' : 'session.prompt', text, { label: steer ? 'steer' : null });
   };
 
-  const onEvent = (evt) => {
+  const applyEvent = (evt, { replay = false } = {}) => {
     if (!evt || typeof evt !== 'object') return;
     const label = threadLabel(evt.threadId);
+    const pushLine = (line) => {
+      history.addChild(new Text(line, 1, 0));
+      if (!replay) render();
+    };
+    const pushUser = (text, msgLabel = null) => {
+      const box = new Box(1, 1, userBlockBg);
+      box.addChild(new Markdown(msgLabel ? `**[${msgLabel}]** ${text}` : text, 0, 0, MARKDOWN_THEME, undefined, MARKDOWN_OPTIONS));
+      history.addChild(box);
+      if (!replay) render();
+    };
     switch (evt.type) {
       case EVENTS.TURN_START:
       case EVENTS.TURN_INPUT: {
         if (evt.origin == 'background') {
-          if (!label) view.backgroundTurns += 1;
-          addLine(dim(`${label ? `[${label}] ` : ''}(a background command ended; Claude continues)`));
+          if (!replay && !label) view.backgroundTurns += 1;
+          pushLine(dim(`${label ? `[${label}] ` : ''}(a background command ended; Claude continues)`));
           return;
         }
-        const echo = !label ? view.echoes.findIndex((e) => e.text == evt.prompt) : -1;
+        if (!replay && !label && evt.type == EVENTS.TURN_START) view.remoteBusy = true;
+        const echo = !replay && !label ? view.echoes.findIndex((e) => e.text == evt.prompt) : -1;
         if (echo >= 0) {
           view.echoes.splice(echo, 1);
           return;
         }
         const kind = evt.type == EVENTS.TURN_INPUT ? 'steer' : evt.delivery == 'queue' ? null : evt.delivery;
-        addUserMessage(displayText(evt.prompt ?? ''), [label, kind].filter(Boolean).join(' ') || null);
+        pushUser(displayText(evt.prompt ?? ''), [label, kind].filter(Boolean).join(' ') || null);
         return;
       }
       case EVENTS.TEXT_DELTA: {
@@ -903,7 +919,7 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
           history.addChild(stream.component);
         }
         stream.append(evt.text || '');
-        render();
+        if (!replay) render();
         return;
       }
       case EVENTS.TOOL_START: {
@@ -911,7 +927,7 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
         const tool = new ToolCall(view, evt);
         if (evt.id) view.tools.set(evt.id, tool);
         history.addChild(tool);
-        render();
+        if (!replay) render();
         return;
       }
       case EVENTS.TOOL_END: {
@@ -919,29 +935,38 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
         if (!tool) return;
         tool.end(evt);
         view.tools.delete(evt.id);
-        render();
+        if (!replay) render();
         return;
       }
       case EVENTS.TURN_END: {
+        const hadStream = view.streams.has(evt.threadId);
         finishStream(evt.threadId);
+        if (replay && !hadStream && typeof evt.text === 'string' && evt.text && !evt.error) {
+          if (label) history.addChild(new Text(dim(`[${label}]`), 1, 0));
+          history.addChild(new Markdown(evt.text, 1, 0, MARKDOWN_THEME, undefined, MARKDOWN_OPTIONS));
+        }
         for (const [id, tool] of view.tools) {
           if (tool.threadId != evt.threadId) continue;
           tool.stop();
           view.tools.delete(id);
         }
-        view.costUsd += Number(evt.costUsd) || 0;
-        if (!label) {
-          if (evt.origin == 'background') view.backgroundTurns = Math.max(0, view.backgroundTurns - 1);
-          const next = view.queued.find((q) => !q.started);
-          if (evt.origin != 'background' && next) next.started = true;
+        if (!replay) {
+          view.costUsd += Number(evt.costUsd) || 0;
+          if (!label) {
+            if (evt.origin == 'background') view.backgroundTurns = Math.max(0, view.backgroundTurns - 1);
+            else view.remoteBusy = false;
+            const next = view.queued.find((q) => !q.started);
+            if (evt.origin != 'background' && next) next.started = true;
+          }
         }
-        if (evt.error) addLine(red(`${label ? `[${label}] ` : ''}[error] ${displayText(evt.error)}`));
-        else if (evt.stopReason == 'interrupted') addLine(dim(`${label ? `[${label}] ` : ''}(interrupted)`));
-        if (!label) refreshContext();
-        render();
+        if (evt.error) pushLine(red(`${label ? `[${label}] ` : ''}[error] ${displayText(evt.error)}`));
+        else if (evt.stopReason == 'interrupted') pushLine(dim(`${label ? `[${label}] ` : ''}(interrupted)`));
+        if (!replay && !label) refreshContext();
+        if (!replay) render();
         return;
       }
       case EVENTS.PERMISSION_REQUEST:
+        if (replay) return;
         view.permissions.push(evt);
         // the prompt takes the keys: a panel's input would otherwise get its numbers
         if (view.panel) closePanel();
@@ -949,25 +974,28 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
         render();
         return;
       case EVENTS.PERMISSION_RESOLVED:
+        if (replay) return;
         if (view.instructing == evt.requestId) endInstruction();
         if (view.permissions[0]?.requestId == evt.requestId) showPrompt();
         view.permissions = view.permissions.filter((p) => p.requestId != evt.requestId);
         render();
         return;
       case EVENTS.CONFIG_UPDATED:
+        if (replay) return;
         if (evt.settings) view.settings = { ...evt.settings };
         if (evt.changed?.some((k) => k == 'apiKey' || k == 'baseUrl')) modelsCache = null;
         render();
         return;
       case EVENTS.PEER_INBOUND:
-        addLine(dim(`[peer <- ${displayText(evt.senderHandle || evt.from || '?')}] ${displayText(evt.preview || '')}`));
+        pushLine(dim(`[peer <- ${displayText(evt.senderHandle || evt.from || '?')}] ${displayText(evt.preview || '')}`));
         return;
       case EVENTS.QUERY_WAITING:
-        notify(`waiting for a free query (--max-queries ${evt.maxQueries})`);
+        if (!replay) notify(`waiting for a free query (--max-queries ${evt.maxQueries})`);
         return;
       default:
     }
   };
+  const onEvent = (evt) => applyEvent(evt, { replay: false });
 
   // Keys of the screen, before the editor gets them. pi-tui hands the editor no key release, but a
   // listener gets them all (Kitty flag 2): a release is passed on here, so one press counts once
@@ -1044,7 +1072,7 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
         return { consume: true };
       }
       if (!view.working()) return undefined;
-      clientConn.request('session.interrupt', { threadId: THREAD }).catch((err) => addLine(red(`[error] session.interrupt: ${displayText(err.message)}`)));
+      clientConn.request('session.interrupt', { threadId: defaultThread }).catch((err) => addLine(red(`[error] session.interrupt: ${displayText(err.message)}`)));
       return { consume: true };
     }
     // Tab chooses from the completion list when there is one (the editor's), else queues while working.
@@ -1090,8 +1118,19 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
       tui.requestRender(true);
       return { consume: true };
     }
-    if (matchesKey(data, 'ctrl+t')) {
-      notify('The session list (Ctrl+T) is not in this version yet.');
+    if (matchesKey(data, 'ctrl+t') && !view.instructing) {
+      openSessions();
+      return { consume: true };
+    }
+    if (
+      allowSessions &&
+      matchesKey(data, 'left') &&
+      !view.panel &&
+      !view.instructing &&
+      !editor.isShowingAutocomplete() &&
+      editor.getText().length === 0
+    ) {
+      openSessions();
       return { consume: true };
     }
     if (matchesKey(data, 'ctrl+r') && !request && !view.instructing) {
@@ -1107,21 +1146,25 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
     return undefined;
   });
 
-  addLine(`${bold('claude-peer')} ${dim(displayText(snapshot.cwd || process.cwd()))}`);
+  const who = [snapshot.name ? displayText(snapshot.name) : null, snapshot.kind ? displayText(snapshot.kind) : null]
+    .filter(Boolean)
+    .join(' · ');
+  addLine(`${bold('claude-peer')}${who ? ` ${cyan(`[${who}]`)}` : ''} ${dim(displayText(snapshot.cwd || process.cwd()))}`);
   if (!view.settings.hasApiKey) {
     addLine(red('No API key: set CLAUDE_PEER_API_KEY or ~/.config/claude-peer/.env, or enter one with /config.'));
   }
+  for (const evt of snapshot.recentEvents || []) applyEvent(evt, { replay: true });
   clientConn.setOnEvent?.(onEvent);
   clientConn.setOnDisconnect?.(() => {
     if (stopped) return;
     history.addChild(new Text(red('The session closed.'), 1, 0));
     // now: quit stops the screen before a requested render would run
     tui.renderNow();
-    quit();
+    quit(null, { action: 'disconnected' });
   });
   for (const signal of QUIT_SIGNALS) process.on(signal, onSignal);
   process.on('uncaughtException', onUncaught);
   tui.start();
   refreshContext();
-  await done;
+  return await done;
 }

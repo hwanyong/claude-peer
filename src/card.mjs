@@ -279,7 +279,7 @@ function readAllStates(dir) {
 // A state file written on another host: its pid says nothing about the processes here. This host's
 // are also files from before the host field, files with os.hostname() as written by earlier versions,
 // and files written by a process of this host that could not read the machine id.
-function isForeignHost(entry) {
+export function isForeignHost(entry) {
   if (!entry.host || entry.host === os.hostname() || entry.host === hostnameId()) return false;
   return entry.host !== hostId();
 }
@@ -681,7 +681,7 @@ export async function runCardWorker({ sessionId, prompt, cfg, dir = resolveCards
   // file has no sockPath.
   let host = null;
   try {
-    host = new SessionHost({ sessionId, name: state.name, engine, cwd: state.cwd, threadId: THREAD_ID, inputs, configurable: false });
+    host = new SessionHost({ sessionId, name: state.name, kind: 'card', engine, cwd: state.cwd, threadId: THREAD_ID, inputs, configurable: false });
     await host.start();
     state.sockPath = host.sockPath;
     writeCardState(dir, state);

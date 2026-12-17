@@ -60,8 +60,13 @@ export {
   connectSessionClient,
   listActiveSessions,
   makeSessionId,
+  resolveActiveSession,
   resolveSessionDir,
 } from './session.mjs';
+export {
+  formatPeekText,
+  peekSession,
+} from './session-peek.mjs';
 export {
   SETTINGS_FIELDS,
   applySessionEventToState,
@@ -71,3 +76,4 @@ export {
   runInteractiveTui,
 } from './tui.mjs';
 export { runChatTui } from './chat-tui.mjs';
+export { runSessionNavigator, runSessionsTui } from './sessions-tui.mjs';

@@ -656,6 +656,17 @@ export class EngineTaskRunner {
     return [...this._permissions.values()].map((p) => p.event);
   }
 
+  // Threads running a turn or waiting for a background command (session.snapshot).
+  activeThreads() {
+    const active = [];
+    for (const [id, thread] of this._threads) {
+      if (thread.activeTasks > 0 || thread.live?.busy || (thread.live?.backgroundTasks ?? 0) > 0) {
+        active.push(id);
+      }
+    }
+    return active;
+  }
+
   // listener gets every attach event (SessionHost.recordEvent) and config.updated (PeerBridgeWorker).
   // Returns the function that removes it.
   onEvent(listener) {
@@ -887,6 +898,7 @@ export class EngineTaskRunner {
       // the model and effort live runs with (_applyModel)
       model: null,
       effort: null,
+      activeTasks: 0,
     };
     this._threads.set(threadId, thread);
     return thread;
@@ -1189,38 +1201,43 @@ export class EngineTaskRunner {
     }
     const thread = this._thread(threadId);
     if (onTranscriptPath) thread.onTranscriptPath = onTranscriptPath;
-    for (let attempt = 0; ; attempt += 1) {
-      const live = await this._liveQuery(thread, { readOnly, session, previousSessionCostUsd, delivery, intoRunningTurn });
-      thread.lastUsed = Date.now();
-      // The old attach screen shows a turn.start as a new turn: a steer into a running one is turn.input.
-      const into = delivery === 'steer' && live.busy;
-      this._emit(makeEvent(into ? EVENTS.TURN_INPUT : EVENTS.TURN_START, { threadId, prompt, delivery }));
-      const { uuid, done } = live.send(prompt, delivery);
-      const out = await done;
-      // A session file can be gone (the config folder was cleared): the resumed query then ends with
-      // error_during_execution, cost 0 and "No conversation found with session ID: <id>" (measured with
-      // Claude Code 2.1.341), and the task starts the thread again in a new session.
-      const missing = [out.thrown, ...out.errors].some((text) => NO_CONVERSATION.test(text ?? ''));
-      if (attempt === 0 && thread.resumed && !thread.explicitSession && missing) {
-        this.logger?.warn?.(`[claude-peer] session ${thread.sessionId ?? thread.known?.sessionId} of thread ${threadId} did not resume; starting a new session.`);
-        live.close();
-        await live.ended;
-        thread.sessionId = null;
-        thread.known = null;
-        thread.costBase = 0;
-        thread.allowed.clear();
-        this.store?.forget(threadId);
-        continue;
+    thread.activeTasks += 1;
+    try {
+      for (let attempt = 0; ; attempt += 1) {
+        const live = await this._liveQuery(thread, { readOnly, session, previousSessionCostUsd, delivery, intoRunningTurn });
+        thread.lastUsed = Date.now();
+        // The old attach screen shows a turn.start as a new turn: a steer into a running one is turn.input.
+        const into = delivery === 'steer' && live.busy;
+        this._emit(makeEvent(into ? EVENTS.TURN_INPUT : EVENTS.TURN_START, { threadId, prompt, delivery }));
+        const { uuid, done } = live.send(prompt, delivery);
+        const out = await done;
+        // A session file can be gone (the config folder was cleared): the resumed query then ends with
+        // error_during_execution, cost 0 and "No conversation found with session ID: <id>" (measured with
+        // Claude Code 2.1.341), and the task starts the thread again in a new session.
+        const missing = [out.thrown, ...out.errors].some((text) => NO_CONVERSATION.test(text ?? ''));
+        if (attempt === 0 && thread.resumed && !thread.explicitSession && missing) {
+          this.logger?.warn?.(`[claude-peer] session ${thread.sessionId ?? thread.known?.sessionId} of thread ${threadId} did not resume; starting a new session.`);
+          live.close();
+          await live.ended;
+          thread.sessionId = null;
+          thread.known = null;
+          thread.costBase = 0;
+          thread.allowed.clear();
+          this.store?.forget(threadId);
+          continue;
+        }
+        // A steer taken back before it ran (recallLateSteers): no turn, no cost.
+        if (out.reason === 'recalled') return { ...emptyResult(this.totalCostUsd), delivered: 'recalled' };
+        const result = out.task ?? this._turnResult(thread, out);
+        // With queryIdleSec 0 the query closes when its turn ends, and the task resolves once its claude
+        // child has exited, as before the query outlived a task: a caller can then remove the child's
+        // folders. A query still running a turn or a background command stays open.
+        if (this.queryIdleMs == 0) await this._closeQuiet(thread, live);
+        if (out.recalled) return { ...result, delivered: 'recalled' };
+        return { ...result, delivered: result.turnId && result.turnId !== uuid ? 'steered' : 'started' };
       }
-      // A steer taken back before it ran (recallLateSteers): no turn, no cost.
-      if (out.reason === 'recalled') return { ...emptyResult(this.totalCostUsd), delivered: 'recalled' };
-      const result = out.task ?? this._turnResult(thread, out);
-      // With queryIdleSec 0 the query closes when its turn ends, and the task resolves once its claude
-      // child has exited, as before the query outlived a task: a caller can then remove the child's
-      // folders. A query still running a turn or a background command stays open.
-      if (this.queryIdleMs == 0) await this._closeQuiet(thread, live);
-      if (out.recalled) return { ...result, delivered: 'recalled' };
-      return { ...result, delivered: result.turnId && result.turnId !== uuid ? 'steered' : 'started' };
+    } finally {
+      thread.activeTasks = Math.max(0, thread.activeTasks - 1);
     }
   }
 }
