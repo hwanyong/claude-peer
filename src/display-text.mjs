@@ -65,6 +65,12 @@ export function displayText(text, { strict = false } = {}) {
     .replace(CONJOINING_JAMO, (ch) => COMPATIBILITY_JAMO.get(ch) ?? codePointLabel(ch));
 }
 
+// Whether text holds a control or bidirectional formatting character (CONTROL, BIDI): such a name (a
+// file named with ESC) is not offered to the editor, which draws its text as it is.
+export function hasControlText(text) {
+  return new RegExp(`${CONTROL.source}|${BIDI.source}`, 'u').test(String(text ?? ''));
+}
+
 // Text the user typed or pasted, as the editor draws it: composed (NFC) so a terminal that draws each
 // conjoining jamo in its own cells takes the columns pi-tui measured. The editor keeps the text as it
 // came, and that is what is sent: on macOS a file name copied from Finder is NFD, and on an SMB share

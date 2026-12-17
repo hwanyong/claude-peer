@@ -5,6 +5,7 @@
 // ~/, / and ../, so it lists files outside the working folder.
 import fs from 'node:fs';
 import path from 'node:path';
+import { displayText, hasControlText } from './display-text.mjs';
 
 // Folders the `@` search does not go into.
 const SKIPPED_DIRS = new Set(['.git', 'node_modules']);
@@ -35,10 +36,13 @@ function realPath(file) {
 }
 
 // The entries of dir (a folder inside root) as dirents gives them, with what each is: a symbolic link
-// whose target is outside root is left out, as is one that leads nowhere.
+// whose target is outside root is left out, as is one that leads nowhere. A name with a control or
+// bidirectional formatting character is left out too: the editor draws what it is given, so its ESC
+// would reach the terminal.
 function entriesOf(root, dir, dirents) {
   const out = [];
   for (const entry of dirents) {
+    if (hasControlText(entry.name)) continue;
     if (!entry.isSymbolicLink()) {
       out.push({ name: entry.name, isDirectory: entry.isDirectory(), followed: entry.isDirectory() });
       continue;
@@ -75,7 +79,7 @@ function* fileSearch(root, query) {
       .filter((e) => comparable(e.name).startsWith(want))
       .sort((a, b) => Number(b.isDirectory) - Number(a.isDirectory) || a.name.localeCompare(b.name))
       .slice(0, SUGGESTIONS_MAX)
-      .map((e) => ({ value: completionValue(`${folder}${e.name}`, e.isDirectory), label: e.name + (e.isDirectory ? '/' : '') }));
+      .map((e) => ({ value: completionValue(`${folder}${e.name}`, e.isDirectory), label: displayText(e.name) + (e.isDirectory ? '/' : '') }));
   }
   const want = comparable(raw);
   const found = [];
@@ -98,7 +102,7 @@ function* fileSearch(root, query) {
   return found
     .sort((a, b) => b.score - a.score || a.depth - b.depth || a.file.length - b.file.length || a.file.localeCompare(b.file))
     .slice(0, SUGGESTIONS_MAX)
-    .map((f) => ({ value: completionValue(f.file, f.isDirectory), label: path.basename(f.file) + (f.isDirectory ? '/' : ''), description: f.file }));
+    .map((f) => ({ value: completionValue(f.file, f.isDirectory), label: displayText(path.basename(f.file)) + (f.isDirectory ? '/' : ''), description: displayText(f.file) }));
 }
 
 async function searchFiles(root, query, signal) {
