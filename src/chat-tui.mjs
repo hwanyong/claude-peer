@@ -377,6 +377,15 @@ export async function runChatTui({
     seenEventsBySession.set(sessionKey, seenRecord);
   }
   const tui = new TuiMainScreen(terminal);
+  // Starts the screen again after stop({ preserveScreen: true }) (the session list, Ctrl+G). pi-tui
+  // 1.10.0's stop() drops a render that was pending (its timer, or a nextTick that then sees stopped)
+  // but leaves renderRequested set, so start()'s requestRender() and every later one do nothing until a
+  // key forces a render (k93). renderNow() draws at once and clears renderRequested; without force it
+  // is the usual differential render, so the scrollback is not written again (7.2).
+  const restartScreen = () => {
+    tui.start();
+    tui.renderNow();
+  };
   const history = new Container();
   const editor = new ChatEditor(tui, EDITOR_THEME);
 
@@ -821,7 +830,7 @@ export async function runChatTui({
       const run = spawnSync('/bin/sh', ['-c', `${command} "$1"`, 'sh', file], { stdio: 'inherit' });
       process.off('SIGINT', ignore);
       process.on('SIGINT', onSignal);
-      tui.start();
+      restartScreen();
       if (run.error || run.status !== 0) {
         notify(`The editor ended with ${run.error ? displayText(run.error.message) : `status ${run.status ?? run.signal}`}; the input is as it was`);
         return;
@@ -933,7 +942,7 @@ export async function runChatTui({
           paused = false;
           for (const signal of QUIT_SIGNALS) process.on(signal, onSignal);
           process.on('uncaughtException', onUncaught);
-          tui.start();
+          restartScreen();
           refreshContext();
           return;
         }
