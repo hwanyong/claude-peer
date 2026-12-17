@@ -27,12 +27,12 @@ import {
 
 export const SESSION_GROUPS = Object.freeze(['waiting', 'working', 'idle', 'ended']);
 export const GROUP_LABELS = Object.freeze({
-  waiting: '입력 대기',
-  working: '작업 중',
+  waiting: 'waiting for input',
+  working: 'working',
   idle: 'idle',
-  ended: '끝남',
+  ended: 'ended',
 });
-export const UNRESPONSIVE_STATE = '응답 없음';
+export const UNRESPONSIVE_STATE = 'unresponsive';
 
 // Maximum tail read from an ended card's SDK transcript JSONL for peek.
 const MAX_TRANSCRIPT_READ_BYTES = 512 * 1024;

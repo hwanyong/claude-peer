@@ -229,8 +229,8 @@ function blockText(content) {
     .join('\n');
 }
 
-// Turns the SDK messages of one query into the events the old engine gave the attach screen
-// (0.2.2's src/agent.mjs runTurn: text.delta, tool.start, tool.end; src/tui.mjs applySessionEventToState).
+// Turns the SDK messages of one query into the events text.delta, tool.start and tool.end, as 0.2.2's
+// src/agent.mjs runTurn gave them (src/chat-tui.mjs applyEvent, src/turn-state.mjs applyEventToTurn).
 // turn counts the model's responses: a streamed response arrives as several assistant messages with
 // one message id. With partial on, text comes from stream_event deltas and the assistant messages
 // give only tool calls; with it off, each text block becomes one text.delta. A subagent's messages
@@ -283,7 +283,7 @@ export function createEventMapper({ threadId, emit, partial = false }) {
   };
 }
 
-// The usage fields the attach screen adds up (src/tui.mjs turn.end), from the result message's usage.
+// A turn's usage fields (turn.end usage, added up into getUsageSnapshot), from the result message's usage.
 function usageSnapshot(usage, turns) {
   return {
     turns,

@@ -10,7 +10,6 @@ import {
   callBrokerRpc,
   checkBrokerProtocol,
   claudeExecutableVersion,
-  connectSessionClient,
   createEngineRunner,
   defaultEngineConfigDir,
   finishReason,
@@ -29,7 +28,6 @@ import {
   resolveActiveSession,
   resolveBrokerSockPath,
   resolveClaudeExecutable,
-  runInteractiveTui,
   runSessionNavigator,
   settingSourcesFor,
   summarizeUsage,
@@ -60,7 +58,6 @@ const BOOLEAN_FLAGS = new Set([
   'json',
   'probe-api',
   'no-bridge',
-  'classic',
   'probe',
   'context',
   'no-context',
@@ -144,16 +141,12 @@ function parseArgs(argv) {
 }
 
 function printHelp() {
-  process.stdout.write(`claude-peer — Claude Agent SDK agent for peer-bridge
+  process.stdout.write(`claude-peer: Claude Agent SDK agent for peer-bridge
 
 Usage:
   claude-peer serve --name <role> [options]      Run as a peer-bridge worker (+ attachable session)
-  claude-peer tui [--name <role>] [--no-bridge] [--classic]
-                                                 Interactive TUI (registers on peer-bridge unless --no-bridge);
-                                                 --classic runs the old full-screen TUI
-  claude-peer attach [<name|session_id>] [--classic]
-                                                 Attach a TUI to a running serve/tui/card session;
-                                                 --classic runs the old full-screen TUI
+  claude-peer tui [--name <role>] [--no-bridge]  Interactive TUI (registers on peer-bridge unless --no-bridge)
+  claude-peer attach [<name|session_id>]         Attach a TUI to a running serve/tui/card session
   claude-peer peek <name|session_id> [--json]    Show a session's recent output (last turn, tools, permissions)
   claude-peer sessions [--json]                  List active local sessions
   claude-peer models [--probe] [--json]          List available models (+ pricing, optional live probe)
@@ -216,8 +209,6 @@ Options:
   --sock <path>            peer-bridge broker socket path (default: sock_path of "pbridge daemon status --json")
   --origin <mode>          Peer origin: spawned (default) | attached
   --no-bridge              (tui) Do not register on peer-bridge; local-only mode
-  --classic                (tui, attach) The old full-screen TUI (Settings form, /slash commands) instead of
-                           the new conversation screen
   --probe                  (models) Run a tiny engine query with each model
   --probe-api              (doctor) Run a tiny engine query to verify the executable, API key and API
   --json                   Machine-readable JSON output (card: one line with sessionId, shortId,
@@ -830,8 +821,8 @@ async function runServe(flags) {
 
 async function runTui(flags) {
   const cfg = loadConfig(buildConfigOverrides(flags));
-  // Empty API key is allowed: `tui --classic` opens the Settings modal so the user can enter one, and the
-  // conversation screen (src/chat-tui.mjs) says where to set it.
+  // Empty API key is allowed: the conversation screen (src/chat-tui.mjs) says where to set it, and /config
+  // takes one.
   const sessionId = makeSessionId();
   const name = typeof flags.name === 'string' && flags.name.trim() ? flags.name.trim() : 'tui';
   const engine = buildEngine(cfg, { name, askAllowed: true });
@@ -839,7 +830,6 @@ async function runTui(flags) {
   await sessionHost.start();
 
   let worker = null;
-  let clientConn = null;
   if (!flags['no-bridge']) {
     if (cfg.allowWrite && cfg.acceptFrom.length === 0) {
       process.stderr.write(
@@ -873,27 +863,17 @@ async function runTui(flags) {
   }
 
   try {
-    // The new TUI (src/chat-tui.mjs + src/sessions-tui.mjs); --classic keeps the old TUI until P5 removes it.
-    if (flags.classic) {
-      clientConn = await connectSessionClient({ sockPath: sessionHost.sockPath });
-      await runInteractiveTui({ clientConn });
-    } else {
-      await runSessionNavigator({
-        initialTarget: { sockPath: sessionHost.sockPath, sessionId: sessionHost.sessionId },
-        ownSessionId: sessionHost.sessionId,
-      });
-    }
+    // The conversation screen (src/chat-tui.mjs) and the session list (src/sessions-tui.mjs).
+    await runSessionNavigator({
+      initialTarget: { sockPath: sessionHost.sockPath, sessionId: sessionHost.sessionId },
+      ownSessionId: sessionHost.sessionId,
+    });
   } finally {
     // Once the screen stopped, raw mode is off and Ctrl+C reaches the process as SIGINT: it would end the
     // process before the session socket is removed. It is ignored until then; during engine.abort below
     // it ends the process as before.
     const holdSigint = () => {};
     process.on('SIGINT', holdSigint);
-    try {
-      clientConn?.close();
-    } catch {
-      // ignore
-    }
     if (worker) await worker.stop().catch(() => {});
     await sessionHost.stop().catch(() => {});
     process.off('SIGINT', holdSigint);
@@ -902,21 +882,8 @@ async function runTui(flags) {
   return 0;
 }
 
-async function runAttach(positionals, flags) {
+async function runAttach(positionals) {
   const targetArg = positionals[1] || null;
-  if (flags.classic) {
-    const clientConn = await connectSessionClient({ target: targetArg });
-    try {
-      await runInteractiveTui({ clientConn });
-    } finally {
-      try {
-        clientConn.close();
-      } catch {
-        // ignore
-      }
-    }
-    return 0;
-  }
   if (targetArg) {
     const target = resolveActiveSession(targetArg);
     await runSessionNavigator({ initialTarget: { sockPath: target.sockPath, sessionId: target.sessionId } });
@@ -1049,7 +1016,7 @@ async function main() {
     else if (cmd === 'ask') code = await runAsk(positionals, flags);
     else if (cmd === 'serve') code = await runServe(flags);
     else if (cmd === 'tui') code = await runTui(flags);
-    else if (cmd === 'attach') code = await runAttach(positionals, flags);
+    else if (cmd === 'attach') code = await runAttach(positionals);
     else if (cmd === 'peek') code = await runPeek(positionals, flags);
     else if (cmd === 'sessions') code = runSessions(flags);
     else if (cmd === 'models') code = await runModels(flags);

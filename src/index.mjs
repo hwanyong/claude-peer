@@ -67,13 +67,5 @@ export {
   formatPeekText,
   peekSession,
 } from './session-peek.mjs';
-export {
-  SETTINGS_FIELDS,
-  applySessionEventToState,
-  createTuiState,
-  parseSlashCommand,
-  renderTuiFrame,
-  runInteractiveTui,
-} from './tui.mjs';
 export { runChatTui } from './chat-tui.mjs';
 export { runSessionNavigator, runSessionsTui } from './sessions-tui.mjs';

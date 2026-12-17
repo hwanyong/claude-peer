@@ -1,6 +1,6 @@
 // The new TUI's alternate-screen session list, live peek and session navigator
 // (docs/04-improvement-plan.md 7.2, P4, card k90) on pi-tui 1.10.0.
-// Lists every local serve, tui and card session grouped by state (입력 대기 · 작업 중 · idle · 끝남),
+// Lists every local serve, tui and card session grouped by state (waiting for input, working, idle, ended),
 // peeks the chosen session's recent output with an inline reply input (steer/prompt/permission), and
 // attaches to a live session in the same process via runChatTui.
 import {
@@ -465,7 +465,7 @@ export async function runSessionsTui({
       notify(`Permission ${decision} sent to ${displayText(view.peekData?.name || '')}`);
     } catch (err) {
       if (err?.code === 'CONNECTION_CLOSED') {
-        notify('session.permission: 연결 끊김 — 결과 모름 (반영되었을 수 있음)');
+        notify('session.permission: connection closed; result unknown (it may have been applied)');
       } else {
         notify(`Permission error: ${displayText(err?.message || String(err))}`);
       }
@@ -527,7 +527,7 @@ export async function runSessionsTui({
     view.peekConn.request(method, { prompt: raw, threadId }, 0).catch((err) => {
       if (stopped) return;
       if (err?.code === 'CONNECTION_CLOSED') {
-        notify(`${method}: 연결 끊김 — 결과 모름 (실행되었을 수 있음)`);
+        notify(`${method}: connection closed; result unknown (it may have run)`);
       } else {
         notify(`${method} error: ${displayText(err?.message || String(err))}`);
       }
@@ -556,8 +556,8 @@ export async function runSessionsTui({
     let bottomLines = [];
     if (!peek.alive) {
       const cardInfo = peek.card
-        ? `ended (${displayText(peek.state)}${peek.card.exitReason ? `/${displayText(peek.card.exitReason)}` : ''}, $${Number(peek.card.costUsd || 0).toFixed(4)}) — read-only`
-        : 'ended — read-only';
+        ? `ended (${displayText(peek.state)}${peek.card.exitReason ? `/${displayText(peek.card.exitReason)}` : ''}, $${Number(peek.card.costUsd || 0).toFixed(4)}); read-only`
+        : 'ended; read-only';
       bottomLines = [truncateToWidth(dim(` ${cardInfo}`), width)];
     } else if (showInput) {
       bottomLines = peekInput.render(width).slice(0, 1);

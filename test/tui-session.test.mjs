@@ -12,16 +12,9 @@ import { PeerBridgeWorker, createLineSplitter, encodeFrame } from '../src/bridge
 import { calculateUsageCostUsd, resolveModel } from '../src/config.mjs';
 import { EngineTaskRunner } from '../src/engine-runner.mjs';
 import { SessionHost, connectSessionClient } from '../src/session.mjs';
-import {
-  applySessionEventToState,
-  createTuiState,
-  parseSlashCommand,
-  renderTuiFrame,
-} from '../src/tui.mjs';
 
 const CLI_PATH = fileURLToPath(new URL('../bin/claude-peer.mjs', import.meta.url));
 const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} !~ ${b}`);
-const stripAnsi = (s) => s.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
 
 function waitFor(pred, timeoutMs = 3000) {
   return new Promise((resolve, reject) => {
@@ -298,84 +291,6 @@ describe('4) SessionHost <-> connectSessionClient live IPC', { timeout: 120_000 
       for (const socket of sockets) socket.destroy();
       await new Promise((resolve) => broker.close(resolve));
     }
-  });
-});
-
-describe('5) TUI state & renderer', () => {
-  const settings = {
-    model: 'claude-fable-5-2',
-    effort: 'medium',
-    readOnly: false,
-    maxBudgetUsd: 2,
-    apiKeyMasked: 'sk-ant-***...abcd',
-    hasApiKey: true,
-  };
-
-  it('auto-opens settings when no API key', () => {
-    assert.equal(createTuiState({ settings: { hasApiKey: false } }).settingsOpen, true);
-    assert.equal(createTuiState({ settings }).settingsOpen, false);
-  });
-
-  it('applies streaming/tool/peer events', () => {
-    const st = createTuiState({ settings });
-    applySessionEventToState(st, { type: 'turn.start', prompt: 'hi' });
-    assert.equal(st.state, 'busy');
-    applySessionEventToState(st, { type: 'text.delta', text: 'Hel' });
-    applySessionEventToState(st, { type: 'text.delta', text: 'lo' });
-    const claude = st.entries.filter((e) => e.kind === 'claude');
-    assert.equal(claude.length, 1);
-    assert.equal(claude[0].text, 'Claude > Hello');
-    applySessionEventToState(st, { type: 'tool.start', id: 't1', name: 'read_file' });
-    assert.equal(claude[0].streaming, false);
-    const tool = st.entries.find((e) => e.kind === 'tool');
-    assert.equal(tool.status, 'running');
-    applySessionEventToState(st, { type: 'tool.end', id: 't1', name: 'read_file', isError: false });
-    assert.equal(tool.status, 'ok');
-    applySessionEventToState(st, { type: 'tool.start', id: 't2', name: 'bash' });
-    applySessionEventToState(st, { type: 'tool.end', id: 't2', isError: true });
-    assert.equal(st.entries.find((e) => e.id === 't2').status, 'err');
-    applySessionEventToState(st, { type: 'peer.inbound', from: 'agy:lead', preview: 'ping' });
-    assert.ok(st.entries.some((e) => e.kind === 'peer' && e.text === '[peer <- agy:lead] ping'));
-    applySessionEventToState(st, { type: 'turn.end', usage: { turns: 1, input_tokens: 10 }, costUsd: 0.0123 });
-    assert.equal(st.state, 'idle');
-    assert.equal(st.usage.total_cost_usd, 0.0123);
-  });
-
-  it('renders header with model/effort/cost and body entries', () => {
-    const st = createTuiState({ settings, usage: { total_cost_usd: 0.5 } });
-    applySessionEventToState(st, { type: 'text.delta', text: 'streamed' });
-    const frame = stripAnsi(renderTuiFrame(st, { cols: 200, rows: 20 }));
-    assert.ok(frame.includes('claude-fable-5-2 [medium]'));
-    assert.ok(frame.includes('$0.5000/$2.00'));
-    assert.ok(frame.includes('Claude > streamed'));
-  });
-
-  it('renders Settings modal with masked apiKey (never raw draft key)', () => {
-    const st = createTuiState({ settings });
-    st.settingsOpen = true;
-    let frame = stripAnsi(renderTuiFrame(st, { cols: 160, rows: 30 }));
-    assert.ok(frame.includes('Settings'));
-    assert.ok(frame.includes('API Key'));
-    assert.ok(frame.includes('sk-ant-***...abcd'));
-    st.draftSettings.apiKey = 'sk-ant-SECRETVALUE';
-    frame = stripAnsi(renderTuiFrame(st, { cols: 160, rows: 30 }));
-    assert.ok(!frame.includes('SECRETVALUE'));
-    assert.ok(frame.includes('*'.repeat('sk-ant-SECRETVALUE'.length)));
-  });
-
-  it('parses slash commands', () => {
-    assert.equal(parseSlashCommand('hello'), null);
-    assert.deepEqual(parseSlashCommand('/settings'), { cmd: 'settings' });
-    assert.deepEqual(parseSlashCommand('/models'), { cmd: 'models' });
-    assert.deepEqual(parseSlashCommand('/model opus'), { cmd: 'configure', patch: { model: 'opus' } });
-    assert.deepEqual(parseSlashCommand('/effort high'), { cmd: 'configure', patch: { effort: 'high' } });
-    assert.deepEqual(parseSlashCommand('/budget 1.5'), { cmd: 'configure', patch: { maxBudgetUsd: 1.5 } });
-    assert.equal(parseSlashCommand('/budget abc').cmd, 'error');
-    assert.equal(parseSlashCommand('/model').cmd, 'error');
-    assert.deepEqual(parseSlashCommand('/save dotenv'), { cmd: 'save', persist: 'dotenv' });
-    assert.deepEqual(parseSlashCommand('/save user'), { cmd: 'save', persist: 'user' });
-    assert.equal(parseSlashCommand('/save nowhere').cmd, 'error');
-    assert.deepEqual(parseSlashCommand('/bogus'), { cmd: 'unknown', name: 'bogus' });
   });
 });
 

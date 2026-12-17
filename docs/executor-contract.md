@@ -100,7 +100,7 @@ Anthropic Messages API 의 프롬프트 캐싱 문서(Prompt caching · `usage` 
 | `peer.rejected` | `from` · `senderHandle` · `threadId` · `requestId` · `reason` | `src/bridge.mjs` `_rejectEnvelope` | `--accept-from` 에 없는 peer 의 메시지를 거절했다 |
 | `result` | `threadId` · `origin` · `finish_reason` · `text` · `is_error` · `turns` · `denials` · `usage` · `cost_usd` · `session_id` | `bin/claude-peer.mjs` `runAsk` | `ask --output-format stream-json` 에만 있다(7절) |
 
-읽는 곳: `src/tui.mjs` `applySessionEventToState`(옛 TUI), `src/bridge.mjs`(`config.updated` · 백그라운드 `turn.end`), `src/card.mjs`(`turn.end` 의 `sessionCostUsd`), `bin/claude-peer.mjs` `runAsk`.
+읽는 곳: `src/chat-tui.mjs` `applyEvent`(대화 화면), `src/turn-state.mjs` `applyEventToTurn`(세션 목록의 peek · `claude-peer peek`), `src/bridge.mjs`(`config.updated` · 백그라운드 `turn.end`), `src/card.mjs`(`turn.end` 의 `sessionCostUsd`), `bin/claude-peer.mjs` `runAsk`.
 
 ## 7. `ask --output-format stream-json`
 

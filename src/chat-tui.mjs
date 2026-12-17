@@ -1,6 +1,6 @@
 // The new TUI's conversation screen (docs/04-improvement-plan.md 7.2 ~ 7.7, card k81) on pi-tui 1.10.0.
 // It is a client of a session socket (src/session.mjs): `claude-peer tui` starts a SessionHost in the
-// same process and connects to it, as the old TUI (src/tui.mjs, `tui --classic`) does. The screen is
+// same process and connects to it, and `claude-peer attach` connects to a running one. The screen is
 // the terminal's main screen (TuiMainScreen): a finished message is written once and then stays in the
 // terminal's scrollback; only the lines below the last finished one are drawn again (the answer being
 // streamed, the permission prompt, the editor and the status lines). Card k82 added the slash commands
@@ -137,9 +137,8 @@ const LIST_ROWS = 8;
 // How long the models session.models answered are used again: /model's argument list asks at every key.
 const MODELS_CACHE_MS = 30_000;
 
-// The /config form's fields (the old TUI's Settings form, src/tui.mjs, without model, effort and
-// read-only: /model, /effort and Shift+Tab set those) and where each action saves (session.configure
-// persist: the user .env or the user config.json, as the old form).
+// The /config form's fields (not model, effort and read-only: /model, /effort and Shift+Tab set those)
+// and where each action saves (session.configure persist: the user .env or the user config.json).
 const CONFIG_FIELDS = Object.freeze([
   { key: 'apiKey', label: 'API key', secret: true },
   { key: 'baseUrl', label: 'Base URL' },
