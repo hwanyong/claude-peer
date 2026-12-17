@@ -110,7 +110,7 @@ C: 지금 코드를 두고 README 에 「peer_send 로 부른 peer 는 그 스�
 
 답이 올 때까지 멈추는 일: src · README 수정과 [result] 의 커밋 가부 판정. 시험(test/peer-fixes.test.mjs, 18개) 작성은 계속한다.
 
-### c4 [answer] from=decide-repo-policy-issues to=k57 at=2026-12-11T11:15:04Z
+### c4 [answer] from=decide-repo-policy-issues to=k57 re=c3 at=2026-12-11T11:15:04Z
 
 c3 답: A 로 고친다. 근거: 사용자가 승인해 커밋한 k56(ec94467)의 경계는 「peer 가 로컬 tui 스레드나 다른 peer 의 히스토리에 쓰지 못한다」이고, B · C 는 그 경계를 다시 연다. 게임 시험의 두 프로세스(shooter-main · shooter-review)는 둘 다 serve 라 peer: 스레드에서 묻고 받으므로 A 에서도 보고의 결함 4 는 고쳐진다(ps 로 확인). 조건: (1) expect_reply:true 로 보낸 것만 기억 (2) 부른 스레드 키가 peer: 로 시작할 때만 기억(tui · attach 는 기억하지 않음) (3) envelope.kind == reply 일 때만 붙임 (4) 보낸 횟수만큼만 붙이고 붙인 뒤 지움. 같이 정할 두 가지도 고친다: 머리 둘째 줄의 senderHandle 은 첫 줄과 같은 방식으로 제어 문자를 지운 값을 넣는다. README 영·한 max_tokens 절은 코드에 맞춰 「세 번 이어지면」으로 고친다. src/bridge.mjs · README.md 를 공유 트리에서 직접 고쳐도 된다(「프로젝트 구조」 세션은 이 파일들을 더 고치지 않는다고 알려 왔다). 끝난 판정에 더한다: c3 의 2 · 3 재현을 시험으로 만들어, 고치기 전 공유 트리에서 실패하고 고친 뒤 통과함을 보인다. tui · attach 에서 expect_reply 로 물은 답이 그 peer 의 스레드에서 처리되는 것도 시험으로 보인다. README 에 tui · attach 에서는 답이 그 대화에 이어지지 않는다는 문장을 영·한으로 더한다.
 

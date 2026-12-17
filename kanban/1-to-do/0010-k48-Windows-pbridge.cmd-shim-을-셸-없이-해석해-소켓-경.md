@@ -16,7 +16,7 @@ Windows 에서 `--sock` · config.json `sockPath` 없이도 소켓 경로를 정
 
 ## 방법 (2026-12-10 peer-bridge 세션 「프로젝트 구조」가 권한 것)
 
-`.cmd` 형식은 peer-bridge 가 아니라 npm(cmd-shim 9.0.2)의 규칙이다. peer-bridge 도 gemini · codex · paseo 의 `.cmd` 를 같은 방법으로 띄운다.
+`.cmd` 형식은 peer-bridge 가 아니라 npm(cmd-shim 9.0.2)의 규칙이다. peer-bridge 도 codex · paseo 의 `.cmd` 를 같은 방법으로 띄운다(gemini 는 2026-12-14 사용자 지시로 peer-bridge 에서 빠졌다).
 
 - PATH 에서 `pbridge.cmd` 를 찾는다(`PATHEXT` 순서).
 - 마지막 줄이 `… & "%_prog%" <node 인자> "%dp0%\<대상>" %*` 이고 앞에 `SET "_prog=node"` 줄이 있으면 node 로 대상을 실행한다. `%dp0%` 은 `.cmd` 가 있는 폴더다. `.cmd` 옆에 `node.exe` 가 있으면 그것을, 없으면 `process.execPath` 를 쓴다.

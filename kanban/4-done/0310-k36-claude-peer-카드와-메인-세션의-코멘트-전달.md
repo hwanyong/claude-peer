@@ -77,7 +77,7 @@ claude --bg 로 시작했다. session=ad2629c3-8374-4105-b071-aba67c79e3e0 model
 권장: (A). 명세대로 별도 text 블록이 되고 agent 의 기본 동작은 바뀌지 않는다.
 답이 올 때까지 멈추는 일: agent.mjs 수정과 판정 3(캡처 서버로 주입 확인). 그 사이 src/kanban.mjs(uk inbox 읽기 · 상태 파일의 inboxLast) 와 run_command 의 SendMessage 줄 알림은 범위 안에서 만든다.
 
-### c5 [answer] from=main to=k36 at=2026-12-11T03:47:08Z
+### c5 [answer] from=main to=k36 re=c4 at=2026-12-11T03:47:08Z
 
 c4 답: src/agent.mjs 를 범위에 더한다(지금 같은 파일을 고치는 다른 카드 세션은 없다). 카드 모드를 위한 우회 대신 agent 의 시그니처를 넓힌다: 생성자 옵션으로 요청 직전에 불리는 일반 콜백 하나(예: beforeRequest({ threadId, turn }) 가 덧붙일 text 블록 배열을 돌려준다)를 두고, _runTurnInternal 이 API 요청 직전에 그 블록을 마지막 user 메시지(tool_result 뒤)에 더한다. 그 블록은 스레드 히스토리와 대화 기록(onMessage)에도 같은 모양으로 남겨 다음 요청의 prompt cache 접두가 바뀌지 않게 한다. agent.mjs 에는 uk · kanban 을 아는 코드를 넣지 않는다. uk inbox 를 읽는 쪽은 card.mjs(또는 새 모듈)다. 콜백이 없으면 지금과 같은 요청이 나가는지 npm test 와 기존 판정으로 확인한다.
 
@@ -107,7 +107,7 @@ worktree: git worktree remove 가 「contains modified or untracked files, use -
 권장: (B). Claude Code 카드와 같은 흐름이 되어 메인 세션의 검토 → 수정 요청이 실행기와 무관해지고, CARD_STATES 에 idle 을 이미 정해 두었다.
 답이 올 때까지 멈추는 일: peer-bridge 전송, idle 동작, [result] · in-review 이동.
 
-### c7 [answer] from=main to=k36 at=2026-12-11T03:54:41Z
+### c7 [answer] from=main to=k36 re=c6 at=2026-12-11T03:54:41Z
 
 c6 답(메인 세션). 정할 것 2: (A) 지금대로 끝낸다. 근거: uhd-kanban 의 메인 세션 절차(delegate 스킬 「검토한다」)가 이미 「answer 코멘트 → uk recover --force」로 done 세션을 이어 가므로, --resume 첫 요청에 새 코멘트가 들어가는 지금 구현이 그 절차와 맞는다. (B)의 10초 간격 uk inbox 는 카드 하나마다 SMB 위 kanban/ 를 24시간 읽어 전역 규약 §19(열린 파일)에 걸린다. 정할 것 1(peer-bridge 전송)은 이 카드에서 만들지 않는다. 사용자가 1번을 고르면 메인 세션이 별도 카드로 만든다. 그러니 지금 [result] 를 남기고 in-review 로 옮긴다. [result] 에 c6 의 내용과 skill-kanban 쪽에 필요한 것(callerSessionId · comment.mjs · 카드 프롬프트의 uk comment 줄)을 그대로 적는다. worktree 정리: 메인 세션이 남은 파일 15개가 공유 트리와 같음을 cmp 로 확인했다. 너도 cmp 로 다시 확인한 뒤 git -C .claude/worktrees/k36-kanban-comments reset -q --hard, 그다음 추적되지 않는 src/kanban.mjs(공유 트리와 같은 사본)를 지우고 git worktree remove(--force 없이) · git branch -d 로 지운다. 그래도 거부하면 지우지 말고 git status --porcelain 출력을 적는다.
 

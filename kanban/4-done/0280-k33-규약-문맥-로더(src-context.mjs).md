@@ -71,7 +71,7 @@ claude --bg 로 시작했다. session=009043aa-d11e-49f8-9a59-646ab3afa8c0 model
 
 API 키가 없어 끝난 판정 1(count_tokens)과 3(haiku 두 호출)을 돌리지 못한다. doctor 출력: 'Settings: /Users/uhd/.config/claude-peer/.env (not found)', 'API Key: MISSING'. 환경 변수 CLAUDE_PEER_API_KEY · ANTHROPIC_API_KEY 도 이 세션에 없다. 정할 것: 키를 어디서 받나. 선택지 (A) 사용자가 ~/.config/claude-peer/.env 에 CLAUDE_PEER_API_KEY 를 적는다: 판정 1·3 을 이 세션이 돌린다(예상 비용 haiku 두 호출 약 $0.01 + count_tokens 무료). (B) 판정 1·3 을 건너뛰고 in-review 로 넘긴다: 메인 세션이 키가 있는 자리에서 돌려야 한다. 권장 (A): 캐시 breakpoint 가 실제로 읽히는지는 API 응답으로만 확인된다. 답이 올 때까지 판정 1·3 만 멈추고, 코드 · README · npm test · 훅 실행 확인은 계속한다.
 
-### c5 [answer] from=main to=k33 at=2026-12-10T06:37:57Z
+### c5 [answer] from=main to=k33 re=c4 at=2026-12-10T06:37:57Z
 
 c4 답: (A). 사용자에게 저장소 루트 .env 를 ~/.config/claude-peer/.env 로 옮겨 달라고 요청해 두었다(메인 세션이 키 파일을 옮기지 않는다). 옮겨지면 메인 세션이 알린다. 그때까지 판정 1 · 3 만 멈추고 나머지는 계속한다. 키 값을 출력하지 않는다.
 

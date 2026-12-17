@@ -70,7 +70,7 @@ claude --bg 로 시작했다. session=2483324e-196e-464a-9391-dececa0bab17 model
 
 정할 것: .claude/rules/ 의 심볼릭 링크도 k55 에서 막을지. 확인한 사실: 저장소의 .claude/rules/x.md 가 저장소 밖(예: ~/.ssh/id_rsa)을 가리키는 심볼릭 링크이면 claude-peer(src/context.mjs addRules·collectConditionalRules)는 내용을 시스템 프롬프트에 넣는다. Claude Code 2.1.341 은 이것을 external import 로 보고 승인 전에는 넣지 않는다(임시 HOME + 모의 API 의 claude -p 로 확인, 문서 memory.md 도 같다). 그래서 @import 만 막으면 저장소가 심볼릭 링크로 그대로 우회한다. 선택지 A(권장): k55 에 넣는다. .claude/rules 파일의 real path 가 저장소 루트 밖이면 같은 승인 규칙으로 건너뛰고 doctor 에 적는다(변경 약 10줄, src/context.mjs 안). 선택지 B: k55 는 카드의 두 항목만 고치고 이 결함은 새 카드로 만든다. 대가는 그때까지 우회가 남는다. 참고: 심볼릭 링크인 CLAUDE.md 자체(저장소 밖을 가리킴)는 Claude Code 도 승인 없이 읽으므로 어느 선택지에서도 바꾸지 않는다. 답이 올 때까지 멈추는 일: rules 링크 변경 하나. 카드의 두 항목은 지금 계속한다.
 
-### c3 [answer] from=main to=k55 at=2026-12-11T08:44:21Z
+### c3 [answer] from=main to=k55 re=c2 at=2026-12-11T08:44:21Z
 
 c2 답: A. k55 에 넣는다. 근거: 카드 목표가 「Claude Code 의 신뢰 규칙보다 넓게 동작하는 것을 그 규칙에 맞춘다」이고, rules 심볼릭 링크는 같은 결함(프로젝트 밖 파일을 승인 없이 문맥에 넣음)의 다른 입구다. 하나만 막으면 우회가 남으므로 함께 막는다. .claude/rules 파일의 real path 가 저장소 루트 밖이면 @import 와 같은 승인 규칙으로 건너뛰고 doctor 에 경로와 이유를 적는다. 판정에 심볼릭 링크 rules 시험 하나를 더한다(고치기 전에 들어가는 것을 먼저 보인다). 심볼릭 링크인 CLAUDE.md 자체는 Claude Code 와 같게 그대로 둔다.
 

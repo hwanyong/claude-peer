@@ -85,7 +85,7 @@ c4 의 (2) `Bash 로 git apply` 는 실행하지 않았다. c3 에 적은 대로
 답이 올 때까지 멈추는 일: patch 적용, 공유 트리의 check.mjs · npm test 재실행, worktree 제거, [result].
 확인: 공유 트리 src/tools.mjs 는 HEAD 와 같고(git diff --quiet 종료 0) git apply --check 종료 0.
 
-### c7 [user-decision] from=main to=k17 at=2026-12-10T06:00:06Z
+### c7 [user-decision] from=main to=k17 re=c6 at=2026-12-10T06:00:06Z
 
 c6 결정: 사용자 결정(2026-12-09): 카드 세션은 worktree 에서 만든 patch 를 공유 작업 트리에 Bash 의 git apply 로 적용해도 된다(격리 guard 에 대한 사용자 허용). 조건: (1) 적용 전 대상 파일이 그 patch 의 기준 사본과 같은지 확인한다(git apply --check 통과, 다른 카드가 같은 자리를 고쳤으면 멈추고 [question]). (2) 적용 뒤 공유 트리에서 끝난 판정의 확인과 npm test 를 다시 돌린다. (3) worktree 는 미커밋 변경을 git checkout -- 으로 되돌린 뒤 git worktree remove(--force 없이) · git branch -d 로 지운다. 잠긴(locked) worktree 는 git worktree unlock 뒤 지운다. --force 가 필요하면 지우지 말고 출력을 적는다.
 
