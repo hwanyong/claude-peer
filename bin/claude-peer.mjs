@@ -14,6 +14,7 @@ import {
   createEngineRunner,
   defaultEngineConfigDir,
   finishReason,
+  formatCacheHitRatio,
   dropParentSessionEnv,
   getModelPricing,
   listActiveSessions,
@@ -27,6 +28,7 @@ import {
   resolveClaudeExecutable,
   runInteractiveTui,
   settingSourcesFor,
+  summarizeUsage,
 } from '../src/index.mjs';
 import {
   RESUME_DEFAULT_PROMPT,
@@ -457,8 +459,11 @@ async function runAsk(positionals, flags) {
   let answered = false;
   const background = [];
   const printBackground = (bg) => {
+    const bgUsage = summarizeUsage(bg.usage);
     process.stdout.write(`${bg.text}\n`);
-    process.stderr.write(`[claude-peer] background turns=${bg.turns} stop=${bg.stopReason} cost=$${bg.costUsd.toFixed(6)}\n`);
+    process.stderr.write(
+      `[claude-peer] background turns=${bg.turns} stop=${bg.stopReason} cost=$${bg.costUsd.toFixed(6)} cache=${formatCacheHitRatio(bgUsage.cache_hit_ratio)}\n`,
+    );
   };
   engine.onEvent((evt) => {
     if (evt.type !== 'turn.end' || evt.origin !== 'background') return;
@@ -489,16 +494,21 @@ async function runAsk(positionals, flags) {
     return ASK_EXIT_CODES[finish];
   }
   if (!flags.json) {
+    const mainUsage = summarizeUsage(res.usage);
     process.stdout.write(`${res.text}\n`);
     process.stderr.write(
-      `[claude-peer] turns=${res.turns} stop=${res.stopReason} cost=$${res.costUsd.toFixed(6)} finish=${finish} denials=${res.denials}\n`,
+      `[claude-peer] turns=${res.turns} stop=${res.stopReason} cost=$${res.costUsd.toFixed(6)} finish=${finish} denials=${res.denials} cache=${formatCacheHitRatio(mainUsage.cache_hit_ratio)}\n`,
     );
     // a background turn that ended before the answer was printed
     for (const bg of background) printBackground(bg);
   }
   if (finish === 'interrupted') await engine.abort();
   else await engine.close();
-  if (flags.json) process.stdout.write(`${JSON.stringify({ ...res, finish_reason: finish, background }, null, 2)}\n`);
+  if (flags.json) {
+    process.stdout.write(
+      `${JSON.stringify({ ...res, usage: engine.getUsageSummary(), finish_reason: finish, background }, null, 2)}\n`,
+    );
+  }
   return ASK_EXIT_CODES[finish];
 }
 

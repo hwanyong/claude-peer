@@ -200,9 +200,9 @@ With no turn running, steer, queue and replace all start a turn. A steer goes in
 **Bash commands moved to the background.** Claude Code moves a Bash command that runs past its timeout (`BASH_DEFAULT_TIMEOUT_MS`, 120000 ms by default) to the background; when it ends, Claude Code runs one more turn to answer it. That turn's answer does not replace the task's answer:
 
 - `serve`: sent to the sender of the thread's latest message that expected an outcome, as one more message on the same `thread_id`, starting with `[background command ended]`.
-- `ask`: printed after the task's answer once the command ends; `ask` waits for it. `--json` prints one object with a `background` array.
+- `ask`: printed after the task's answer once the command ends; `ask` waits for it. `--json` prints one object with a `background` array and `usage` summed across all turns including background turns (`input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `cache_hit_ratio`; see [docs/executor-contract.md](docs/executor-contract.md)).
 - attach, `tui`: shown as its own turn (`turn.start` and `turn.end` with `origin: "background"`).
-- `card`: its cost is in `costUsd`; the state is written after it ends. The state file and `cards --json` fields and the exit codes are unchanged.
+- `card`: its cost is in `costUsd` and its tokens are in `usage`; the state is written after it ends. The existing state file and `cards --json` fields and the exit codes are unchanged.
 
 ### Ask mode (`tui` session socket)
 
@@ -217,7 +217,7 @@ A third permission mode beside read-only and write: the write tools (`Write`, `E
 - `allow_session` allows the same tool on the same target (the same file path, or the same Bash command, compared exactly) for the rest of the thread, also after its query was closed and resumed. When Claude Code marks a request as one not to allow for the session (`suppressAlwaysAllowRule`), its `decisions` has no `allow_session`.
 - A refusal goes to the model as the tool's result (`The user denied this Write call.`; with an instruction, `... and said: <message>`). The task result's `denials` counts the tool calls refused in the turn, by the user or by the path guard.
 - `session.snapshot` lists the requests still waiting in `pendingPermissions`.
-- `ask` ends with an exit code for each reason; see [docs/executor-contract.md](docs/executor-contract.md).
+- `ask` ends with an exit code for each reason, reports accumulated token `usage` and `cache_hit_ratio` in `--json`, and appends `cache=<ratio>` to the stderr summary line; see [docs/executor-contract.md](docs/executor-contract.md).
 
 ### Network limits
 
@@ -362,7 +362,7 @@ The transcript is the SDK session file Claude Code writes: `~/.claude-peer/claud
 
 `status` is `busy` while the state is `working`, `idle` while it is `idle`, and null once the session has ended. `exitReason` is `null` only while the session is `working` or `idle`.
 
-Output of `cards --json` (executor state contract 1 v1): each entry has exactly these fields, in this order, and a value that does not exist is `null`: `schemaVersion`, `executor`, `service`, `host`, `sessionId`, `shortId`, `name`, `cwd`, `pid`, `state`, `status`, `startedAt`, `endedAt`, `exitReason`, `detail`, `model`, `effort`, `transcriptPath`, `resumedFrom`, `serviceSessionId`, `costUsd`. The other fields of the state file are not printed. A state file written by an earlier version is printed in this shape. `host` is the `IOPlatformUUID` on macOS (`ioreg`), `/etc/machine-id` on Linux and `MachineGuid` of `HKLM\SOFTWARE\Microsoft\Cryptography` on Windows, trimmed and in lower case; if it cannot be read, `hostname:` followed by the host name in lower case. It only tells whether two entries are of the same machine. An entry with a `null` `host`, or with this machine's host name as written by an earlier version, counts as this machine's. For an entry whose `host` is not this machine's, the pid is not checked and the entry is printed as written; `stop` refuses it while it is running.
+Output of `cards --json` (executor state contract 1 v1 + `usage`): each entry has exactly these fields, in this order, and a value that does not exist is `null`: `schemaVersion`, `executor`, `service`, `host`, `sessionId`, `shortId`, `name`, `cwd`, `pid`, `state`, `status`, `startedAt`, `endedAt`, `exitReason`, `detail`, `model`, `effort`, `transcriptPath`, `resumedFrom`, `serviceSessionId`, `costUsd`, `usage`. `usage` holds the session's accumulated token totals (`input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`) and `cache_hit_ratio` (`cache_read_input_tokens / (input_tokens + cache_read_input_tokens + cache_creation_input_tokens)`, or `null` when the denominator is 0; see [docs/executor-contract.md](docs/executor-contract.md)). The other fields of the state file are not printed. A state file written by an earlier version is printed in this shape (with zeroed token counts and `cache_hit_ratio: null` when `usage` is absent). `host` is the `IOPlatformUUID` on macOS (`ioreg`), `/etc/machine-id` on Linux and `MachineGuid` of `HKLM\SOFTWARE\Microsoft\Cryptography` on Windows, trimmed and in lower case; if it cannot be read, `hostname:` followed by the host name in lower case. It only tells whether two entries are of the same machine. An entry with a `null` `host`, or with this machine's host name as written by an earlier version, counts as this machine's. For an entry whose `host` is not this machine's, the pid is not checked and the entry is printed as written; `stop` refuses it while it is running.
 
 - `stop` sends SIGTERM to the worker's process group (the worker and the engine's `claude` child; the `--between-turns` command has its own group, see Between turns), waits up to 10 s, then SIGKILL, and writes `stopped`. On SIGTERM the worker ends the running query and waits for the `claude` child to end before it exits. A session that is not running is left as it is.
 - `--resume <id>` starts a new session (new id, `resumedFrom` = the old id) that forks the old SDK session (`resume` with `forkSession` and the new id): its transcript is a new SDK session file that begins with the old conversation, and the new prompt follows. Long sessions are compacted by the SDK, as in `serve` (`autoCompactWindow` 300000).
@@ -442,6 +442,7 @@ peer-bridge (`pbridged`) is a local broker that lets multiple AI coding agents (
 | `DEFAULT_MAX_QUERIES`, `DEFAULT_QUERY_IDLE_SEC` | `src/config.mjs` | Defaults of `--max-queries` (4) and `--query-idle` (300) |
 | `TASK_DELIVERIES` | `src/engine-runner.mjs` | `['steer', 'queue', 'replace']`, the `delivery` values of `EngineTaskRunner.runTask` |
 | `finishReason` | `src/engine-runner.mjs` | The finish reason of a task result (`ask`'s `finish_reason`, the card's `exitReason`; [docs/executor-contract.md](docs/executor-contract.md)) |
+| `summarizeUsage`, `formatCacheHitRatio` | `src/engine-runner.mjs` | Sums Anthropic token usage fields across turns, computes `cache_hit_ratio`, and formats `cache=<ratio>` for summary lines ([docs/executor-contract.md](docs/executor-contract.md)) |
 
 ## License
 
@@ -601,9 +602,9 @@ claude-peer doctor --json   # read_only, allow_write, accept_from
 **백그라운드로 옮겨진 Bash 명령.** Claude Code 는 시간 제한(`BASH_DEFAULT_TIMEOUT_MS`, 기본 120000 ms)을 넘긴 Bash 명령을 백그라운드로 옮기고, 그 명령이 끝나면 턴을 하나 더 돈다. 그 턴의 답은 작업의 답을 바꾸지 않는다.
 
 - `serve`: 그 스레드에서 결과를 기다린 마지막 메시지의 보낸 쪽에게 같은 `thread_id` 로 메시지를 하나 더 보낸다. 본문은 `[background command ended]` 로 시작한다.
-- `ask`: 명령이 끝나면 작업의 답 뒤에 출력한다. `ask` 는 그때까지 기다린다. `--json` 은 객체 하나에 `background` 배열을 넣어 출력한다.
+- `ask`: 명령이 끝나면 작업의 답 뒤에 출력한다. `ask` 는 그때까지 기다린다. `--json` 은 객체 하나에 `background` 배열과, 백그라운드 알림 턴을 포함한 전체 누계 `usage`(`input_tokens` · `output_tokens` · `cache_read_input_tokens` · `cache_creation_input_tokens` · `cache_hit_ratio`, [docs/executor-contract.md](docs/executor-contract.md))를 넣어 출력한다.
 - attach · `tui`: 따로 된 턴으로 보인다(`origin: "background"` 인 `turn.start` · `turn.end`).
-- `card`: 그 비용이 `costUsd` 에 들어가고, 상태는 그 턴이 끝난 뒤 적는다. 상태 파일 · `cards --json` 의 필드와 종료 코드는 그대로다.
+- `card`: 그 비용이 `costUsd` 에, 토큰이 `usage` 에 들어가고, 상태는 그 턴이 끝난 뒤 적는다. 기존 상태 파일 · `cards --json` 필드와 종료 코드는 그대로다.
 
 ### 묻기 모드(`tui` 세션 소켓)
 
@@ -618,7 +619,7 @@ claude-peer doctor --json   # read_only, allow_write, accept_from
 - `allow_session` 은 같은 도구 · 같은 대상(같은 파일 경로 또는 같은 Bash 명령, 정확히 일치)을 그 스레드가 끝날 때까지 허용한다. 스레드의 query 를 닫고 resume 한 뒤에도 유지한다. Claude Code 가 세션 허용을 막은 요청(`suppressAlwaysAllowRule`)이면 `decisions` 에 `allow_session` 이 없다.
 - 거부는 모델이 그 도구의 결과로 받는다(`The user denied this Write call.`, 지시가 있으면 `... and said: <message>`). 작업 결과의 `denials` 는 그 턴에서 사용자 또는 경로 검사가 거부한 도구 호출 수다.
 - `session.snapshot` 의 `pendingPermissions` 에 응답을 기다리는 요청이 있다.
-- `ask` 의 이유별 종료 코드는 [docs/executor-contract.md](docs/executor-contract.md) 에 있다.
+- `ask` 의 이유별 종료 코드 · `--json` 의 `usage`(`cache_hit_ratio`) · stderr 요약 줄의 `cache=<비율>` 은 [docs/executor-contract.md](docs/executor-contract.md) 에 있다.
 
 ### 네트워크 제한
 
@@ -759,7 +760,7 @@ claude-peer stop <sessionId|shortId>
 
 `status` 는 state 가 `working` 인 동안 `busy`, `idle` 인 동안 `idle` 이고, 세션이 끝나면 null 이다. `exitReason` 이 `null` 인 것은 `working` · `idle` 인 동안뿐이다.
 
-`cards --json` 의 출력(실행기 상태 계약 1 v1): 항목마다 아래 필드를 이 차례로 정확히 갖고, 값이 없으면 `null` 이다: `schemaVersion` · `executor` · `service` · `host` · `sessionId` · `shortId` · `name` · `cwd` · `pid` · `state` · `status` · `startedAt` · `endedAt` · `exitReason` · `detail` · `model` · `effort` · `transcriptPath` · `resumedFrom` · `serviceSessionId` · `costUsd`. 상태 파일의 다른 필드는 출력하지 않는다. 이전 버전이 쓴 상태 파일도 이 모양으로 출력한다. `host` 는 macOS 의 `IOPlatformUUID`(`ioreg`) · Linux 의 `/etc/machine-id` · Windows 의 `HKLM\SOFTWARE\Microsoft\Cryptography` `MachineGuid` 값을 앞뒤 공백 없이 소문자로 적은 것이고, 읽지 못하면 `hostname:` 뒤에 소문자 호스트 이름을 붙인다. 두 항목이 같은 컴퓨터의 것인지 비교하는 데만 쓴다. `host` 가 `null` 이거나 이전 버전이 적은 이 컴퓨터의 호스트 이름인 항목은 이 컴퓨터의 것으로 본다. `host` 가 이 컴퓨터가 아닌 항목은 pid 를 확인하지 않고 파일에 적힌 대로 출력한다. 그 항목이 실행 중 상태이면 `stop` 은 거부한다.
+`cards --json` 의 출력(실행기 상태 계약 1 v1 + `usage`): 항목마다 아래 필드를 이 차례로 정확히 갖고, 값이 없으면 `null` 이다: `schemaVersion` · `executor` · `service` · `host` · `sessionId` · `shortId` · `name` · `cwd` · `pid` · `state` · `status` · `startedAt` · `endedAt` · `exitReason` · `detail` · `model` · `effort` · `transcriptPath` · `resumedFrom` · `serviceSessionId` · `costUsd` · `usage`. `usage` 는 세션 전체의 토큰 누계(`input_tokens` · `output_tokens` · `cache_read_input_tokens` · `cache_creation_input_tokens`)와 `cache_hit_ratio`(`cache_read_input_tokens / (input_tokens + cache_read_input_tokens + cache_creation_input_tokens)`, 분모 0 이면 `null`, [docs/executor-contract.md](docs/executor-contract.md))를 담는다. 상태 파일의 다른 필드는 출력하지 않는다. 이전 버전이 쓴 상태 파일도 이 모양으로 출력한다(`usage` 가 없으면 네 누계 `0` 과 `cache_hit_ratio: null`). `host` 는 macOS 의 `IOPlatformUUID`(`ioreg`) · Linux 의 `/etc/machine-id` · Windows 의 `HKLM\SOFTWARE\Microsoft\Cryptography` `MachineGuid` 값을 앞뒤 공백 없이 소문자로 적은 것이고, 읽지 못하면 `hostname:` 뒤에 소문자 호스트 이름을 붙인다. 두 항목이 같은 컴퓨터의 것인지 비교하는 데만 쓴다. `host` 가 `null` 이거나 이전 버전이 적은 이 컴퓨터의 호스트 이름인 항목은 이 컴퓨터의 것으로 본다. `host` 가 이 컴퓨터가 아닌 항목은 pid 를 확인하지 않고 파일에 적힌 대로 출력한다. 그 항목이 실행 중 상태이면 `stop` 은 거부한다.
 
 - `stop` 은 worker 의 프로세스 그룹(worker 와 엔진의 `claude` 자식. `--between-turns` 명령은 자기 그룹이 있다. 아래 「턴 사이 명령」)에 SIGTERM 을 보내고 10초까지 기다린 뒤 SIGKILL 을 보내고 `stopped` 를 적는다. worker 는 SIGTERM 을 받으면 돌던 query 를 끝내고 `claude` 자식이 끝나기를 기다린 뒤 종료한다. 돌고 있지 않은 세션은 그대로 둔다.
 - `--resume <id>` 는 새 세션(새 id, `resumedFrom` 에 옛 id)을 띄우고 옛 SDK 세션을 fork 한다(`resume` · `forkSession` · 새 id). 새 대화 기록은 옛 대화로 시작하는 새 SDK 세션 파일이고, 새 프롬프트가 그 뒤에 붙는다. 긴 세션은 `serve` 처럼 SDK 가 compact 한다(`autoCompactWindow` 300000).

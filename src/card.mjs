@@ -14,7 +14,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createEngineRunner, finishReason } from './engine-runner.mjs';
+import { createEngineRunner, finishReason, formatCacheHitRatio, summarizeUsage } from './engine-runner.mjs';
 import { dropParentSessionEnv } from './child-env.mjs';
 
 export const CARD_EXECUTOR = 'claude-peer';
@@ -330,6 +330,7 @@ function contractEntry(e) {
     resumedFrom: e.resumedFrom ?? null,
     serviceSessionId: e.serviceSessionId ?? e.sessionId,
     costUsd: e.costUsd ?? 0,
+    usage: summarizeUsage(e.usage),
   };
 }
 
@@ -438,6 +439,7 @@ export async function launchCard({
     // total_cost_usd of the SDK session after its last query: it carries the cost of the session this
     // one was forked from, so the card's own cost is what its queries add to it (runCardWorker)
     sessionCostUsd: 0,
+    usage: summarizeUsage(),
     detail: null,
     maxBudgetUsd: cfg.cardMaxBudgetUsd,
     maxTurns: cfg.cardMaxTurns,
@@ -643,7 +645,9 @@ export async function runCardWorker({ sessionId, prompt, cfg, dir = resolveCards
   const finish = (patch) => {
     Object.assign(state, { pid: null, status: null, endedAt: Date.now() }, patch);
     writeCardState(dir, state);
-    process.stderr.write(`[claude-peer card] ${state.shortId} state=${state.state} exitReason=${state.exitReason} cost=$${Number(state.costUsd).toFixed(6)}\n`);
+    process.stderr.write(
+      `[claude-peer card] ${state.shortId} state=${state.state} exitReason=${state.exitReason} cost=$${Number(state.costUsd).toFixed(6)} cache=${formatCacheHitRatio(state.usage?.cache_hit_ratio)}\n`,
+    );
   };
   const engine = createEngineRunner(cfg, {
     baseUrl: state.baseUrl,
@@ -668,7 +672,7 @@ export async function runCardWorker({ sessionId, prompt, cfg, dir = resolveCards
       stopping = true;
       await stopBetweenTurns?.(signal);
       await engine.abort();
-      finish({ state: 'stopped', exitReason: 'stopped', costUsd: engine.totalCostUsd });
+      finish({ state: 'stopped', exitReason: 'stopped', costUsd: engine.totalCostUsd, usage: engine.getUsageSummary() });
       process.exit(143);
     });
   }
@@ -694,7 +698,12 @@ export async function runCardWorker({ sessionId, prompt, cfg, dir = resolveCards
     };
     // The session's total after each turn, background turns too (below).
     engine.onEvent((evt) => {
-      if (evt.type === 'turn.end' && evt.sessionCostUsd > 0) previousSessionCostUsd = evt.sessionCostUsd;
+      if (evt.type !== 'turn.end') return;
+      if (evt.sessionCostUsd > 0) previousSessionCostUsd = evt.sessionCostUsd;
+      if (!stopping && evt.origin === 'background') {
+        Object.assign(state, { costUsd: engine.totalCostUsd, sessionCostUsd: previousSessionCostUsd, usage: engine.getUsageSummary() });
+        writeCardState(dir, state);
+      }
     });
     // Before the state is final the session's query is ended: done waits for the Bash commands it moved
     // to the background and the turns Claude Code runs when they end (their cost counts), failed and
@@ -710,7 +719,7 @@ export async function runCardWorker({ sessionId, prompt, cfg, dir = resolveCards
       const limits = remainingLimits(state, usedTurns, engine.totalCostUsd);
       if (limits.blocked) {
         await endEngine(limits.blocked);
-        finish({ ...limits.blocked, costUsd: engine.totalCostUsd, sessionCostUsd: previousSessionCostUsd });
+        finish({ ...limits.blocked, costUsd: engine.totalCostUsd, sessionCostUsd: previousSessionCostUsd, usage: engine.getUsageSummary() });
         return 1;
       }
       engine.updateSettings({ maxTurns: limits.maxTurns, maxBudgetUsd: limits.maxBudgetUsd });
@@ -721,12 +730,12 @@ export async function runCardWorker({ sessionId, prompt, cfg, dir = resolveCards
       usedTurns += result.turns;
       // Once Claude Code took a prompt, the session file exists and the next task resumes it.
       if (result.transcriptPath) session = { resume: sessionId };
-      Object.assign(state, { costUsd: engine.totalCostUsd, sessionCostUsd: previousSessionCostUsd });
+      Object.assign(state, { costUsd: engine.totalCostUsd, sessionCostUsd: previousSessionCostUsd, usage: engine.getUsageSummary() });
       writeCardState(dir, state);
       const ended = finalState(result);
       if (ended.state !== 'done' || !state.betweenTurns) {
         await endEngine(ended);
-        finish({ ...ended, costUsd: engine.totalCostUsd, sessionCostUsd: previousSessionCostUsd });
+        finish({ ...ended, costUsd: engine.totalCostUsd, sessionCostUsd: previousSessionCostUsd, usage: engine.getUsageSummary() });
         return result.isError ? 1 : 0;
       }
 
@@ -756,7 +765,7 @@ export async function runCardWorker({ sessionId, prompt, cfg, dir = resolveCards
       }
       if (next.prompt === undefined) {
         await endEngine(next);
-        finish({ ...next, costUsd: engine.totalCostUsd, sessionCostUsd: previousSessionCostUsd });
+        finish({ ...next, costUsd: engine.totalCostUsd, sessionCostUsd: previousSessionCostUsd, usage: engine.getUsageSummary() });
         return next.state === 'done' ? 0 : 1;
       }
       // trimmed as 0.2.2's runTurn trimmed every prompt (the command's output ends with a newline)
@@ -764,7 +773,7 @@ export async function runCardWorker({ sessionId, prompt, cfg, dir = resolveCards
     }
   } catch (err) {
     await engine.abort();
-    finish({ state: 'failed', exitReason: 'error', detail: err?.message || String(err), costUsd: engine.totalCostUsd });
+    finish({ state: 'failed', exitReason: 'error', detail: err?.message || String(err), costUsd: engine.totalCostUsd, usage: engine.getUsageSummary() });
     return 1;
   }
 }

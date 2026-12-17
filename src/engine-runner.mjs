@@ -259,6 +259,43 @@ function usageSnapshot(usage, turns) {
   };
 }
 
+// Sums the four Anthropic token usage fields across one or more usage objects (SDK result.usage or
+// prior totals) and computes cache_hit_ratio = cache_read / (input + cache_read + cache_creation),
+// or null when the denominator is 0 (docs/executor-contract.md). Shared by EngineTaskRunner, card
+// state / `cards --json`, and `ask --json`.
+export function summarizeUsage(entries = []) {
+  const list = Array.isArray(entries) ? entries : [entries];
+  let input_tokens = 0;
+  let output_tokens = 0;
+  let cache_read_input_tokens = 0;
+  let cache_creation_input_tokens = 0;
+  for (const u of list) {
+    if (!u || typeof u !== 'object') continue;
+    const input = Number(u.input_tokens);
+    const output = Number(u.output_tokens);
+    const cacheRead = Number(u.cache_read_input_tokens);
+    const cacheCreation = Number(u.cache_creation_input_tokens);
+    if (Number.isFinite(input) && input > 0) input_tokens += input;
+    if (Number.isFinite(output) && output > 0) output_tokens += output;
+    if (Number.isFinite(cacheRead) && cacheRead > 0) cache_read_input_tokens += cacheRead;
+    if (Number.isFinite(cacheCreation) && cacheCreation > 0) cache_creation_input_tokens += cacheCreation;
+  }
+  const totalInput = input_tokens + cache_read_input_tokens + cache_creation_input_tokens;
+  return {
+    input_tokens,
+    output_tokens,
+    cache_read_input_tokens,
+    cache_creation_input_tokens,
+    cache_hit_ratio: totalInput > 0 ? cache_read_input_tokens / totalInput : null,
+  };
+}
+
+// Formats cache_hit_ratio for human-readable summary lines: percentage with one decimal, or '-'
+// when the denominator is 0 (cache_hit_ratio is null).
+export function formatCacheHitRatio(ratio) {
+  return typeof ratio === 'number' && Number.isFinite(ratio) ? `${(ratio * 100).toFixed(1)}%` : '-';
+}
+
 // The task's answer as the peer gets it. A query stopped by a limit has no answer text (2.5, item 3),
 // so the reason is said the way the old engine said it.
 function outcomeText(out, { maxBudgetUsd, maxTurns }) {
@@ -628,6 +665,12 @@ export class EngineTaskRunner {
     return { ...this.usage, total_cost_usd: Number(this.totalCostUsd.toFixed(6)) };
   }
 
+  // Accumulated token usage across every turn this runner has finished (including background turns),
+  // with cache_hit_ratio, in the shape written to card state, `cards --json` and `ask --json`.
+  getUsageSummary() {
+    return summarizeUsage(this.usage);
+  }
+
   // The models the key can use (attach and tui /models): the Models API response (src/models-api.mjs).
   listModels({ limit = 20 } = {}) {
     return listModels({ apiKey: this.apiKey, baseUrl: this.baseUrl || undefined, limit });
@@ -888,7 +931,14 @@ export class EngineTaskRunner {
       this.logger?.warn?.(`[claude-peer] Claude Code did not report its instruction files; not added: ${unknownAgentsMd.join(', ')}`);
     }
     const usage = usageSnapshot(out.usage, out.numTurns);
-    for (const key of Object.keys(ZERO_USAGE)) this.usage[key] += usage[key];
+    const totals = summarizeUsage([this.usage, usage]);
+    this.usage = {
+      turns: this.usage.turns + usage.turns,
+      input_tokens: totals.input_tokens,
+      output_tokens: totals.output_tokens,
+      cache_creation_input_tokens: totals.cache_creation_input_tokens,
+      cache_read_input_tokens: totals.cache_read_input_tokens,
+    };
     const result = {
       text: outcomeText(out, { maxBudgetUsd: this.maxBudgetUsd, maxTurns: this.maxTurns }),
       isError: out.isError,

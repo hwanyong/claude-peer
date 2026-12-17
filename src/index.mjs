@@ -49,7 +49,9 @@ export {
   ThreadSessionStore,
   createEngineRunner,
   finishReason,
+  formatCacheHitRatio,
   probeEngine,
+  summarizeUsage,
   threadSessionsPath,
 } from './engine-runner.mjs';
 export {
