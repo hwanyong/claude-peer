@@ -451,6 +451,7 @@ const ASK_OUTPUT_FORMATS = Object.freeze(['text', 'json', 'stream-json']);
 function askOutputFormat(flags) {
   const raw = flags['output-format'];
   if (raw === undefined) return flags.json ? 'json' : 'text';
+  if (raw === true) throw new CliUsageError(`Flag "--output-format" requires a value (one of: ${ASK_OUTPUT_FORMATS.join(', ')}).`);
   if (!ASK_OUTPUT_FORMATS.includes(raw)) {
     throw new CliUsageError(`Invalid value "${raw}" for "--output-format" (one of: ${ASK_OUTPUT_FORMATS.join(', ')}).`);
   }
@@ -485,6 +486,12 @@ async function runAsk(positionals, flags) {
   // turn right after its turn.end. A background turn starts only after the task's turn has ended.
   let answered = false;
   const background = [];
+  let lastResultFinish = null;
+  const writeResult = (turnEnd, finish) => {
+    const evt = resultEvent(turnEnd, finish);
+    lastResultFinish = evt.finish_reason;
+    writeEventLine(evt);
+  };
   const printBackground = (bg) => {
     const bgUsage = summarizeUsage(bg.usage);
     process.stdout.write(`${bg.text}\n`);
@@ -495,13 +502,15 @@ async function runAsk(positionals, flags) {
   engine.onEvent((evt) => {
     if (stream && TURN_EVENTS.has(evt.type)) writeEventLine(evt);
     if (evt.type !== EVENTS.TURN_END || evt.origin !== 'background') return;
-    if (stream) writeEventLine(resultEvent(evt));
+    if (stream) writeResult(evt);
     const { type, ts, threadId, origin, protocol, finish_reason, ...bg } = evt;
     background.push(bg);
     if (answered && format == 'text') printBackground(bg);
   });
   // SIGINT or SIGTERM stops the turn (finish_reason interrupted); a second one exits at once. Before
-  // a turn runs there is nothing to interrupt, so the query is closed.
+  // a turn runs there is nothing to interrupt, so the query is closed. A signal while ask waits for a
+  // background command or its turn also ends ask as interrupted (card k85): the exit code is 130 and,
+  // for stream-json, the last line is a result with finish_reason interrupted.
   let signalled = false;
   const onSignal = async () => {
     if (signalled) process.exit(ASK_EXIT_CODES.interrupted);
@@ -513,8 +522,8 @@ async function runAsk(positionals, flags) {
   process.on('SIGTERM', onSignal);
   const res = await engine.runTask(prompt, { threadId: 'default' });
   answered = true;
-  const finish = signalled ? 'interrupted' : finishReason(res);
-  if (stream) writeEventLine(resultEvent({ threadId: 'default', ...res }, finish));
+  let finish = signalled ? 'interrupted' : finishReason(res);
+  if (stream) writeResult({ threadId: 'default', ...res }, finish);
 
   // A failed query (not a limit) ends as 0.2.2 ended when the API call threw: the error on stderr
   // and nothing on stdout.
@@ -534,6 +543,13 @@ async function runAsk(positionals, flags) {
   }
   if (finish === 'interrupted') await engine.abort();
   else await engine.close();
+  if (signalled && finish !== 'interrupted') {
+    // the signal came while ask waited for a background command or its turn, after the task's turn ended
+    finish = 'interrupted';
+    if (stream && lastResultFinish !== 'interrupted') {
+      writeResult({ threadId: 'default', origin: 'background', text: 'Stopped: interrupted.', isError: true }, finish);
+    }
+  }
   if (format == 'json') {
     process.stdout.write(
       `${JSON.stringify({ ...res, finish_reason: finish, background, usage_total: engine.getUsageSummary() }, null, 2)}\n`,
@@ -945,6 +961,14 @@ async function runModels(flags) {
   return flags.probe && models.some((m) => !m.probe.ok) ? 1 : 0;
 }
 
+// Exits with code once what was written to stdout and stderr has left the process. A pipe is written
+// asynchronously, so process.exit while the reader is slow cut the last lines of `ask --json` and
+// `ask --output-format stream-json` (card k85). An empty write's callback runs after the writes before it.
+async function exitAfterFlush(code) {
+  await Promise.all([process.stdout, process.stderr].map((stream) => new Promise((resolve) => stream.write('', resolve))));
+  process.exit(code);
+}
+
 async function main() {
   // Before any command: the engine's `claude` child, --between-turns and the card worker all start from this environment.
   dropParentSessionEnv();
@@ -953,16 +977,16 @@ async function main() {
   const unknown = Object.keys(flags).find((key) => !BOOLEAN_FLAGS.has(key) && !VALUE_FLAGS.has(key));
   if (unknown !== undefined) {
     process.stderr.write(`Error: Unknown option "--${unknown}". Run "claude-peer --help".\n`);
-    process.exit(2);
+    await exitAfterFlush(2);
   }
   if (flags.version) {
     const manifest = fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8');
     process.stdout.write(`${JSON.parse(manifest).version}\n`);
-    process.exit(0);
+    await exitAfterFlush(0);
   }
   if (flags.help || !cmd) {
     printHelp();
-    process.exit(0);
+    await exitAfterFlush(0);
   }
 
   try {
@@ -982,10 +1006,10 @@ async function main() {
       process.stderr.write(`Unknown command "${cmd}". Run "claude-peer --help".\n`);
       code = 2;
     }
-    process.exit(code);
+    await exitAfterFlush(code);
   } catch (err) {
     process.stderr.write(`Error: ${err?.message || String(err)}\n`);
-    process.exit(err instanceof CliUsageError ? 2 : 1);
+    await exitAfterFlush(err instanceof CliUsageError ? 2 : 1);
   }
 }
 

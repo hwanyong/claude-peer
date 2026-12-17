@@ -33,7 +33,7 @@
 
 - 요약 줄은 `[claude-peer] turns=<n> stop=<stopReason> cost=$<비용> finish=<finish_reason> denials=<n> cache=<비율>` 이다. `cache` 는 **그 턴**의 `cache_hit_ratio` 를 소수 첫째 자리 백분율로 나타낸 값(예: `90.0%`)이고, 분모가 0 이면 `-` 다. 백그라운드 알림 턴의 요약 줄(`[claude-peer] background ...`)도 그 알림 턴의 `cache=<비율>` 을 붙인다(실행 전체 비율은 `--json` 의 `usage_total.cache_hit_ratio`). 카드 worker 의 종료 요약 줄(`[claude-peer card] ...`)은 카드 전체 누계의 `cache=<비율>` 을 붙인다.
 - `--json` 이면 stdout 은 결과 객체 하나이고 `finish_reason` · `denials`(그 턴에서 거부된 도구 호출 수) · `usage_total`(실행 전체의 토큰 누계와 `cache_hit_ratio`, 5절)를 갖는다. 기존 `usage`(그 턴의 값, `turns` 포함)와 `background[]` 안의 `usage` 는 바뀌지 않는다. 종료 코드는 `--json` 이 없을 때와 같다. 1 · 5 에서는 지금처럼 stdout 에 아무것도 내지 않는다.
-- SIGINT · SIGTERM 을 받으면 진행 중인 턴을 멈추고 종료 코드 130 으로 끝난다. 턴이 아직 시작되지 않았으면 query 를 닫는다. 두 번째 신호를 받으면 기다리지 않고 130 으로 끝난다.
+- SIGINT · SIGTERM 을 받으면 진행 중인 턴을 멈추고 종료 코드 130 으로 끝난다. 턴이 아직 시작되지 않았으면 query 를 닫는다. 두 번째 신호를 받으면 기다리지 않고 130 으로 끝난다. 작업의 턴이 끝난 뒤 백그라운드 명령이나 그 알림 턴을 기다리는 동안 받은 신호도 첫 번째에 130 · `finish_reason` `interrupted` 로 끝난다(k85 전에는 기다리는 동안은 종료 코드 0, 알림 턴이 도는 동안은 그 턴의 응답이 끝날 때까지 끝나지 않았다). 알림 턴 중에는 `claude` 자식의 입력이 이미 닫혀 있어 SDK 의 interrupt 요청이 전달되지 않으므로 `claude` 자식을 바로 멈춘다(`src/engine.mjs` `openEngineQuery` 의 `interrupt()`).
 - 130 은 SIGINT 의 셸 관례(128 + 2)이고 `serve` 가 SIGINT 에서 쓰는 값과 같다. 3 ~ 6 은 이 표에서만 쓰는 값이다.
 - k77 전에는 `finished` · `denied` 가 0, 나머지가 1 이었고, SIGINT 는 처리하지 않아 프로세스가 신호로 끝났다.
 
@@ -80,7 +80,7 @@ Anthropic Messages API 의 프롬프트 캐싱 문서(Prompt caching · `usage` 
 세션 소켓(`serve` · `tui` 의 `SessionHost`, `src/session.mjs`)은 이벤트 하나를 JSON-RPC 알림 `session.event` 하나로 보낸다(`params` 가 이벤트). 이벤트의 이름과 필드는 `src/events.mjs` 한 곳에 정의되어 있다. 내는 쪽은 `makeEvent` 로 만들고 읽는 쪽은 `EVENTS` 의 이름과 비교한다. `makeEvent` 는 아래 표의 필드만 남긴다. 2026-12-16 카드 k78 이 `docs/04-improvement-plan.md` 6절 H1 로 정했다.
 
 - 모든 이벤트에 `protocol`(세션 소켓 프로토콜 판, 지금 `2`)과 `type` 이 있다. `session.snapshot` 의 결과에도 `protocol` 이 있다. 판 1 은 k76 전의 프로토콜이고(`protocol` 필드가 없다), 판 2 는 k76 · k77 이 더한 RPC(`session.steer` · `session.queue` · `session.replace` · `session.interrupt` · `session.permission`)와 이벤트(`turn.input` · `query.*` · `permission.*`), k78 의 `protocol` · `turn.end` 의 `finish_reason` 을 갖는다.
-- `ts` 는 낸 시각이다. `src/engine-runner.mjs` 가 낸 것은 ms 수, `src/bridge.mjs` 가 낸 것은 ISO 8601 문자열이다.
+- `ts` 는 낸 시각이다. `src/engine-runner.mjs` 가 낸 것과 `result`(`resultEvent` 가 `Date.now()` 로 채운다)는 ms 수, `src/bridge.mjs` 가 낸 것은 ISO 8601 문자열이다.
 
 | `type` | 필드 | 내는 곳 | 언제 |
 |---|---|---|---|
@@ -112,14 +112,14 @@ Anthropic Messages API 의 프롬프트 캐싱 문서(Prompt caching · `usage` 
 - 작업의 턴의 `result` 의 `finish_reason` 은 `ask` 가 끝나는 이유이고 종료 코드는 2절의 표대로다. 턴이 시작하기 전에 신호를 받아 query 를 닫았으면 `turn.end` 의 `finish_reason` 과 다를 수 있고, 그때 `result` 는 `interrupted` 다(종료 코드 130).
 - 백그라운드로 옮긴 Bash 명령이 있으면 `ask` 는 그 명령이 끝나 Claude Code 가 도는 턴까지 기다린다(k76 결정 A). 그 턴은 `turn.start`(`origin: "background"`) ~ `turn.end` 와 `result`(`origin: "background"`)를 이어 내고, 마지막 줄은 그 턴의 `result` 다. 종료 코드는 작업의 턴의 `finish_reason` 으로 정한다.
 - stderr 는 `text` 와 같다: 요약 줄, 또는 `error` · `rate_limited` 의 오류 메시지. 백그라운드 턴의 요약 줄은 내지 않는다(그 턴의 `result` 에 있다).
-- API 키가 없으면(종료 코드 1) 작업을 시작하지 않으므로 stdout 에 아무것도 내지 않는다. 사용법 오류(종료 코드 2)도 같다. 두 번째 신호로 바로 끝나면(130) `result` 를 내지 못한다.
+- API 키가 없으면(종료 코드 1) 작업을 시작하지 않으므로 stdout 에 아무것도 내지 않는다. 사용법 오류(종료 코드 2)도 같다. 두 번째 신호로 바로 끝나면(130) `result` 를 내지 못한다. 작업의 턴이 끝난 뒤 신호를 받아 알림 턴의 `result` 없이 끝나면(알림 턴이 `turn.end` 를 내기 전에 `claude` 자식을 멈춘 경우 포함) 마지막 줄에 `origin: "background"` · `finish_reason: "interrupted"` · `text: "Stopped: interrupted."` 인 `result` 를 한 줄 더 낸다.
 
 `result` 의 필드:
 
 | 필드 | 값 |
 |---|---|
 | `finish_reason` | 1절의 값 |
-| `text` | 턴의 답, 한도로 멈췄으면 `Stopped: …` 문장, 실패했으면 `Error: …` |
+| `text` | 턴의 답, 한도로 멈췄으면 `Stopped: …` 문장, 실패했으면 `Error: …`. 턴 중에 SIGINT · SIGTERM 을 받아 멈췄으면 `Stopped: interrupted.`, 턴이 시작하기 전에 신호를 받아 query 를 닫았으면 `Error: the query ended without a result`(`finish_reason` 은 `interrupted`) |
 | `is_error` | 턴이 실패 · 한도로 끝났으면 `true` |
 | `turns` | 그 턴의 모델 호출 수(SDK result 의 `num_turns`) |
 | `denials` | 그 턴에서 거부된 도구 호출 수(3절) |

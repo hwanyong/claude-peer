@@ -638,7 +638,11 @@ function engineQueryOptions({
 // Returns an object:
 //   send(text, delivery)   'steer' | 'queue' | 'replace' (INPUT_PRIORITY); returns { uuid, done }, done
 //                          resolving to the outcome (runEngineQuery's fields and userMessageUuids, task)
-//   interrupt()            ends the running turn; its inputs get reason 'interrupted'
+//   interrupt()            ends the running turn; its inputs get reason 'interrupted'. After endInput
+//                          the interrupt request cannot reach Claude Code (measured with the mock API:
+//                          the SDK's interrupt() returned only once the background turn's response
+//                          ended, card k85), so the `claude` child is stopped as close() does and the
+//                          turn that answers a background command ends without a turn.end
 //   endInput()             no more input: Claude Code ends once its turns and background commands end
 //                          (measured: it waited for the background command and its turn)
 //   close()                stops the `claude` child now
@@ -822,6 +826,10 @@ export function openEngineQuery({
     },
     async interrupt() {
       if (!state.turnRunning) return false;
+      if (state.inputEnded) {
+        running.close();
+        return true;
+      }
       state.interrupting = true;
       await running.interrupt();
       return true;
