@@ -31,8 +31,8 @@
 | 6 | `denied` | 답 | 요약 줄 |
 | 130 | `interrupted` | `Stopped: interrupted.` | 요약 줄 |
 
-- 요약 줄은 `[claude-peer] turns=<n> stop=<stopReason> cost=$<비용> finish=<finish_reason> denials=<n> cache=<비율>` 이다. `cache` 는 `cache_hit_ratio` 를 소수 첫째 자리 백분율로 나타낸 값(예: `90.0%`)이고, 분모가 0 이면 `-` 다. 백그라운드 알림 턴의 요약 줄(`[claude-peer] background ...`)과 카드 worker 의 종료 요약 줄(`[claude-peer card] ...`)도 끝에 같은 `cache=<비율>` 하나만 더한다.
-- `--json` 이면 stdout 은 결과 객체 하나이고 `finish_reason` · `denials`(그 턴에서 거부된 도구 호출 수) · `usage`(실행 전체의 토큰 누계와 `cache_hit_ratio`, 5절)를 갖는다. 종료 코드는 `--json` 이 없을 때와 같다. 1 · 5 에서는 지금처럼 stdout 에 아무것도 내지 않는다.
+- 요약 줄은 `[claude-peer] turns=<n> stop=<stopReason> cost=$<비용> finish=<finish_reason> denials=<n> cache=<비율>` 이다. `cache` 는 **그 턴**의 `cache_hit_ratio` 를 소수 첫째 자리 백분율로 나타낸 값(예: `90.0%`)이고, 분모가 0 이면 `-` 다. 백그라운드 알림 턴의 요약 줄(`[claude-peer] background ...`)도 그 알림 턴의 `cache=<비율>` 을 붙인다(실행 전체 비율은 `--json` 의 `usage_total.cache_hit_ratio`). 카드 worker 의 종료 요약 줄(`[claude-peer card] ...`)은 카드 전체 누계의 `cache=<비율>` 을 붙인다.
+- `--json` 이면 stdout 은 결과 객체 하나이고 `finish_reason` · `denials`(그 턴에서 거부된 도구 호출 수) · `usage_total`(실행 전체의 토큰 누계와 `cache_hit_ratio`, 5절)를 갖는다. 기존 `usage`(그 턴의 값, `turns` 포함)와 `background[]` 안의 `usage` 는 바뀌지 않는다. 종료 코드는 `--json` 이 없을 때와 같다. 1 · 5 에서는 지금처럼 stdout 에 아무것도 내지 않는다.
 - SIGINT · SIGTERM 을 받으면 진행 중인 턴을 멈추고 종료 코드 130 으로 끝난다. 턴이 아직 시작되지 않았으면 query 를 닫는다. 두 번째 신호를 받으면 기다리지 않고 130 으로 끝난다.
 - 130 은 SIGINT 의 셸 관례(128 + 2)이고 `serve` 가 SIGINT 에서 쓰는 값과 같다. 3 ~ 6 은 이 표에서만 쓰는 값이다.
 - k77 전에는 `finished` · `denied` 가 0, 나머지가 1 이었고, SIGINT 는 처리하지 않아 프로세스가 신호로 끝났다.
@@ -47,7 +47,7 @@
 
 ## 5. 토큰 누계와 캐시 적중률(`usage`)
 
-한 `card` 또는 한 `ask` 실행 안에서 일어난 모든 SDK `result` 메시지(`--between-turns` 의 후속 턴과 백그라운드 Bash 명령의 알림 턴 포함, k76)의 `usage` 를 턴마다 더한다. 계산은 `src/engine-runner.mjs` 의 `summarizeUsage` 한 곳에 두고, `EngineTaskRunner.getUsageSummary()` · 카드 상태 파일 · `cards --json` · `ask --json` 이 모두 같은 함수를 쓴다.
+한 `card` 또는 한 `ask` 실행 안에서 일어난 모든 SDK `result` 메시지(`--between-turns` 의 후속 턴과 백그라운드 Bash 명령의 알림 턴 포함, k76)의 `usage` 를 턴마다 더한다. 계산은 `src/engine-runner.mjs` 의 `summarizeUsage` 한 곳에 두고, `EngineTaskRunner.getUsageSummary()` · 카드 상태 파일 · `cards --json`(`usage`) · `ask --json`(`usage_total`)이 모두 같은 함수를 쓴다.
 
 ### 필드
 
@@ -70,6 +70,6 @@ Anthropic Messages API 의 프롬프트 캐싱 문서(Prompt caching · `usage` 
 
 ### 출력 위치와 계약 유지
 
-- **카드 상태 파일 · `cards --json`**: 기존 21개 필드(차례 · 값 · 종료 코드 포함)를 그대로 두고 끝에 `usage` 객체만 더한다. `usage` 가 없는 이전 버전의 상태 파일은 네 누계 `0` 과 `cache_hit_ratio: null` 로 채워 낸다.
-- **`ask --json`**: 실행 전체(백그라운드 알림 턴 포함)를 합친 같은 `usage` 객체를 낸다. 다른 키 · 값과 종료 코드는 그대로다.
-- **사람이 읽는 요약 줄**: `ask` · 백그라운드 알림 턴 · 카드 worker 의 stderr 요약 줄 끝에 `cache=<비율>`(`formatCacheHitRatio`: 소수 첫째 자리 백분율 또는 `-`) 하나만 더한다.
+- **카드 상태 파일 · `cards --json`**: 기존 21개 필드(차례 · 값 · 종료 코드 포함)를 그대로 두고 끝에 `usage` 객체만 더한다. `usage` 가 없는 이전 버전의 상태 파일은 `cards --json` 에서 `usage: null` 로 낸다.
+- **`ask --json`**: 기존 `usage`(그 턴의 값, `turns` 포함, 키 차례)와 `background[]` 안의 `usage` 를 그대로 두고, 실행 전체(백그라운드 알림 턴 포함)를 합친 같은 5필드 객체를 새 키 `usage_total` 로 더한다. 다른 키 · 값과 종료 코드는 그대로다.
+- **사람이 읽는 요약 줄**: `ask` 본 턴 요약 줄과 백그라운드 알림 턴 요약 줄의 stderr 끝에 붙는 `cache=<비율>`(`formatCacheHitRatio`: 소수 첫째 자리 백분율 또는 `-`)은 각각 **그 줄의 턴** 값이다. 실행 전체의 캐시 적중률은 `--json` 의 `usage_total.cache_hit_ratio` 를 본다. 카드 worker 의 종료 요약 줄(`[claude-peer card] ...`)은 카드 전체 누계 `usage.cache_hit_ratio` 를 낸다.

@@ -330,7 +330,7 @@ function contractEntry(e) {
     resumedFrom: e.resumedFrom ?? null,
     serviceSessionId: e.serviceSessionId ?? e.sessionId,
     costUsd: e.costUsd ?? 0,
-    usage: summarizeUsage(e.usage),
+    usage: e.usage && typeof e.usage === 'object' ? summarizeUsage(e.usage) : null,
   };
 }
 

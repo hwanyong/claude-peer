@@ -262,7 +262,7 @@ function usageSnapshot(usage, turns) {
 // Sums the four Anthropic token usage fields across one or more usage objects (SDK result.usage or
 // prior totals) and computes cache_hit_ratio = cache_read / (input + cache_read + cache_creation),
 // or null when the denominator is 0 (docs/executor-contract.md). Shared by EngineTaskRunner, card
-// state / `cards --json`, and `ask --json`.
+// state / `cards --json` (`usage`), and `ask --json` (`usage_total`).
 export function summarizeUsage(entries = []) {
   const list = Array.isArray(entries) ? entries : [entries];
   let input_tokens = 0;
@@ -666,7 +666,8 @@ export class EngineTaskRunner {
   }
 
   // Accumulated token usage across every turn this runner has finished (including background turns),
-  // with cache_hit_ratio, in the shape written to card state, `cards --json` and `ask --json`.
+  // with cache_hit_ratio, in the shape written to card state / `cards --json` (`usage`) and
+  // `ask --json` (`usage_total`).
   getUsageSummary() {
     return summarizeUsage(this.usage);
   }

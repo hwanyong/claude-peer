@@ -506,7 +506,7 @@ async function runAsk(positionals, flags) {
   else await engine.close();
   if (flags.json) {
     process.stdout.write(
-      `${JSON.stringify({ ...res, usage: engine.getUsageSummary(), finish_reason: finish, background }, null, 2)}\n`,
+      `${JSON.stringify({ ...res, finish_reason: finish, background, usage_total: engine.getUsageSummary() }, null, 2)}\n`,
     );
   }
   return ASK_EXIT_CODES[finish];
