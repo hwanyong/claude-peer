@@ -34,7 +34,7 @@
 | P0 | 완료 | k71(`535bd75` · `3a0706d` · `6b04821`, 3절 측정 · E2 9개 범위), k72(`d2bf34a` · `6c8d135` · `02f2de2`, T0 시제품 · 7.10절) |
 | P1 | 완료 | k75(`a1d5acb`, SDK 0.3.349 고정 · E2), k76(`79d5d64` · `0675c17`, E1), k77(`59c4904`, E3 · H2) |
 | P2 | 완료 | k78(`e6b6efe`, H1), k79(`4983d78` · `42701f7`, H3 · k87 검토 결함 수정), k80(`07c5365` · `d776a3b`, H4), k85(`ea385cf`, k84 검토 결함 수정) |
-| P3 | 진행 중 | P3a 완료: k81(`386f8d0` · `d23bf96` · `67f3deb` · `9403ddf` · `8142908`, 새 TUI 대화 화면 · k86 결함 수정 · `session.context`, 사용자 터미널 확인 대기) · P3b 진행 중: k82(k81 뒤) |
+| P3 | 진행 중 | P3a 합침: k81(`386f8d0` · `d23bf96` · `67f3deb` · `9403ddf` · `8142908`, 새 TUI 대화 화면 · k86 결함 수정 · `session.context`, 사용자 터미널 확인 대기) · P3b 진행 중: k82(k81 뒤) |
 | P4 | 예정 | 카드 없음 |
 | P5 | 예정 | 카드 없음 |
 
@@ -251,7 +251,7 @@ Agent SDK 의 입력 `priority` 를 2026-12-16 에 실측했다(SDK 0.3.341, hai
 
 ### 7.6 승인 대화(E3)
 
-묻기 모드에서 `canUseTool` 요청(`permission.request`)이 오면 네 선택지 목록을 띄우고 `session.permission` 으로 답한다: 이번만 허용(`allow_once`) · 이 세션에서 같은 요청 허용(`allow_session`: `canUseTool` 의 `suggestions` 를 `updatedPermissions` 로 돌려주지 않고 E3 과 같이 스레드마다 `(도구 이름, 대상)` 정확 일치 목록으로 판정한다, k77 `59c4904`) · 거부(`deny`) · 거부하고 지시 입력(`deny_with_instruction`). 항목마다 숫자 단축키를 둔다(Codex `approval_overlay.rs`). 승인 대화 중 한국어 입력도 같은 편집기를 쓴다(Claude Code 2.1.339 가 고친 문제). 대화가 뜬 직후 편집기에 치던 입력이 그대로 승인으로 눌리는 것을 막기 위해, 대화가 뜬 뒤 잠깐(400 ms) 키(숫자 · Enter · `↑`/`↓`)를 받지 않고 처음에는 아무 항목도 고르지 않은 상태로 시작한다(첫 `↑`/`↓` 는 `deny` 를 고르고, Enter 는 방향키로 고른 뒤에만 답하며, 비-Kitty 터미널에서 `Ctrl+J`(`\n`)가 Enter 로 판정되지 않도록 확정은 CR 만 받는다, k81 c6 2절 · c11 · k86 c4 결함 2 · 3, `9403ddf`).
+묻기 모드에서 `canUseTool` 요청(`permission.request`)이 오면 네 선택지 목록을 띄우고 `session.permission` 으로 답한다: 이번만 허용(`allow_once`) · 이 세션에서 같은 요청 허용(`allow_session`: `canUseTool` 의 `suggestions` 를 `updatedPermissions` 로 돌려주지 않고 E3 과 같이 스레드마다 `(도구 이름, 대상)` 정확 일치 목록으로 판정한다, k77 `59c4904`) · 거부(`deny`) · 거부하고 지시 입력(`deny_with_instruction`). 항목마다 숫자 단축키를 둔다(Codex `approval_overlay.rs`). 승인 대화 중 한국어 입력도 같은 편집기를 쓴다(Claude Code 2.1.339 가 고친 문제). 대화가 뜬 직후 편집기에 치던 입력이 그대로 승인으로 눌리는 것을 막기 위해, 대화가 뜬 뒤 잠깐(400 ms) 키(숫자 · Enter · `↑`/`↓`)를 받지 않고 처음에는 아무 항목도 고르지 않은 상태로 시작한다(첫 `↑`/`↓` 는 `deny` 를 고르고, Enter 는 방향키로 고른 뒤에만 답하며, 확정은 CR · Kitty Enter(CSI 13 u) · 숫자 패드 Enter(SS3 M)만 받고 LF(`Ctrl+J`)는 받지 않는다, k81 c6 2절 · c11 1절 · k86 c4 결함 2 · 3, `9403ddf`).
 
 ### 7.7 상태 줄
 
