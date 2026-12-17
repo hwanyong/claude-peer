@@ -22,7 +22,7 @@ claude-peer is an **AI coding agent runtime** built on the Claude Agent SDK (`@a
 | | |
 |---|---|
 | **Runtime** | Node.js >= 22.13.0 (ESM) |
-| **Dependencies** | `@anthropic-ai/claude-agent-sdk` 0.3.341 (runs Claude Code 2.1.341), `zod` 4.6.7 |
+| **Dependencies** | `@anthropic-ai/claude-agent-sdk` 0.3.349 (runs Claude Code 2.1.349), `zod` 4.6.7 |
 | **API** | Anthropic Messages API, through Claude Code; `/v1/models` for the model list |
 | **Models** | All 14 Claude models: fable, opus, sonnet, haiku + full `/v1/models` list |
 | **Effort levels** | `low` \| `medium` \| `high` \| `xhigh` \| `max` |
@@ -90,10 +90,10 @@ claude-peer doctor         # config, API key, broker
 
 | Package | Version | Why |
 |---|---|---|
-| `@anthropic-ai/claude-agent-sdk` | 0.3.341 | The engine: `query()` runs each task in Claude Code 2.1.341. npm installs the Claude Code executable for the platform as an optional dependency (`@anthropic-ai/claude-agent-sdk-<platform>-<arch>`) |
+| `@anthropic-ai/claude-agent-sdk` | 0.3.349 | The engine: `query()` runs each task in Claude Code 2.1.349. npm installs the Claude Code executable for the platform as an optional dependency (`@anthropic-ai/claude-agent-sdk-<platform>-<arch>`) |
 | `zod` | 4.6.7 | The input schema of the `peer_send` tool (`createSdkMcpServer`) |
 
-Measured on macOS arm64 (2026-12-16): `npm install` of the `npm pack` file added 106 packages, and `du -sh node_modules` printed 375M. Of that, `@anthropic-ai/claude-agent-sdk-darwin-arm64` (the Claude Code executable) is 306M, `@anthropic-ai/sdk` 32M, `zod` 8.1M, `@modelcontextprotocol` 6.1M and `@anthropic-ai/claude-agent-sdk` 5.0M. The claude-peer package itself is 16 files, 96.4 kB packed and 313.5 kB unpacked (`npm pack --dry-run`).
+Measured on macOS arm64 (2026-12-16): `npm install` of the `npm pack` file added 106 packages, and `du -sh node_modules` printed 384M. Of that, `@anthropic-ai/claude-agent-sdk-darwin-arm64` (the Claude Code executable) is 315M, `@anthropic-ai/sdk` 32M, `zod` 8.1M, `@modelcontextprotocol` 6.1M and `@anthropic-ai/claude-agent-sdk` 5.2M. The claude-peer package itself is 16 files, 97.3 kB packed and 315.7 kB unpacked (`npm pack --dry-run`).
 
 claude-peer runs the executable of the platform package. To run another one, set its path:
 
@@ -102,6 +102,8 @@ claude-peer runs the executable of the platform package. To run another one, set
 | Claude Code executable | `CLAUDE_PEER_CLAUDE_EXECUTABLE` | `claudeExecutable` | the platform package's `claude` |
 
 `claude-peer doctor` runs the executable with `--version` and prints `Claude Code:  OK <version> (<path>, from <source>)`. When the file is missing or does not run, it prints `Claude Code:  FAILED (<reason>)` and exits with code 1.
+
+An executable set here must be Claude Code 2.1.327 or newer. claude-peer sends the query's settings to Claude Code over stdin (SDK option `settingsDelivery: 'initialize'`, `src/engine.mjs` `ENGINE_SETTINGS_DELIVERY`), and an older Claude Code exits at startup with an unknown-option error (SDK 0.3.349 `sdk.d.ts`). Claude Code 2.1.341 runs with it.
 
 ### API key isolation
 
@@ -112,6 +114,8 @@ CLI flag → CLAUDE_PEER_API_KEY → ~/.config/claude-peer/.env → ~/.config/cl
 ```
 
 claude-peer builds the environment of the engine's `claude` child itself (`src/engine.mjs` `buildEngineEnv`): the environment claude-peer runs in without `CLAUDE_PEER_*`, `ANTHROPIC_*` and the variables of the parent Claude Code session, plus `ANTHROPIC_API_KEY` set to the key found above, `CLAUDE_CONFIG_DIR` set to the engine's config folder (see "Convention context"), and `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1`, with which Claude Code removes the key from the environment of its `Bash` commands. The key is the only credential the engine gets.
+
+The same environment sets nine variables so that a `Bash` command does not wait on a prompt, a pager or an editor: `GIT_TERMINAL_PROMPT=0`, `GH_PROMPT_DISABLED=1`, `GCM_INTERACTIVE=never`, `PAGER=cat`, `GIT_PAGER=cat`, `GH_PAGER=cat`, `EDITOR=false`, `VISUAL=false` and `DEBIAN_FRONTEND=noninteractive`. They replace the user's values of the same names. A `git push` to a remote that asks for credentials then fails at once with `fatal: could not read Username for '<url>': terminal prompts disabled`.
 
 ### Variables of the parent Claude Code session
 
@@ -250,7 +254,7 @@ A refused call comes back to the model as a tool error, for example `"<path>" is
 `claude-peer doctor` prints what a query in the current folder gets (`--json`: `claude_code`, `engine_config`, `context`):
 
 ```text
-Claude Code:  OK 2.1.341 (<path>/claude, from @anthropic-ai/claude-agent-sdk-darwin-arm64)
+Claude Code:  OK 2.1.349 (<path>/claude, from @anthropic-ai/claude-agent-sdk-darwin-arm64)
 Config dir:   /Users/me/.claude-peer/claude-config
   link:       CLAUDE.md -> /Users/me/.claude/CLAUDE.md
   link:       rules -> /Users/me/.claude/rules
@@ -351,7 +355,7 @@ These are separate from `CLAUDE_PEER_MAX_BUDGET_USD` / `CLAUDE_PEER_MAX_TURNS` (
 ## FAQ
 
 **Does claude-peer require any npm dependencies?**
-Yes, two: `@anthropic-ai/claude-agent-sdk` 0.3.341, which installs the Claude Code executable for the platform, and `zod` 4.6.7. See "Dependencies and install size".
+Yes, two: `@anthropic-ai/claude-agent-sdk` 0.3.349, which installs the Claude Code executable for the platform, and `zod` 4.6.7. See "Dependencies and install size".
 
 **Which Claude models does claude-peer support?**
 All models exposed by the Anthropic `/v1/models` endpoint (14 as of 2026), including the aliases `fable`, `opus`, `sonnet` and `haiku`. Any other value is passed on as a model ID; a bare word with no hyphen or digit is rejected as an unknown model.
@@ -443,10 +447,10 @@ claude-peer attach coder
 
 | 패키지 | 버전 | 쓰는 곳 |
 |---|---|---|
-| `@anthropic-ai/claude-agent-sdk` | 0.3.341 | 엔진. `query()` 가 태스크마다 Claude Code 2.1.341 을 실행한다. npm 은 플랫폼의 Claude Code 실행 파일을 optional dependency(`@anthropic-ai/claude-agent-sdk-<platform>-<arch>`)로 설치한다 |
+| `@anthropic-ai/claude-agent-sdk` | 0.3.349 | 엔진. `query()` 가 태스크마다 Claude Code 2.1.349 를 실행한다. npm 은 플랫폼의 Claude Code 실행 파일을 optional dependency(`@anthropic-ai/claude-agent-sdk-<platform>-<arch>`)로 설치한다 |
 | `zod` | 4.6.7 | `peer_send` 도구의 입력 스키마(`createSdkMcpServer`) |
 
-macOS arm64 실측(2026-12-16): `npm pack` 파일을 `npm install` 하면 패키지 106개가 추가되고 `du -sh node_modules` 는 375M 이다. 그중 `@anthropic-ai/claude-agent-sdk-darwin-arm64`(Claude Code 실행 파일) 306M, `@anthropic-ai/sdk` 32M, `zod` 8.1M, `@modelcontextprotocol` 6.1M, `@anthropic-ai/claude-agent-sdk` 5.0M 이다. claude-peer 패키지 자체는 파일 16개, 압축 96.4 kB, 풀면 313.5 kB 다(`npm pack --dry-run`).
+macOS arm64 실측(2026-12-16): `npm pack` 파일을 `npm install` 하면 패키지 106개가 추가되고 `du -sh node_modules` 는 384M 이다. 그중 `@anthropic-ai/claude-agent-sdk-darwin-arm64`(Claude Code 실행 파일) 315M, `@anthropic-ai/sdk` 32M, `zod` 8.1M, `@modelcontextprotocol` 6.1M, `@anthropic-ai/claude-agent-sdk` 5.2M 이다. claude-peer 패키지 자체는 파일 16개, 압축 97.3 kB, 풀면 315.7 kB 다(`npm pack --dry-run`).
 
 claude-peer 는 플랫폼 패키지의 실행 파일을 실행한다. 다른 실행 파일을 쓰려면 경로를 준다.
 
@@ -456,11 +460,15 @@ claude-peer 는 플랫폼 패키지의 실행 파일을 실행한다. 다른 실
 
 `claude-peer doctor` 는 그 실행 파일을 `--version` 으로 실행해 `Claude Code:  OK <버전> (<경로>, from <출처>)` 를 출력한다. 파일이 없거나 실행되지 않으면 `Claude Code:  FAILED (<이유>)` 를 출력하고 종료 코드 1 로 끝난다.
 
+여기 적는 실행 파일은 Claude Code 2.1.327 이상이어야 한다. claude-peer 는 query 의 설정을 stdin 으로 Claude Code 에 보내고(SDK 옵션 `settingsDelivery: 'initialize'`, `src/engine.mjs` `ENGINE_SETTINGS_DELIVERY`), 그보다 오래된 Claude Code 는 알 수 없는 옵션 오류로 시작하자마자 끝난다(SDK 0.3.349 `sdk.d.ts`). Claude Code 2.1.341 은 이 방식으로 실행된다.
+
 ### API 키 격리
 
 `CLI 옵션 → 환경변수 CLAUDE_PEER_API_KEY → ~/.config/claude-peer/.env → ~/.config/claude-peer/config.json → ANTHROPIC_API_KEY(fallback)` 순으로 격리 로드. 설정 파일은 `0600` 권한으로 저장된다.
 
 엔진의 `claude` 자식 프로세스 환경은 claude-peer 가 만든다(`src/engine.mjs` `buildEngineEnv`). claude-peer 가 실행된 환경에서 `CLAUDE_PEER_*` · `ANTHROPIC_*` · 부모 Claude Code 세션의 변수를 빼고, `ANTHROPIC_API_KEY` 에 위 순서로 찾은 키, `CLAUDE_CONFIG_DIR` 에 엔진의 설정 폴더(「규약 문맥」 절), `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` 을 넣는다. 이 값이 있으면 Claude Code 는 `Bash` 명령의 환경에서 키를 지운다. 엔진이 받는 자격 증명은 이 키 하나다.
+
+같은 환경에 `Bash` 명령이 프롬프트 · pager · 편집기를 기다리지 않게 하는 변수 9개를 넣는다: `GIT_TERMINAL_PROMPT=0` · `GH_PROMPT_DISABLED=1` · `GCM_INTERACTIVE=never` · `PAGER=cat` · `GIT_PAGER=cat` · `GH_PAGER=cat` · `EDITOR=false` · `VISUAL=false` · `DEBIAN_FRONTEND=noninteractive`. 사용자 환경의 같은 이름 값은 이 값으로 바뀐다. 자격 증명을 묻는 원격으로 `git push` 하면 `fatal: could not read Username for '<url>': terminal prompts disabled` 로 바로 실패한다.
 
 ### 부모 Claude Code 세션의 변수
 
@@ -597,7 +605,7 @@ contract 작업은 이 두 줄 뒤에 `[peer-bridge task …]` 줄이 그대로 
 `claude-peer doctor` 는 지금 폴더의 query 가 받는 값을 출력한다(`--json` 은 `claude_code` · `engine_config` · `context`).
 
 ```text
-Claude Code:  OK 2.1.341 (<path>/claude, from @anthropic-ai/claude-agent-sdk-darwin-arm64)
+Claude Code:  OK 2.1.349 (<path>/claude, from @anthropic-ai/claude-agent-sdk-darwin-arm64)
 Config dir:   /Users/me/.claude-peer/claude-config
   link:       CLAUDE.md -> /Users/me/.claude/CLAUDE.md
   link:       rules -> /Users/me/.claude/rules

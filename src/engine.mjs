@@ -320,10 +320,19 @@ function agentsMdHooks({ cwd, homeDir, contextUsage, onJudgement }) {
 // to stderr on every query (docs/03-agent-sdk-migration.md 2.5).
 export const ENGINE_PERMISSION_MODE = 'default';
 
+// How the inline `settings` (engineSettings) reach Claude Code (SDK option settingsDelivery, 0.3.345 and
+// later). 'initialize' sends them over stdin; 'argv' puts them on Claude Code's command line, where other
+// users of the machine can read them. Unset, SDK 0.3.349 takes 'argv' and, when pathToClaudeCodeExecutable
+// is given, writes one DeprecationWarning per process; a later SDK defaults to 'initialize'. Both values
+// gave the same convention context, the same five context boundaries and the same AGENTS.md judgement
+// (docs/03-agent-sdk-migration.md 2.13). 'initialize' needs Claude Code 2.1.327 or newer: a configured
+// older executable (claudeExecutable) exits at startup with an unknown-option error.
+const ENGINE_SETTINGS_DELIVERY = 'initialize';
+
 // The Claude Code executable a query runs. With `configured` (CLAUDE_PEER_CLAUDE_EXECUTABLE or
 // config.json claudeExecutable, src/config.mjs) that path is passed as pathToClaudeCodeExecutable.
 // Without it the SDK takes the binary of its platform package, looked up from the SDK the way SDK
-// 0.3.341 looks it up (sdk.mjs: @anthropic-ai/claude-agent-sdk-<platform>-<arch>/claude, on Linux the
+// 0.3.349 looks it up (the same as 0.3.341) (sdk.mjs: @anthropic-ai/claude-agent-sdk-<platform>-<arch>/claude, on Linux the
 // -musl package first when Node runs without glibc). Returns { path, source }, path null when the
 // platform package is not installed.
 const SDK_PACKAGE = '@anthropic-ai/claude-agent-sdk';
@@ -418,16 +427,39 @@ export function prepareEngineConfigDir({ dir = defaultEngineConfigDir(), claudeH
   return { dir, linked, skipped, kept };
 }
 
-// The whole environment of the SDK's `claude` child (the SDK's `env` replaces it). Starts from base
-// without the parent Claude Code session's variables, claude-peer's own settings and Anthropic
-// credentials, then sets the API key, the config folder, and CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 so
-// the child's Bash commands do not see the key (2.2, env scrub). extra is added last.
+// Variables that keep the commands of the engine's Bash tool from waiting on a prompt, a pager or an
+// editor (docs/04-improvement-plan.md 6, E2). Those commands have no terminal and an stdin at EOF, so a
+// terminal prompt fails at once already; with these git says "terminal prompts disabled" instead of
+// "could not read Username", and Git Credential Manager and gh do not open a prompt of their own.
+// GIT_ASKPASS, SSH_ASKPASS and GIT_EDITOR are not set: CLAUDE_CODE_SUBPROCESS_ENV_SCRUB removes the
+// first two from the Bash child whatever their value, and Claude Code sets GIT_EDITOR=true itself.
+const ENGINE_NONINTERACTIVE_ENV = Object.freeze({
+  GIT_TERMINAL_PROMPT: '0',
+  GH_PROMPT_DISABLED: '1',
+  GCM_INTERACTIVE: 'never',
+  PAGER: 'cat',
+  GIT_PAGER: 'cat',
+  GH_PAGER: 'cat',
+  EDITOR: 'false',
+  VISUAL: 'false',
+  DEBIAN_FRONTEND: 'noninteractive',
+});
+
+// The whole environment of the SDK's `claude` child (the SDK's `env` replaces it). Later layers win:
+//   1. base without the parent Claude Code session's variables, claude-peer's own settings and
+//      Anthropic credentials. The user's shell and a card's --env-json come in here.
+//   2. ENGINE_NONINTERACTIVE_ENV, over base: a user's EDITOR=vim or PAGER=less would make a Bash command
+//      wait or fail in another way, so the user's value of these nine names is not used.
+//   3. extra, the caller's own values (EngineTaskRunner: base URL, output tokens, network limits).
+//   4. the API key, the config folder, and CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 so the child's Bash
+//      commands do not see the key (2.2, env scrub).
 export function buildEngineEnv({ apiKey, configDir, base = process.env, extra = {} } = {}) {
   if (!apiKey) throw new Error('buildEngineEnv requires "apiKey"');
   if (!configDir) throw new Error('buildEngineEnv requires "configDir"');
   const env = dropParentSessionEnv(buildSanitizedCommandEnv(base));
   return {
     ...env,
+    ...ENGINE_NONINTERACTIVE_ENV,
     ...extra,
     ANTHROPIC_API_KEY: apiKey,
     CLAUDE_CONFIG_DIR: configDir,
@@ -572,6 +604,7 @@ export async function runEngineQuery({
     includeHookEvents: true,
     strictMcpConfig: true,
     settings: engineSettings({ context, memoryDir, trusted }),
+    settingsDelivery: ENGINE_SETTINGS_DELIVERY,
     ...sessionOptions(session),
   };
   if (mcpServers) options.mcpServers = mcpServers;
@@ -655,6 +688,7 @@ export async function inspectAgentsMd({ cwd, env, homeDir = os.homedir(), contex
     strictMcpConfig: true,
     persistSession: false,
     settings: engineSettings({ context, memoryDir, trusted: true }),
+    settingsDelivery: ENGINE_SETTINGS_DELIVERY,
   };
   if (pathToClaudeCodeExecutable) options.pathToClaudeCodeExecutable = pathToClaudeCodeExecutable;
   const q = query({ prompt: input(), options });

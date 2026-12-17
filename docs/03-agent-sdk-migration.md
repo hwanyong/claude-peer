@@ -509,6 +509,103 @@ node docs/05-agents-md-probe.mjs <SDK 폴더> import
 
 `npm test`: 59개 통과, 종료 코드 0. 비용: 실제 API $0.010854(`ask` 여섯 번).
 
+### 2.13 SDK 0.3.349(카드 k75)
+
+2026-12-16 에 카드 k75 에서 쟀다. 조건:
+- SDK 0.3.341(실행 파일 2.1.341)과 0.3.349(실행 파일 2.1.349)를 job tmp 에 따로 설치했다(`npm ci`, 0.3.349 는 그 위에 `npm install --save-exact`). worktree 의 `node_modules` 는 0.3.349 설치를 가리키는 링크로 두었다.
+- 모델 요청은 127.0.0.1 의 모의 Messages API 로 보냈고 키는 지어낸 문자열이다. claude-peer 는 `env -i` 와 임시 `HOME`(`$TMPDIR` 아래, `/Users` 밖)으로 띄웠다. 격리 `PBRIDGE_HOME` · `PEER_BRIDGE_HOME` 을 주고 `pbridged` 는 띄우지 않았다.
+- 확인 스크립트는 저장소 밖 job tmp 의 `mock.mjs`(Bash 가 있는 첫 요청에 정해 둔 명령의 `tool_use` 를 내고, `tool_result` 가 오면 그 내용을 text 로 답한다. 첫 요청 때 `ps -axww -o args` 로 자식 `claude` 의 명령줄을 적는다) · `run.sh`(`ask` · `doctor`) · `card.sh`(`card` 를 띄우고 끝날 때까지 `cards --all --json` 을 본다) · `auth401.mjs`(모든 요청에 401 과 `WWW-Authenticate: Basic` 을 답하는 git 원격) · `real.sh`(실제 API) 다.
+
+#### 바꾼 것
+
+| 파일 | 바꾼 것 |
+|---|---|
+| `package.json` · `package-lock.json` | `@anthropic-ai/claude-agent-sdk` 0.3.341 → 0.3.349(정확한 판). `zod` 4.6.7 은 그대로 두었다. 두 판의 `peerDependencies` 가 `zod ^4.0.0` · `@anthropic-ai/sdk >=0.93.0` · `@modelcontextprotocol/sdk ^1.29.0` 으로 같다(`npm view`) |
+| `src/engine.mjs` `ENGINE_SETTINGS_DELIVERY` | `'initialize'`. `runEngineQuery` 와 `inspectAgentsMd` 의 query 옵션 `settingsDelivery` 에 준다 |
+| `src/engine.mjs` `ENGINE_NONINTERACTIVE_ENV` | E2 의 변수 9개(`docs/04-improvement-plan.md` 6절). `buildEngineEnv` 가 넣는다 |
+| `src/engine.mjs` `resolveClaudeExecutable` 주석 | 실행 파일을 찾는 순서가 0.3.349 `sdk.mjs` 에서도 0.3.341 과 같다(플랫폼 패키지, Linux 는 libc 에 따라 `-musl` 먼저) |
+| `docs/04-steer-probe.mjs` | result 줄에 `cost=`(`total_cost_usd`)를 더했다. 이 probe 는 실제 API 를 쓰는데 비용을 내지 않았다 |
+| `README.md` | SDK · 실행 파일 판, 설치 크기, 실행 파일 설정의 2.1.327 조건, 비대화형 변수 9개 |
+
+#### `settingsDelivery`
+
+0.3.349 `sdk.d.ts` 의 정의:
+- `'argv'`: 기본값이고, 비워 두는 것은 deprecated 다. 인라인 `settings` 가 `--settings` 한 개로 명령줄에 실린다. 어느 판의 Claude Code 에서도 동작하지만 같은 기계의 다른 사용자가 읽을 수 있다.
+- `'initialize'`: stdin 으로 보낸다. Claude Code 2.1.327 이상이 필요하고 그보다 오래된 판은 알 수 없는 옵션 오류로 시작하자마자 끝난다. 첫 프롬프트와 `Query` 의 다른 요청은 Claude Code 가 설정을 확인할 때까지 기다린다.
+- `pathToClaudeCodeExecutable` 이나 `spawnClaudeCodeProcess` 를 주고 인라인 `settings` · `sandbox` 를 주면서 이 값을 비우면 프로세스마다 `DeprecationWarning` 이 1건 나간다. 뒤 판의 기본값은 `'initialize'` 다.
+
+claude-peer 는 `claudeExecutable`(`CLAUDE_PEER_CLAUDE_EXECUTABLE`)을 설정했을 때만 `pathToClaudeCodeExecutable` 을 주므로 경고도 그때만 났다. 아래 측정은 모두 그 값을 0.3.349 의 플랫폼 패키지 `claude` 로 주었다.
+
+| 측정 | `'initialize'` | `'argv'` | 비움 |
+|---|---|---|---|
+| `run.sh - ask "hi" --model haiku --context` 의 stderr | `DeprecationWarning` 0건 | 0건 | 1건: `[CLAUDE_SDK_SETTINGS_ARGV_DEPRECATED] DeprecationWarning: This app starts its own Claude Code …` 와 `(Use \`node --trace-deprecation ...\` …)` |
+| `card.sh - --idle-timeout 2` 의 card 로그 | 0건, `state=done exitReason=finished` | 0건 | 1건(위와 같은 두 줄) |
+| 자식 `claude` 의 명령줄(`mock.mjs` 의 `ps`) | `--settings` 없음 | `--settings {"autoCompactWindow":300000,"includeGitInstructions":false}` | `'argv'` 와 같음 |
+| `node --test test/context.test.mjs`(규약 문맥 경계 다섯 가지 사례 포함 7개) | 7개 통과(`npm test` 안에서) | 7개 통과 | - |
+| `node docs/05-agents-md-probe.mjs <0.3.349> agents-only` · `import` | 둘 다 `verdict: once-by-claude-code` | 둘 다 같음 | 둘 다 같음 |
+| `claudeExecutable` 을 0.3.341 의 2.1.341 실행 파일로 | `ask` 답 `OK`, 종료 코드 0 | - | - |
+
+`'initialize'` 를 골랐다. 이유 세 가지:
+- 규약 문맥 경계 다섯 가지와 `AGENTS.md` 판정이 두 값에서 같았다.
+- `'argv'` 는 설정을 자식 프로세스의 명령줄에 싣는다. 신뢰한 폴더의 설정에는 사용자의 프로젝트 메모리 경로(`autoMemoryDirectory`)가 들어가고, 명령줄은 `ps` 로 같은 기계의 다른 사용자가 읽는다.
+- SDK 의 뒤 판 기본값이 `'initialize'` 라서, 그 판으로 올릴 때 동작이 바뀌지 않는다.
+
+대가: `claudeExecutable` 에 2.1.327 보다 오래된 Claude Code 를 주면 query 가 시작하지 못한다. 그런 판을 설치하지 않아 이 오류는 재지 않았다(`sdk.d.ts` 의 설명). README 의 실행 파일 설정 절에 조건을 적었다.
+
+#### E2 비대화형 env
+
+`buildEngineEnv` 의 값은 아래 순서로 쌓이고 뒤의 것이 이긴다.
+
+| 순서 | 값 | 어디서 오는가 |
+|---|---|---|
+| 1 | `base` 에서 부모 Claude Code 세션 변수 · `CLAUDE_PEER_*` · `ANTHROPIC_API_KEY` · `ANTHROPIC_AUTH_TOKEN` 을 뺀 것 | claude-peer 가 실행된 환경. card 의 `--env-json` 도 worker 의 `process.env` 로 여기에 들어온다 |
+| 2 | `ENGINE_NONINTERACTIVE_ENV` 9개 | `src/engine.mjs` |
+| 3 | `extra` | `EngineTaskRunner._env`: `ANTHROPIC_BASE_URL` · `CLAUDE_CODE_MAX_OUTPUT_TOKENS` · `CLAUDE_STREAM_IDLE_TIMEOUT_MS` · `API_TIMEOUT_MS` · `CLAUDE_CODE_MAX_RETRIES` |
+| 4 | `ANTHROPIC_API_KEY` · `CLAUDE_CONFIG_DIR` · `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` | `buildEngineEnv` 의 인자 |
+
+9개를 사용자 env 위에 둔 이유: 사용자 셸의 `EDITOR=vim` · `PAGER=less` 가 남으면 Bash 명령이 편집기 · pager 를 띄우려다 다른 방식으로 실패하므로 E2 의 목적이 사라진다. `extra` 를 9개 위에 둔 이유: `extra` 는 claude-peer 코드가 query 마다 정하는 값이고, 호출자가 같은 이름을 주면 그 호출자의 뜻이다. 지금 `extra` 에는 9개와 겹치는 이름이 없다. `buildEngineEnv({ base: { PAGER: 'less', EDITOR: 'vim' }, extra: { GIT_PAGER: 'more' } })` 의 출력은 `PAGER=cat` · `EDITOR=false` · `GIT_PAGER=more` 였다.
+
+#### probe
+
+| probe | 입력 | 결과 |
+|---|---|---|
+| `node docs/04-steer-probe.mjs <0.3.349> next` · `later` · `now` | 실제 API, haiku. 값마다 2번 | `next`: `verdict: steer` 2번. `later`: `verdict: queue` 2번. `now`: `verdict: replace` 2번. 둘째 실행의 비용 $0.000631 · $0.000621 · $0.000703 |
+| `node docs/05-agents-md-probe.mjs <0.3.349> agents-only` | 모의 API | `claude-code-only: marks=1 memoryFiles=[".claude/CLAUDE.md","work/repo/AGENTS.md"]`, `verdict: once-by-claude-code` |
+| `node docs/05-agents-md-probe.mjs <0.3.349> import` | 모의 API | `memoryFiles` 에 `work/repo/CLAUDE.md` 가 더해짐, `verdict: once-by-claude-code` |
+
+steer-probe 의 첫 실행은 `cost=` 를 더하기 전이라 비용이 남지 않았다. agents-md-probe 는 `settingsDelivery` 를 넣기 전 · `'initialize'` · `'argv'` 세 판에서 같은 결과였다. 기대값(2.11절 확인 5, `docs/04-improvement-plan.md` 3절)과 모두 같다.
+
+#### 확인
+
+| # | 명령 | 정상 판 | 깬 판 |
+|---|---|---|---|
+| 1 | `run.sh - doctor` | `Claude Code:  OK 2.1.349 (<job tmp>/i349/node_modules/@anthropic-ai/claude-agent-sdk-darwin-arm64/claude, from @anthropic-ai/claude-agent-sdk-darwin-arm64)` | - |
+| 2 | `run.sh - ask "hi" --model haiku --context`, `card.sh - --idle-timeout 2`(둘 다 `CLAUDE_PEER_CLAUDE_EXECUTABLE` 지정) | stderr · card 로그에 `DeprecationWarning` 0건 | `ENGINE_SETTINGS_DELIVERY` 를 `undefined` 로: 두 곳 모두 1건 |
+| 3 | steer-probe 세 값, agents-md-probe 두 경우 | 위 「probe」 표 | - |
+| 4 | `run.sh envcmd.txt ask "check env" --model haiku`. Bash 명령은 9개 이름마다 `printenv` 가 성공하면 `이름=값` 을 출력 | 9줄: `GIT_TERMINAL_PROMPT=0` · `GH_PROMPT_DISABLED=1` · `GCM_INTERACTIVE=never` · `PAGER=cat` · `GIT_PAGER=cat` · `GH_PAGER=cat` · `EDITOR=false` · `VISUAL=false` · `DEBIAN_FRONTEND=noninteractive` | 넣는 코드가 없는 판: 0줄(`END` 만) |
+| 5 | `run.sh pushcmd.txt ask "push" --model haiku`. Bash 명령은 새 저장소에서 빈 커밋 뒤 `git push http://127.0.0.1:<port>/repo.git HEAD:main`, 원격은 `auth401.mjs` | `fatal: could not read Username for 'http://127.0.0.1:46742': terminal prompts disabled`, `rc=128 ms=45`. 원격은 `GET /repo.git/info/refs?service=git-receive-pack` 1건을 받았다 | `...ENGINE_NONINTERACTIVE_ENV` 줄을 뺀 판: `fatal: could not read Username for 'http://127.0.0.1:41419': Device not configured`, `rc=128 ms=39` |
+| 6 | `npm test` 의 `context.mjs — trust and external imports` 사례 | 경계 다섯 가지 사례 모두 통과(0.3.349, `'initialize'` · `'argv'` 둘 다) | - |
+| 7 | `real.sh`(실제 API, haiku, `--max-turns 1`, 실행 파일 지정) | `PELICAN-7501`, `turns=1 stop=end_turn cost=$0.000910`, 종료 코드 0, `DeprecationWarning` 0건 | - |
+
+`npm test`: 59개 통과, 종료 코드 0.
+
+비용: 실제 API 는 `ask` 한 번 $0.000910 과 steer-probe 여섯 번이다. steer-probe 의 둘째 세 번이 $0.001955 이고 첫 세 번은 재지 못했다. 같은 크기로 보면 합계는 약 $0.0049 다(어림).
+
+#### 설치 크기(macOS arm64)
+
+| 측정 | 0.3.341 | 0.3.349 |
+|---|---|---|
+| `npm ci` 설치의 패키지 수(`npm ls --all --parseable`) | 105 | 105 |
+| 같은 설치의 `du -sh node_modules` | 366M | 382M |
+| 실행 파일 `claude` 파일 크기 | 313,691,088 B | 329,482,240 B |
+| `npm pack` 파일을 `npm install` 한 `du -sh node_modules` | 375M(0.3.1 README 의 값) | 384M, 실행 파일 패키지 315M, 패키지 106개 |
+| `npm pack --dry-run` | 16개, 96.4 kB, 풀면 313.5 kB | 16개, 97.3 kB, 풀면 315.7 kB |
+
+#### 남은 것
+
+- README 의 「신뢰하지 않은 폴더에서 Claude Code 2.1.341 은 `git ls-files` · `git remote` 만 실행한다」는 2.1.341 의 측정이다. 2.1.349 에서는 `context.test.mjs` 의 첫 사례(요청에 git status 없음, 표식 파일 0개)만 확인했고, 어느 git 명령을 실행했는지는 다시 재지 않았다.
+- 2.1.327 보다 오래된 실행 파일과 `'initialize'` 의 조합은 재지 않았다.
+
 ## 3. 대응표
 
 | 기능 | 0.2.2 | 0.3.0 |

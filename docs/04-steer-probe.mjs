@@ -87,7 +87,7 @@ for await (const m of q) {
   if (m.type != 'result') continue
   const text = String(m.result ?? '')
   results.push({ text, steered: text.includes('STEERED') })
-  log(`result #${results.length} subtype=${m.subtype} turns=${m.num_turns} steered=${text.includes('STEERED')} text=${text.slice(0, 80).replace(/\n/g, ' ')}`)
+  log(`result #${results.length} subtype=${m.subtype} turns=${m.num_turns} cost=${m.total_cost_usd} steered=${text.includes('STEERED')} text=${text.slice(0, 80).replace(/\n/g, ' ')}`)
   clearTimeout(idleTimer)
   idleTimer = setTimeout(() => {
     log('result 뒤 25초 동안 메시지가 없어 입력을 닫는다')
