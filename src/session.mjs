@@ -278,7 +278,8 @@ export class SessionHost {
       // while the thread has no open query.
       case 'session.context': {
         const { threadId = 'tui' } = params;
-        return { context: await this.engine.contextUsage(threadId) };
+        // an engine without contextUsage (src/engine-runner.mjs has it) answers null, as with no query
+        return { context: (await this.engine.contextUsage?.(threadId)) ?? null };
       }
       case 'session.configure': {
         if (!this.configurable) {

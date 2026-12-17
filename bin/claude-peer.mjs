@@ -824,7 +824,8 @@ async function runServe(flags) {
 
 async function runTui(flags) {
   const cfg = loadConfig(buildConfigOverrides(flags));
-  // Empty API key is allowed: the TUI opens the Settings modal so the user can enter one.
+  // Empty API key is allowed: `tui --classic` opens the Settings modal so the user can enter one, and the
+  // conversation screen (src/chat-tui.mjs) says where to set it.
   const sessionId = makeSessionId();
   const name = typeof flags.name === 'string' && flags.name.trim() ? flags.name.trim() : 'tui';
   const engine = buildEngine(cfg, { name, askAllowed: true });
@@ -871,6 +872,11 @@ async function runTui(flags) {
     if (flags.classic) await runInteractiveTui({ clientConn });
     else await runChatTui({ clientConn });
   } finally {
+    // Once the screen stopped, raw mode is off and Ctrl+C reaches the process as SIGINT: it would end the
+    // process before the session socket is removed. It is ignored until then; during engine.abort below
+    // it ends the process as before.
+    const holdSigint = () => {};
+    process.on('SIGINT', holdSigint);
     try {
       clientConn?.close();
     } catch {
@@ -878,6 +884,7 @@ async function runTui(flags) {
     }
     if (worker) await worker.stop().catch(() => {});
     await sessionHost.stop().catch(() => {});
+    process.off('SIGINT', holdSigint);
     await engine.abort();
   }
   return 0;

@@ -74,7 +74,7 @@ The conversation screen draws in the terminal's main screen: finished answers an
 | Ctrl+O | Show or hide the input and output of tool calls |
 | Ctrl+L | Redraw |
 
-In the ask mode a tool call that writes waits for a permission prompt with number keys: 1 allow once, 2 allow the same request (the same tool on the same file or command) for the rest of the session, 3 deny, 4 deny and type what Claude should do instead. Keys typed in the first 0.4 s after the prompt appears are ignored, and Enter answers only after ↑/↓ chose an answer, so a number or Enter typed for the editor does not answer it. Text from the model, tools and peers is drawn with its control characters (ESC and the other C0 and C1 codes, except newline and tab) shown as `U+XXXX`. The status line shows the model, effort, permission mode, queued prompts, context window use, the session's cost and the per-task limit, and the peer-bridge handle. Slash commands and the settings modal are in `tui --classic` for now.
+In the ask mode a tool call that writes waits for a permission prompt with number keys: 1 allow once, 2 allow the same request (the same tool on the same file or command) for the rest of the session, 3 deny, 4 deny and type what Claude should do instead. Keys typed in the first 0.4 s after the prompt appears (numbers, ↑/↓, Enter) are ignored, and Enter answers only after ↑/↓ chose an answer, so a key typed for the editor does not answer it; the first ↑/↓ chooses deny. The Enter that answers is CR: without the Kitty protocol Ctrl+J (LF) is not an answer. Text from the model, tools and peers is drawn with its control characters (ESC and the other C0 and C1 codes, except newline and tab) shown as `U+XXXX`. The status line shows the model, effort, permission mode, queued prompts, context window use, the session's cost and the per-task limit, and the peer-bridge handle. Slash commands and the settings modal are in `tui --classic` for now.
 
 `tui --classic` and `attach`:
 
@@ -161,7 +161,7 @@ claude-peer uses peer-bridge only through its CLI and broker protocol.
 
 Write access is decided separately for the local user and for peers. The write tools are `Write`, `Edit` and `Bash`; a read-only task is offered only `Read`, `Glob`, `Grep`, `Skill` (with the convention context on) and `peer_send`.
 
-- Local user tasks (the TUI prompt, `attach`, `ask`) follow `--read-only` and `/readonly <on|off>`. `tui` and `ask` allow writing by default. `serve` is read-only unless started with `--allow-write`.
+- Local user tasks (the TUI prompt, `attach`, `ask`) follow `--read-only`, the permission mode Shift+Tab sets in `tui` (read-only, ask, write), and `/readonly <on|off>` in `tui --classic` and `attach`. `tui` and `ask` allow writing by default. `serve` is read-only unless started with `--allow-write`.
 - Peer tasks (messages received through peer-bridge by `serve` or `tui`) get the write tools only when `--allow-write` is set **and** the sender's handle is in `--accept-from`. Every other peer task runs read-only, whatever the local setting is: `/readonly off` in an attached TUI does not give peers write access. A peer task that is allowed to write is still read-only while the local setting is read-only.
 - `serve --allow-write` requires a sender allow list. `tui` with `allowWrite` and an empty list starts, prints a warning, and runs every peer task read-only.
 
@@ -445,7 +445,7 @@ All models exposed by the Anthropic `/v1/models` endpoint (14 as of 2026), inclu
 Yes. Running `claude-peer tui --classic` without a key opens the settings modal, where you can enter the key, pick a model, and save to `~/.config/claude-peer/.env` or `~/.config/claude-peer/config.json`.
 
 **How do I keep claude-peer from modifying files?**
-`serve` is read-only unless started with `--allow-write`. For `tui` and `ask`, start with `--read-only` (or toggle `/readonly on` in the TUI). Tasks from peers are read-only unless `--allow-write` is set and the sender is listed in `--accept-from`. Only `Read`, `Glob`, `Grep`, `Skill` (with the convention context on) and (when registered on peer-bridge) `peer_send` remain available.
+`serve` is read-only unless started with `--allow-write`. For `tui` and `ask`, start with `--read-only` (or press Shift+Tab until the status line shows `read-only` in `tui`; `/readonly on` in `tui --classic` and `attach`). Tasks from peers are read-only unless `--allow-write` is set and the sender is listed in `--accept-from`. Only `Read`, `Glob`, `Grep`, `Skill` (with the convention context on) and (when registered on peer-bridge) `peer_send` remain available.
 
 **How are costs controlled?**
 Set per-run limits with `--max-budget-usd`, turn and token caps, and the `effort` level (`low` … `max`). Official 2026 pricing is shown by `claude-peer models`.
@@ -522,6 +522,28 @@ claude-peer attach coder
 
 ### TUI 단축키 및 슬래시 명령
 
+```bash
+claude-peer tui            # 터미널 main screen 의 대화 화면
+claude-peer tui --classic  # 설정 모달이 있는 옛 전체 화면 TUI
+```
+
+대화 화면은 터미널의 main screen 에 그린다. 끝난 답과 도구 호출은 터미널 scrollback 에 남아 터미널의 검색 · 복사가 그대로 된다. 보낸 메시지는 회색 블록(256색 배경 238, 글자 255)으로 그린다.
+
+| 키 | 동작 |
+|---|---|
+| Enter | 보낸다. Claude 가 작업 중이면 steer: 입력이 진행 중인 턴에 들어간다 |
+| Tab | Claude 가 작업 중일 때 queue: 진행 중인 턴이 끝난 뒤 따로 된 턴으로 돈다 |
+| Shift+Enter(Kitty 키보드 프로토콜 터미널), Ctrl+J | 줄바꿈 |
+| Esc | 진행 중인 턴을 멈춘다 |
+| Ctrl+C | 입력을 비운다. 빈 입력에서 두 번이면 종료 |
+| Shift+Tab | 권한 모드: 읽기 전용 · 묻기 · 쓰기 |
+| Ctrl+O | 도구 호출의 입력 · 출력을 펼치거나 접는다 |
+| Ctrl+L | 다시 그린다 |
+
+묻기 모드에서는 쓰기 도구 호출마다 승인 대화가 뜨고 숫자 키로 답한다. 1 이번만 허용, 2 같은 요청(같은 도구 · 같은 파일이나 명령)을 세션 끝까지 허용, 3 거부, 4 거부하고 Claude 가 대신 할 일을 입력. 대화가 뜬 뒤 0.4초 동안의 키(숫자 · ↑/↓ · Enter)는 무시하고, Enter 는 ↑/↓ 로 답을 고른 뒤에만 답한다. 처음 누른 ↑/↓ 는 거부를 고른다. 답을 정하는 Enter 는 CR 이고, Kitty 프로토콜이 없는 터미널의 Ctrl+J(LF)는 답이 아니다. 모델 · 도구 · peer 가 보낸 글의 제어 문자(줄바꿈 · 탭 밖의 C0 · C1, ESC 포함)는 `U+XXXX` 로 보인다. 상태 줄은 모델 · effort · 권한 모드 · queue 수 · 컨텍스트 창 사용률 · 세션 비용과 작업당 한도 · peer-bridge handle 을 보인다. 슬래시 명령과 설정 모달은 지금은 `tui --classic` 에 있다.
+
+`tui --classic` 과 `attach`:
+
 - `Ctrl+S` / `/settings` : 설정 모달 열기 (`↑`/`↓` 이동, `m` 모델 순환, `e` Effort 순환, `Enter` 편집/적용/저장, `Esc` 닫기)
 - `/models` : Anthropic `/v1/models`에서 최신 모델 목록 실시간 불러오기
 - `/model <alias|id>`, `/effort <level|off>`, `/key <sk-...>`, `/readonly <on|off>`, `/budget <usd>`, `/save <dotenv|user>`, `/quit`
@@ -581,7 +603,7 @@ claude-peer 는 peer-bridge 를 CLI 와 broker 프로토콜로만 쓴다.
 
 쓰기 권한은 로컬 사용자와 peer 에게 따로 정한다. 쓰기 도구는 `Write` · `Edit` · `Bash` 이고, read-only 작업에서 모델에 주는 도구는 `Read` · `Glob` · `Grep` · `Skill`(규약 문맥을 켰을 때) · `peer_send` 뿐이다.
 
-- 로컬 사용자 작업(TUI 입력 · `attach` · `ask`)은 `--read-only` 와 `/readonly <on|off>` 를 따른다. `tui` · `ask` 는 기본으로 쓰기를 허용한다. `serve` 는 `--allow-write` 없이 시작하면 read-only 다.
+- 로컬 사용자 작업(TUI 입력 · `attach` · `ask`)은 `--read-only`, `tui` 에서 Shift+Tab 으로 고르는 권한 모드(읽기 전용 · 묻기 · 쓰기), `tui --classic` · `attach` 의 `/readonly <on|off>` 를 따른다. `tui` · `ask` 는 기본으로 쓰기를 허용한다. `serve` 는 `--allow-write` 없이 시작하면 read-only 다.
 - peer 작업(`serve` · `tui` 가 peer-bridge 로 받은 메시지)은 두 조건이 **모두** 맞을 때만 쓰기 도구를 받는다. `--allow-write` 가 켜져 있고, 보낸 쪽 handle 이 `--accept-from` 에 있다. 그 밖의 peer 작업은 로컬 설정과 무관하게 read-only 로 실행한다. attach 한 TUI 의 `/readonly off` 는 peer 에게 쓰기 권한을 주지 않는다. 쓰기를 허용받은 peer 의 작업도 로컬 설정이 read-only 이면 read-only 다.
 - `serve --allow-write` 는 보낸 쪽 허용 목록을 함께 요구한다. `allowWrite` 가 켜지고 허용 목록이 빈 `tui` 는 경고를 stderr 에 쓰고 시작하며, 모든 peer 작업을 read-only 로 실행한다.
 

@@ -4,8 +4,10 @@
 // when the rest arrives: an open fence turns every later line into code, and a table's column widths
 // change with each row.
 
-// A fence opens with 3 or more backticks or tildes, indented at most 3 spaces (CommonMark 4.5).
-const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})/;
+// A fence opens with 3 or more backticks or tildes, indented at most 3 spaces (CommonMark 4.5). The info
+// string after backticks has no backtick, so a line that starts with an inline code span (```a``` b) is
+// not a fence.
+const FENCE_OPEN = /^ {0,3}(?:(`{3,})[^`]*|(~{3,}).*)$/;
 
 function closesFence(line, marker) {
   const m = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(line);
@@ -32,7 +34,7 @@ export function settledMarkdown(text) {
     const m = FENCE_OPEN.exec(line);
     if (m) {
       openFence = i;
-      marker = m[1];
+      marker = m[1] ?? m[2];
     }
   });
   let cut = openFence >= 0 ? openFence : lines.length;

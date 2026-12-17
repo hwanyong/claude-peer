@@ -57,9 +57,25 @@ const MARKDOWN_OPTIONS = { transform: (markdown) => displayText(markdown) };
 // color 255 (#eeeeee), the version the user approved in a real terminal on 2026-12-16 (7.2). The text
 // color is set too, so the contrast is the same on dark and light terminals, and 256 colors draw the
 // same in a terminal without truecolor (macOS Terminal.app). Markdown inside the block ends its styles
-// with a full reset (CSI 0 m), which also ends the background, so both colors are set again after it.
+// with a full reset (CSI 0 m or CSI m) or the default colors (39, 49: pi-tui ends a wrapped table cell
+// with CSI 22;23;24;25;27;28;29;39 m), which also end the block's colors, so both are set again after each.
 const USER_BLOCK_STYLE = `${ESC}48;5;238m${ESC}38;5;255m`;
-const userBlockBg = (s) => `${USER_BLOCK_STYLE}${s.replaceAll(`${ESC}0m`, `${ESC}0m${USER_BLOCK_STYLE}`)}${ESC}0m`;
+const SGR = /\x1b\[([0-9;:]*)m/g;
+
+// Whether an SGR's parameters end a color: 0 (or none), 39 or 49. The arguments of 38 and 48 (5;n or
+// 2;r;g;b) are skipped: in 38;5;39 the 39 is a color.
+function endsBlockColor(params) {
+  const list = params.split(';');
+  for (let i = 0; i < list.length; i += 1) {
+    const p = list[i];
+    if (p == '' || p == '0' || p == '39' || p == '49') return true;
+    if (p == '38' || p == '48') i += list[i + 1] == '5' ? 2 : list[i + 1] == '2' ? 4 : 0;
+  }
+  return false;
+}
+
+const userBlockBg = (s) =>
+  `${USER_BLOCK_STYLE}${s.replace(SGR, (sgr, params) => (endsBlockColor(params) ? `${sgr}${USER_BLOCK_STYLE}` : sgr))}${ESC}0m`;
 
 const EDITOR_THEME = {
   borderColor: dim,
@@ -88,12 +104,19 @@ const DECISION_LABELS = Object.freeze({
   deny_with_instruction: 'Deny and tell Claude what to do instead',
 });
 
-// Milliseconds after a permission prompt appears in which its keys do nothing: a number or Enter typed
-// for the editor just as the prompt appeared must not answer it.
+// Milliseconds after a permission prompt appears in which its keys (numbers, up, down, Enter) do
+// nothing: a key typed for the editor just as the prompt appeared must not answer it or choose for it.
 const PROMPT_GUARD_MS = 400;
+
+// The answer the first up or down chooses: the one that lets nothing run.
+const FIRST_CHOICE = 'deny';
 
 // Lines of one tool call shown by Ctrl+O; the rest is counted.
 const TOOL_LINES_MAX = 200;
+
+// Signals that end the screen as Ctrl+C twice does. In raw mode Ctrl+C is a key, so SIGINT comes from
+// outside (kill -INT).
+const QUIT_SIGNALS = Object.freeze(['SIGTERM', 'SIGHUP', 'SIGINT']);
 
 const KEY_HINT = 'Enter send/steer · Tab queue · Esc stop · Shift+Tab mode · Ctrl+O tools · Ctrl+L redraw · Ctrl+C clear/exit';
 
@@ -107,10 +130,12 @@ function toolTarget(input) {
 
 // One tool call: a line with its name, target and state; Ctrl+O shows its input and output under it.
 class ToolCall {
-  constructor(view, { name, input }) {
+  constructor(view, { threadId, name, input }) {
     this.view = view;
+    this.threadId = threadId;
     this.name = name || '?';
     this.input = input;
+    // running, done, error, or stopped: the turn ended (interrupted, failed) with no tool.end for it
     this.state = 'running';
     this.output = '';
   }
@@ -120,18 +145,20 @@ class ToolCall {
     this.output = typeof content === 'string' ? content : JSON.stringify(content ?? '');
   }
 
+  stop() {
+    this.state = 'stopped';
+  }
+
   render(width) {
-    const mark = this.state == 'running' ? yellow('*') : this.state == 'done' ? green('✓') : red('✗');
+    const mark = { running: yellow('*'), done: green('✓'), error: red('✗'), stopped: dim('-') }[this.state];
     const head = truncateToWidth(` ${mark} ${bold(displayText(this.name))} ${dim(displayText(toolTarget(this.input)))}`, width);
     if (!this.view.expanded) return [head];
-    const body = [
-      ...JSON.stringify(this.input ?? {}, null, 2).split('\n'),
-      ...(this.state == 'running' ? [] : ['', ...this.output.replace(/\n+$/, '').split('\n')]),
-    ];
+    const output = this.state == 'done' || this.state == 'error' ? ['', ...displayText(this.output).replace(/\n+$/, '').split('\n')] : [];
+    const body = [...displayText(JSON.stringify(this.input ?? {}, null, 2)).split('\n'), ...output];
     const shown = body.slice(0, TOOL_LINES_MAX);
     if (body.length > shown.length) shown.push(`(${body.length - shown.length} more lines)`);
     const lines = [head];
-    for (const line of shown) lines.push(...wrapTextWithAnsi(dim(`   ${displayText(line)}`), width));
+    for (const line of shown) lines.push(...wrapTextWithAnsi(dim(`   ${line}`), width));
     return lines;
   }
 
@@ -174,10 +201,10 @@ class PermissionPrompt {
     const reason = request.decisionReason || request.title || described;
     if (reason) lines.push(...wrapTextWithAnsi(dim(`   ${displayText(reason)}`), width));
     request.decisions.forEach((decision, i) => {
-      const label = ` ${i + 1}. ${DECISION_LABELS[decision] ?? decision}`;
+      const label = ` ${i + 1}. ${DECISION_LABELS[decision] ?? displayText(decision)}`;
       lines.push(truncateToWidth(this.view.choiceMoved && i == this.view.choice ? inverse(label) : label, width));
     });
-    if (this.view.instructing) lines.push(cyan(' Type what Claude should do instead and press Enter. Esc goes back.'));
+    if (this.view.instructing) lines.push(...wrapTextWithAnsi(cyan(' Type what Claude should do instead and press Enter. Esc goes back.'), width));
     return lines;
   }
 
@@ -232,7 +259,8 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
     queued: [],
     // background turns of THREAD running (a Bash command Claude Code moved to the background ended)
     backgroundTurns: 0,
-    // prompts this client drew itself: their turn.start / turn.input events are not drawn again
+    // prompts this client drew itself, { id, text }: their turn.start / turn.input events are not drawn
+    // again; one whose request failed is taken out
     echoes: [],
     // threadId -> AnswerStream being streamed
     streams: new Map(),
@@ -240,7 +268,8 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
     tools: new Map(),
     // permission.request events waiting for an answer; the first is shown
     permissions: [...(snapshot.pendingPermissions || [])],
-    // the answer ↑/↓ chose; Enter takes it only once the user moved it (no answer is chosen by default)
+    // the answer ↑/↓ chose; Enter takes it only once the user moved it (no answer is chosen by default,
+    // and the first move chooses FIRST_CHOICE)
     choice: 0,
     choiceMoved: false,
     // when the shown request appeared (PROMPT_GUARD_MS)
@@ -265,8 +294,10 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
 
   let nextId = 1;
   let resolveDone;
-  const done = new Promise((resolve) => {
+  let rejectDone;
+  const done = new Promise((resolve, reject) => {
     resolveDone = resolve;
+    rejectDone = reject;
   });
   let stopped = false;
 
@@ -301,22 +332,27 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
   const refreshContext = async () => {
     try {
       const res = await clientConn.request('session.context', { threadId: THREAD });
-      if (res?.context) view.context = res.context;
+      // null: no open query (closed after --query-idle, or not opened yet)
+      view.context = res?.context ?? null;
       render();
     } catch {
       // an older session without session.context: the status line shows "-"
     }
   };
 
-  // Sends a prompt of the local user and waits for the result of the turn it went into.
-  const sendPrompt = async (method, text, { queued = false } = {}) => {
+  // Draws a prompt of the local user, sends it and waits for the result of the turn it went into.
+  // label: the block's label (steer, queue).
+  const sendPrompt = async (method, text, { queued = false, label = null } = {}) => {
     const id = nextId++;
+    view.echoes.push({ id, text });
+    addUserMessage(displayText(text), label);
     view.inflight.add(id);
     if (queued) view.queued.push({ id, started: false });
     render();
     try {
       await clientConn.request(method, { prompt: text, threadId: THREAD }, 0);
     } catch (err) {
+      view.echoes = view.echoes.filter((e) => e.id != id);
       addLine(red(`[error] ${method}: ${displayText(err.message)}`));
     } finally {
       view.inflight.delete(id);
@@ -354,7 +390,9 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
     view.choice = index;
     if (decision == 'deny_with_instruction') {
       view.instructing = request.requestId;
-      view.draft = editor.getText();
+      // expanded: setText('') drops the editor's pastes, so a marker ([paste #1 +12 lines]) put back
+      // would be sent as it is
+      view.draft = editor.getExpandedText();
       editor.setText('');
       render();
       return;
@@ -362,16 +400,22 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
     answerPermission(request.requestId, decision);
   };
 
-  const quit = () => {
+  // Stops the screen and ends runChatTui: with err, runChatTui rejects with it.
+  const quit = (err = null) => {
     if (stopped) return;
     stopped = true;
-    process.off('SIGTERM', quit);
-    process.off('SIGHUP', quit);
+    for (const signal of QUIT_SIGNALS) process.off(signal, onSignal);
+    process.off('uncaughtException', onUncaught);
     clientConn.setOnEvent?.(null);
     clientConn.setOnDisconnect?.(null);
     tui.stop();
-    resolveDone();
+    if (err) rejectDone(err);
+    else resolveDone();
   };
+  const onSignal = () => quit();
+  // An error thrown from a timer, as pi-tui's render throws for a line wider than the terminal (after
+  // restoring the terminal): runChatTui rejects, so its caller's finally removes the session socket.
+  const onUncaught = (err) => quit(err);
 
   editor.onSubmit = (text) => {
     if (view.instructing) {
@@ -384,9 +428,7 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
     if (!text.trim()) return;
     editor.addToHistory(text);
     const steer = view.working();
-    view.echoes.push(text);
-    addUserMessage(displayText(text), steer ? 'steer' : null);
-    sendPrompt(steer ? 'session.steer' : 'session.prompt', text);
+    sendPrompt(steer ? 'session.steer' : 'session.prompt', text, { label: steer ? 'steer' : null });
   };
 
   const onEvent = (evt) => {
@@ -400,7 +442,7 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
           addLine(dim(`${label ? `[${label}] ` : ''}(a background command ended; Claude continues)`));
           return;
         }
-        const echo = !label ? view.echoes.indexOf(evt.prompt) : -1;
+        const echo = !label ? view.echoes.findIndex((e) => e.text == evt.prompt) : -1;
         if (echo >= 0) {
           view.echoes.splice(echo, 1);
           return;
@@ -439,6 +481,11 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
       }
       case EVENTS.TURN_END: {
         finishStream(evt.threadId);
+        for (const [id, tool] of view.tools) {
+          if (tool.threadId != evt.threadId) continue;
+          tool.stop();
+          view.tools.delete(id);
+        }
         view.costUsd += Number(evt.costUsd) || 0;
         if (!label) {
           if (evt.origin == 'background') view.backgroundTurns = Math.max(0, view.backgroundTurns - 1);
@@ -507,21 +554,27 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
     const request = view.permissions[0];
     if (request && !view.instructing) {
       const settled = Date.now() - view.promptShownAt >= PROMPT_GUARD_MS;
-      const number = Number(data);
-      if (Number.isInteger(number) && number >= 1 && number <= request.decisions.length) {
-        if (settled) choose(number - 1);
+      const count = request.decisions.length;
+      // matchesKey: a digit with NumLock or CapsLock on comes as CSI 49;129 u under the Kitty protocol
+      const number = request.decisions.findIndex((_, i) => matchesKey(data, String(i + 1)));
+      if (number >= 0) {
+        if (settled) choose(number);
         return { consume: true };
       }
       if (matchesKey(data, 'up') || matchesKey(data, 'down')) {
+        if (!settled) return { consume: true };
         const step = matchesKey(data, 'up') ? -1 : 1;
-        view.choice = view.choiceMoved ? (view.choice + step + request.decisions.length) % request.decisions.length : 0;
+        const first = request.decisions.indexOf(FIRST_CHOICE);
+        view.choice = view.choiceMoved ? (view.choice + step + count) % count : first >= 0 ? first : count - 1;
         view.choiceMoved = true;
         render();
         return { consume: true };
       }
-      if (matchesKey(data, 'enter')) {
+      // Enter is CR (or the Kitty Enter key): without the Kitty protocol matchesKey takes LF too, which
+      // is Ctrl+J, the editor's new line
+      if (matchesKey(data, 'enter') && data != '\n') {
         if (settled && view.choiceMoved) choose(view.choice);
-        else notify(`Answer the permission prompt: 1 ~ ${request.decisions.length}, or ↑/↓ then Enter`);
+        else notify(`Answer the permission prompt: 1 ~ ${count}, or ↑/↓ then Enter`);
         return { consume: true };
       }
     }
@@ -535,12 +588,12 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
       return { consume: true };
     }
     if (matchesKey(data, 'tab') && view.working() && !view.instructing && editor.getText().trim()) {
+      // expanded: a pasted text shows as a marker in getText; a paste of blank lines sends nothing
       const text = editor.getExpandedText();
+      if (!text.trim()) return { consume: true };
       editor.addToHistory(text);
       editor.setText('');
-      view.echoes.push(text);
-      addUserMessage(displayText(text), 'queue');
-      sendPrompt('session.queue', text, { queued: true });
+      sendPrompt('session.queue', text, { queued: true, label: 'queue' });
       return { consume: true };
     }
     if (matchesKey(data, 'shift+tab')) {
@@ -580,11 +633,14 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
   }
   clientConn.setOnEvent?.(onEvent);
   clientConn.setOnDisconnect?.(() => {
-    addLine(red('The session closed.'));
+    if (stopped) return;
+    history.addChild(new Text(red('The session closed.'), 1, 0));
+    // now: quit stops the screen before a requested render would run
+    tui.renderNow();
     quit();
   });
-  process.on('SIGTERM', quit);
-  process.on('SIGHUP', quit);
+  for (const signal of QUIT_SIGNALS) process.on(signal, onSignal);
+  process.on('uncaughtException', onUncaught);
   tui.start();
   refreshContext();
   await done;

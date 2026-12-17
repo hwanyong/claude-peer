@@ -12,11 +12,16 @@ const CONJOINING_JAMO = /[\u1100-\u11FF\uA960-\uA97F\uD7B0-\uD7FF]/gu;
 // the initial (U+1100 ~), not to the final, so the finals are listed here.
 const MODERN_FINALS = 'ㄱㄲㄳㄴㄵㄶㄷㄹㄺㄻㄼㄽㄾㄿㅀㅁㅂㅄㅅㅆㅇㅈㅊㅋㅌㅍㅎ';
 
+// The Hangul filler U+3164 (NFKC: the vowel filler U+1160) is left out: pi-tui measures it as 0 columns
+// and a Unicode 11 terminal draws it in 2, so U+1160 is shown as U+1160.
+const HANGUL_FILLER = 0x3164;
+
 // conjoining jamo -> compatibility jamo. NFKC of each compatibility jamo (U+3131 ~ U+318E) gives the
 // initials, the vowels and the Old Hangul letters that have one.
 const COMPATIBILITY_JAMO = (() => {
   const map = new Map();
   for (let cp = 0x3131; cp <= 0x318e; cp += 1) {
+    if (cp == HANGUL_FILLER) continue;
     const compat = String.fromCodePoint(cp);
     const conjoining = compat.normalize('NFKC');
     if (conjoining.length == 1 && /[\u1100-\u11FF\uA960-\uA97F\uD7B0-\uD7FF]/u.test(conjoining) && !map.has(conjoining)) {
