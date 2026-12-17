@@ -3,7 +3,6 @@
 // the SDK session of the task's thread (ThreadSessionStore), gives the model peer_send through an SDK MCP server, turns
 // the SDK's messages into the attach screen's events, and works out what the task cost.
 import crypto from 'node:crypto';
-import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -84,6 +83,11 @@ export const PEER_SEND_TOOL = `mcp__${PEERS_MCP_SERVER}__${PEER_SEND_DEF.name}`;
 // An SDK session id (a UUID), as listSessions gives it.
 const SDK_SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+// How many sessions resumableSessions lists at most, and how long its worker may take: listSessions
+// reads every session file of the folder, on a network share (SMB) one request each.
+const RESUMABLE_MAX = 100;
+const RESUMABLE_TIMEOUT_MS = 30_000;
+
 // What Claude Code reports when `resume` names a session it has no file for.
 const NO_CONVERSATION = /No conversation found with session ID/;
 
@@ -97,6 +101,24 @@ export function defaultThreadsDir(home = os.homedir()) {
 // (src/bridge.mjs resolveThreadKey), so the senders of one serve share its file without meeting.
 export function threadSessionsPath(name, home = os.homedir()) {
   return path.join(defaultThreadsDir(home), `${encodeURIComponent(name)}.json`);
+}
+
+// The total_cost_usd a thread file of any --name under home recorded for sessionId in cwd, the largest
+// when several did (the last task's); 0 when none did (a session of a card or of ask).
+function recordedSessionCost(home, sessionId, cwd) {
+  const dir = defaultThreadsDir(home);
+  let names = [];
+  try {
+    names = fs.readdirSync(dir).filter((n) => n.endsWith('.json'));
+  } catch {
+    return 0;
+  }
+  let cost = 0;
+  for (const name of names) {
+    const entry = new ThreadSessionStore({ file: path.join(dir, name), logger: null }).find(sessionId, cwd);
+    if (Number.isFinite(entry?.totalCostUsd)) cost = Math.max(cost, entry.totalCostUsd);
+  }
+  return cost;
 }
 
 // peer-bridge thread key -> SDK session, in a file that outlives the serve process (O-16). limit is how
@@ -121,15 +143,16 @@ export class ThreadSessionStore {
     try {
       text = fs.readFileSync(this.file, 'utf8');
     } catch (error) {
-      if (error.code === 'ENOENT') return {};
+      if (error.code === 'ENOENT') return Object.create(null);
       throw error;
     }
     try {
       const data = JSON.parse(text);
-      return data?.threads && typeof data.threads === 'object' ? data.threads : {};
+      // without a prototype: a key named __proto__ is a key like any other
+      return Object.assign(Object.create(null), data?.threads && typeof data.threads === 'object' ? data.threads : {});
     } catch (error) {
       this.logger?.warn?.(`[claude-peer] ${this.file} is not JSON (${error.message}); every thread starts a new session.`);
-      return {};
+      return Object.create(null);
     }
   }
 
@@ -674,8 +697,10 @@ export class EngineTaskRunner {
   }
 
   // A patch from attach or tui Settings (src/session.mjs session.configure). A value that does not
-  // parse is left as it was. Emits config.updated with the names changed. A thread's query started
-  // with other values is closed and resumed at its next task that starts a turn (_liveQuery).
+  // parse is left as it was. An empty baseUrl clears it (the SDK's own endpoint). Emits config.updated
+  // with the names changed. A thread's query started with other values is closed and resumed at its
+  // next task that starts a turn (_liveQuery). Returns { settings, changed }: changed names the keys
+  // of patch that were taken.
   updateSettings(patch = {}) {
     const p = patch && typeof patch === 'object' ? patch : {};
     const changed = [];
@@ -707,13 +732,13 @@ export class EngineTaskRunner {
       this.apiKey = String(p.apiKey || '');
       changed.push('apiKey');
     }
-    if (p.baseUrl !== undefined && String(p.baseUrl || '').trim()) {
+    if (p.baseUrl !== undefined && p.baseUrl !== null) {
       this.baseUrl = String(p.baseUrl).trim();
       changed.push('baseUrl');
     }
     const settings = this.getSettings();
     this._emit(makeEvent(EVENTS.CONFIG_UPDATED, { changed, settings }));
-    return settings;
+    return { settings, changed };
   }
 
   getUsageSnapshot() {
@@ -736,24 +761,44 @@ export class EngineTaskRunner {
   // [{ sessionId, summary, lastModified }]. The SDK's listSessions reads the sessions under
   // process.env.CLAUDE_CONFIG_DIR, and this runner's are under its own config folder (_env), so it runs
   // in a worker thread given that folder: this process's environment is not changed.
+  // The worker is ended when it answers, fails, ends without an answer or takes RESUMABLE_TIMEOUT_MS.
   async resumableSessions({ limit = 20 } = {}) {
     const env = this._env();
     const worker = new Worker(new URL('./engine-sessions-worker.mjs', import.meta.url), {
-      workerData: { dir: this.cwd, limit: Math.max(1, Math.min(100, Math.floor(Number(limit) || 20))) },
+      workerData: { dir: this.cwd, limit: Math.max(1, Math.min(RESUMABLE_MAX, Math.floor(Number(limit) || 20))) },
       env: { ...process.env, CLAUDE_CONFIG_DIR: env.CLAUDE_CONFIG_DIR },
     });
-    const [sessions] = await once(worker, 'message');
-    await worker.terminate();
-    if (sessions?.error) throw new Error(`listSessions: ${sessions.error}`);
-    return sessions;
+    let timer = null;
+    try {
+      const sessions = await new Promise((resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(`listSessions gave no answer in ${RESUMABLE_TIMEOUT_MS / 1000} s`)), RESUMABLE_TIMEOUT_MS);
+        worker.once('message', resolve);
+        worker.once('error', reject);
+        worker.once('exit', (code) => reject(new Error(`listSessions ended (exit code ${code}) without an answer`)));
+      });
+      if (sessions?.error) throw new Error(`listSessions: ${sessions.error}`);
+      return sessions;
+    } finally {
+      clearTimeout(timer);
+      await worker.terminate();
+    }
   }
 
   // The thread's next turn resumes the SDK session sdkSessionId (tui /resume) instead of its own. A quiet
   // query of the thread is closed; while one works the switch is refused. The thread file (--name)
   // records it, so the next tui of that name resumes it too. Returns { threadId, sessionId }.
-  resumeSession(threadId, sdkSessionId) {
+  // sdkSessionId must be one of this runner's folder (resumableSessions, the newest RESUMABLE_MAX):
+  // Claude Code resumes a session of another folder as well, with that folder's conversation.
+  async resumeSession(threadId, sdkSessionId) {
+    if (typeof threadId !== 'string' || !threadId.trim() || threadId in Object.prototype) {
+      throw Object.assign(new Error('threadId must be a thread name'), { code: -32602 });
+    }
     if (typeof sdkSessionId !== 'string' || !SDK_SESSION_ID.test(sdkSessionId)) {
       throw Object.assign(new Error('sdkSessionId must be a session UUID'), { code: -32602 });
+    }
+    const sessions = await this.resumableSessions({ limit: RESUMABLE_MAX });
+    if (!sessions.some((x) => x.sessionId == sdkSessionId)) {
+      throw Object.assign(new Error(`no session ${sdkSessionId} in ${this.cwd}`), { code: -32602 });
     }
     const thread = this._thread(threadId);
     const next = thread.lock.then(async () => {
@@ -767,9 +812,9 @@ export class EngineTaskRunner {
       }
       if (thread.live) await thread.live.ended;
       thread.sessionId = sdkSessionId;
-      // total_cost_usd of the resumed session carries its earlier turns (_turnResult): known only when
-      // a thread of this name wrote it
-      thread.costBase = this.store?.find(sdkSessionId, this.cwd)?.totalCostUsd ?? 0;
+      // total_cost_usd of the resumed session carries its earlier turns (_turnResult): known when a
+      // thread of any --name wrote it
+      thread.costBase = recordedSessionCost(this.homeDir, sdkSessionId, this.cwd);
       thread.known = null;
       thread.allowed = new Set();
       this.store?.set(thread.id, { sessionId: sdkSessionId, cwd: this.cwd, totalCostUsd: thread.costBase });

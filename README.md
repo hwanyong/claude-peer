@@ -50,8 +50,8 @@ cd claude-peer && npm install && node ./bin/claude-peer.mjs tui
 mkdir -p ~/.config/claude-peer
 cp .env.example ~/.config/claude-peer/.env   # CLAUDE_PEER_API_KEY=sk-ant-...
 
-# Option B: no key needed; the classic TUI opens the settings modal automatically
-claude-peer tui --classic
+# Option B: no key needed; start the TUI and enter the key with /config
+claude-peer tui
 ```
 
 ### 2. Interactive mode (TUI)
@@ -66,23 +66,23 @@ The conversation screen draws in the terminal's main screen: finished answers an
 | Key | Action |
 |---|---|
 | Enter | Send. While Claude works: steer, the text goes into the running turn |
-| Tab | Choose from the completion list when one is shown. Otherwise, while Claude works: queue, the text runs as its own turn after the running one |
+| Tab | Choose from the completion list when one is shown. Otherwise, while Claude works: queue, the text runs as its own turn after the running one. Not while a permission prompt waits, nor right after an `@` or `/` word whose list has not come yet |
 | Shift+Enter (terminals with the Kitty keyboard protocol), Ctrl+J | New line |
 | Esc | Stop the running turn |
 | Ctrl+C | Clear the input. Twice on an empty input: exit |
 | Shift+Tab | Permission mode: read-only, ask, write |
 | Ctrl+O | Show or hide the input and output of tool calls |
 | Ctrl+R | Search the inputs sent before (Ctrl+R again: older, Enter: put it in the input, Esc: close) |
-| Ctrl+G | Edit the input in `$VISUAL` or `$EDITOR`; the file's text replaces the input when the editor exits |
+| Ctrl+G | Edit the input in `$VISUAL` or `$EDITOR`; the file's text replaces the input when the editor exits with status 0. Ctrl+C while the editor runs goes to the editor only (the TUI ignores SIGINT until it exits) |
 | ↑/↓ | The inputs sent before, on the first or last line of the input |
 | Ctrl+L | Redraw |
 
 | Command | Action |
 |---|---|
-| `/model [name]` | Change the model. Without a name, choose from the known models and the Models API's list. The running query takes it for its next model call (SDK `setModel`), so its `claude` process stays |
+| `/model [name]` | Change the model. Without a name, choose from the known models and the Models API's list. The running query takes it for its next model call (SDK `setModel`), so its `claude` process stays. With a per-task budget (`--max-budget-usd`, $0.50 by default) a query that has spent money is opened again for each task, and the new query starts with the new model |
 | `/effort [level]` | Change the effort (`default`, `low`, `medium`, `high`, `xhigh`, `max`), the same way |
-| `/resume` | Choose an earlier session of this folder (SDK `listSessions`); the next message continues it. Not while a turn runs |
-| `/config` | API key, base URL, budget per task, max turns, max tokens. Apply to the session, or apply and save to the user `.env` or `config.json` (as the classic Settings modal). The key is typed as `*` and shown only masked |
+| `/resume` | Choose an earlier session of this folder (SDK `listSessions`); the next message continues it. Not while a turn runs. A session no thread file records (one a card or `ask` made) has no known cost, so the first turn after it counts the session's earlier turns too |
+| `/config` | API key, base URL, budget per task, max turns, max tokens. Apply to the session, or apply and save to the user `.env` or `config.json` (as the classic Settings modal). The key is typed as `*` and shown only masked. A limit takes a number, and one the session does not take (below its minimum) is reported and not saved. An empty base URL clears it (the default endpoint) |
 | `/sessions` | The session list: not in this version yet |
 
 `/` at the start of the input lists the commands and `@` lists the files and folders in the working folder (not outside it: `../`, `~/`, `/` and links that point outside list nothing). A paste of more than 10 lines shows as `[paste #1 +50 lines]` and the whole text is sent. What you type or paste is sent as it came: a file name in NFD (as macOS writes them) stays NFD, and only the screen shows it composed (NFC).
@@ -231,7 +231,9 @@ With no turn running, steer, queue and replace all start a turn. A steer goes in
 
 `session.context` takes `{ threadId }` (default `tui`) and answers `{ context }`: the context window use of the thread's query, `{ percentage, totalTokens, maxTokens, model }` from Claude Code's `getContextUsage` with detail `summary`, which counts from the last response's usage and sends no token-count request. `context` is `null` while the thread has no open query. The status line of `tui` shows `percentage`.
 
-`session.resumable` takes `{ limit }` (default 20) and answers `{ sessions: [{ sessionId, summary, lastModified }] }`: the SDK sessions of the session's folder, newest first (SDK `listSessions`, run in a worker thread given the engine's config folder). `session.resume` takes `{ sdkSessionId, threadId }` (default `tui`): the thread's next turn resumes that SDK session, and the thread file of `--name` records it. It is refused while the thread works, and by a session whose settings come from its command line (a card). A quiet query of the thread is closed with `query.closed` reason `resume`.
+`session.resumable` takes `{ limit }` (default 20) and answers `{ sessions: [{ sessionId, summary, lastModified }] }`: the SDK sessions of the session's folder, newest first (SDK `listSessions`, run in a worker thread given the engine's config folder). `session.resume` takes `{ sdkSessionId, threadId }` (default `tui`): the thread's next turn resumes that SDK session, and the thread file of `--name` records it. It is refused while the thread works, and by a session whose settings come from its command line (a card). An `sdkSessionId` that is not one of the folder's sessions (the newest 100 `session.resumable` lists) and a `threadId` that is not a name are refused with -32602: Claude Code resumes a session of another folder too, with that folder's conversation. A quiet query of the thread is closed with `query.closed` reason `resume`. An engine without these two answers -32601.
+
+`session.configure` takes `{ patch, persist }` and answers `{ settings, persisted, ignored }`. `ignored` names the keys of `patch` the engine left as they were (a limit that is not a number or is below its minimum, an empty model); only the keys it took are saved to the file `persist` names.
 
 **Bash commands moved to the background.** Claude Code moves a Bash command that runs past its timeout (`BASH_DEFAULT_TIMEOUT_MS`, 120000 ms by default) to the background; when it ends, Claude Code runs one more turn to answer it. That turn's answer does not replace the task's answer:
 
@@ -509,7 +511,7 @@ peer-bridge (`pbridged`) is a local broker that lets multiple AI coding agents (
 
 Claude Agent SDK(`@anthropic-ai/claude-agent-sdk`) 위의 코딩 에이전트 런타임입니다. 태스크 하나가 SDK query 하나이고, SDK 가 설치한 Claude Code 실행 파일이 그 query 를 실행합니다(`src/engine.mjs` · `src/engine-runner.mjs`). claude-peer 는 peer-bridge 연결 · TUI · 카드 세션과, 경로 · 도구 · Claude Code 가 읽는 설정의 제한을 더합니다.
 
-- **실시간 스트리밍 TUI**: SSE 토큰 스트리밍, 도구 실행 타임라인, 작업 중 steer · queue, 묻기 모드의 승인 대화(`tui`), 설정 직접 입력(`tui --classic` / `attach`)
+- **실시간 스트리밍 TUI**: SSE 토큰 스트리밍, 도구 실행 타임라인, 작업 중 steer · queue, 묻기 모드의 승인 대화(`tui`), 설정 직접 입력(`tui` 의 `/config` · `tui --classic` · `attach`)
 - **백그라운드 워커**: 로컬 peer-bridge 브로커(`pbridged`)에 `custom:<name>` 피어로 직결, 수신 태스크 자동 실행(`serve`)
 - **도구**: Claude Code 의 `Read` · `Glob` · `Grep` · `Skill` · `Write` · `Edit` · `Bash` 와 peer 메시지용 `peer_send`
 
@@ -519,7 +521,7 @@ Claude Agent SDK(`@anthropic-ai/claude-agent-sdk`) 위의 코딩 에이전트 �
 npm install -g claude-peer
 # clone 에서 실행하면: git clone https://github.com/hwanyong/claude-peer.git && cd claude-peer && npm install
 
-# API 키 설정: 사용자 설정 폴더에 .env 작성 또는 키 없이 claude-peer tui --classic 실행(설정 모달이 자동으로 열림)
+# API 키 설정: 사용자 설정 폴더에 .env 작성 또는 키 없이 claude-peer tui 를 실행해 /config 로 입력
 mkdir -p ~/.config/claude-peer
 cp .env.example ~/.config/claude-peer/.env    # CLAUDE_PEER_API_KEY=sk-ant-...
 claude-peer tui
@@ -547,23 +549,23 @@ claude-peer tui --classic  # 설정 모달이 있는 옛 전체 화면 TUI
 | 키 | 동작 |
 |---|---|
 | Enter | 보낸다. Claude 가 작업 중이면 steer: 입력이 진행 중인 턴에 들어간다 |
-| Tab | 자동완성 목록이 있으면 고른다. 없고 Claude 가 작업 중이면 queue: 진행 중인 턴이 끝난 뒤 따로 된 턴으로 돈다 |
+| Tab | 자동완성 목록이 있으면 고른다. 없고 Claude 가 작업 중이면 queue: 진행 중인 턴이 끝난 뒤 따로 된 턴으로 돈다. 승인 대화가 기다리는 동안과, 목록이 아직 오지 않은 `@` · `/` 낱말 바로 뒤에서는 queue 하지 않는다 |
 | Shift+Enter(Kitty 키보드 프로토콜 터미널), Ctrl+J | 줄바꿈 |
 | Esc | 진행 중인 턴을 멈춘다 |
 | Ctrl+C | 입력을 비운다. 빈 입력에서 두 번이면 종료 |
 | Shift+Tab | 권한 모드: 읽기 전용 · 묻기 · 쓰기 |
 | Ctrl+O | 도구 호출의 입력 · 출력을 펼치거나 접는다 |
 | Ctrl+R | 앞서 보낸 입력을 찾는다(다시 Ctrl+R: 더 앞의 것, Enter: 입력에 넣는다, Esc: 닫는다) |
-| Ctrl+G | 입력을 `$VISUAL` · `$EDITOR` 로 편집한다. 편집기가 끝나면 파일의 글이 입력을 바꾼다 |
+| Ctrl+G | 입력을 `$VISUAL` · `$EDITOR` 로 편집한다. 편집기가 종료 코드 0 으로 끝나면 파일의 글이 입력을 바꾼다. 편집기가 도는 동안의 Ctrl+C 는 편집기만 받는다(TUI 는 편집기가 끝날 때까지 SIGINT 를 무시한다) |
 | ↑/↓ | 입력의 첫 줄 · 끝 줄에서 앞서 보낸 입력 |
 | Ctrl+L | 다시 그린다 |
 
 | 명령 | 동작 |
 |---|---|
-| `/model [이름]` | 모델을 바꾼다. 이름이 없으면 알려진 모델과 Models API 목록에서 고른다. 열린 query 가 다음 모델 호출부터 쓴다(SDK `setModel`). `claude` 프로세스는 그대로다 |
+| `/model [이름]` | 모델을 바꾼다. 이름이 없으면 알려진 모델과 Models API 목록에서 고른다. 열린 query 가 다음 모델 호출부터 쓴다(SDK `setModel`). `claude` 프로세스는 그대로다. 작업당 한도(`--max-budget-usd`, 기본값 $0.50)가 있으면 비용을 쓴 query 는 작업마다 새로 열리고, 새 query 가 새 모델로 시작한다 |
 | `/effort [단계]` | effort(`default` · `low` · `medium` · `high` · `xhigh` · `max`)를 같은 방식으로 바꾼다 |
-| `/resume` | 이 폴더의 앞선 세션을 고른다(SDK `listSessions`). 다음 메시지가 그 세션을 이어 간다. 턴이 도는 동안은 받지 않는다 |
-| `/config` | API 키 · base URL · 작업당 한도 · 최대 턴 · 최대 토큰. 세션에 적용하거나, 적용하고 사용자 `.env` · `config.json` 에 저장한다(옛 설정 모달과 같다). 키는 `*` 로 입력되고 가린 형태로만 보인다 |
+| `/resume` | 이 폴더의 앞선 세션을 고른다(SDK `listSessions`). 다음 메시지가 그 세션을 이어 간다. 턴이 도는 동안은 받지 않는다. 스레드 파일에 없는 세션(card · `ask` 가 만든 것)은 비용을 몰라서, 이어 간 첫 턴의 비용에 그 세션의 앞선 턴 비용이 함께 잡힌다 |
+| `/config` | API 키 · base URL · 작업당 한도 · 최대 턴 · 최대 토큰. 세션에 적용하거나, 적용하고 사용자 `.env` · `config.json` 에 저장한다(옛 설정 모달과 같다). 키는 `*` 로 입력되고 가린 형태로만 보인다. 한도 칸은 숫자만 받고, 세션이 받지 않은 값(최솟값 미만)은 알리고 저장하지 않는다. base URL 을 비우면 지운다(기본 엔드포인트) |
 | `/sessions` | 세션 목록: 이 판에는 아직 없다 |
 
 입력 첫머리의 `/` 는 명령을, `@` 는 작업 폴더 안의 파일 · 폴더를 목록으로 보인다(`../` · `~/` · `/` 와 밖을 가리키는 링크는 목록이 비어 있다). 10줄 넘는 붙여넣기는 `[paste #1 +50 lines]` 로 보이고 보낼 때는 전체를 보낸다. 친 글과 붙여넣은 글은 온 그대로 보낸다. NFD 파일 이름(macOS 가 쓰는 형태)은 NFD 그대로 가고, 화면에서만 NFC 로 합쳐 보인다.
@@ -688,7 +690,9 @@ claude-peer doctor --json   # read_only, allow_write, accept_from
 
 `session.context` 는 `{ threadId }`(기본값 `tui`)를 받고 `{ context }` 를 돌려준다. 그 스레드 query 의 컨텍스트 창 사용량 `{ percentage, totalTokens, maxTokens, model }` 이고, Claude Code 의 `getContextUsage`(detail `summary`)가 마지막 응답의 usage 로 세며 토큰 계산 요청을 보내지 않는다. 스레드에 열린 query 가 없으면 `context` 가 `null` 이다. `tui` 의 상태 줄이 `percentage` 를 보인다.
 
-`session.resumable` 은 `{ limit }`(기본값 20)를 받고 `{ sessions: [{ sessionId, summary, lastModified }] }` 를 돌려준다. 세션 폴더의 SDK 세션이고 최근 것이 먼저다(SDK `listSessions`, 엔진 config 폴더를 준 worker thread 에서 부른다). `session.resume` 은 `{ sdkSessionId, threadId }`(기본값 `tui`)를 받는다. 그 스레드의 다음 턴이 그 SDK 세션을 이어 가고, `--name` 의 스레드 파일에 적는다. 스레드가 작업 중이거나 설정이 명령줄에서 오는 세션(card)이면 거절한다. 스레드의 쉬는 query 는 `query.closed` reason `resume` 으로 닫는다.
+`session.resumable` 은 `{ limit }`(기본값 20)를 받고 `{ sessions: [{ sessionId, summary, lastModified }] }` 를 돌려준다. 세션 폴더의 SDK 세션이고 최근 것이 먼저다(SDK `listSessions`, 엔진 config 폴더를 준 worker thread 에서 부른다). `session.resume` 은 `{ sdkSessionId, threadId }`(기본값 `tui`)를 받는다. 그 스레드의 다음 턴이 그 SDK 세션을 이어 가고, `--name` 의 스레드 파일에 적는다. 스레드가 작업 중이거나 설정이 명령줄에서 오는 세션(card)이면 거절한다. 폴더의 세션(`session.resumable` 이 내는 최근 100개)이 아닌 `sdkSessionId` 와 이름이 아닌 `threadId` 는 -32602 로 거절한다. Claude Code 는 다른 폴더의 세션도 그 폴더의 대화째로 이어 가기 때문이다. 스레드의 쉬는 query 는 `query.closed` reason `resume` 으로 닫는다. 두 메서드가 없는 엔진은 -32601 을 돌려준다.
+
+`session.configure` 는 `{ patch, persist }` 를 받고 `{ settings, persisted, ignored }` 를 돌려준다. `ignored` 는 엔진이 그대로 둔 `patch` 의 키다(숫자가 아니거나 최솟값 미만인 한도, 빈 모델). `persist` 가 가리키는 파일에는 엔진이 받은 키만 저장한다.
 
 **백그라운드로 옮겨진 Bash 명령.** Claude Code 는 시간 제한(`BASH_DEFAULT_TIMEOUT_MS`, 기본 120000 ms)을 넘긴 Bash 명령을 백그라운드로 옮기고, 그 명령이 끝나면 턴을 하나 더 돈다. 그 턴의 답은 작업의 답을 바꾸지 않는다.
 

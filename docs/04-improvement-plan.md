@@ -1,6 +1,6 @@
 # claude-peer 개선 계획: 헤드리스 · Agent SDK · 새 TUI
 
-작성 · 결정 2026-12-16. 작성 기준은 claude-peer 0.3.0(main `c66a553`), `@anthropic-ai/claude-agent-sdk` 0.3.341, 그 SDK 가 가져오는 Claude Code 엔진 2.1.341 이다. 지금 상태(2026-12-16, main `8142908`, claude-peer 0.3.1, SDK 0.3.349 · 엔진 2.1.349): P0 ~ P2 와 P3a(k81)를 구현해 main 에 합쳤고(k81 은 사용자 터미널 확인 대기), P3b(k82)는 진행 중이며, P4 · P5 는 아직이다(1절 「진행 상황」 표). 결정은 10절에 있다.
+작성 · 결정 2026-12-16. 작성 기준은 claude-peer 0.3.0(main `c66a553`), `@anthropic-ai/claude-agent-sdk` 0.3.341, 그 SDK 가 가져오는 Claude Code 엔진 2.1.341 이다. 지금 상태(2026-12-16, main `8142908`, claude-peer 0.3.1, SDK 0.3.349 · 엔진 2.1.349): P0 ~ P2 와 P3a(k81)를 구현해 main 에 합쳤고(k81 은 사용자 터미널 확인 대기), P3b(k82)는 구현 · k89 검토 반영을 마쳤고 합치기 전이며, P4 · P5 는 아직이다(1절 「진행 상황」 표). 결정은 10절에 있다.
 
 사용자 지시(2026-12-16): Claude API 전용 워커 역할을 유지하면서 헤드리스 모드 · Agent SDK 사용 · TUI 의 완성도를 높인다. Cline 같은 오픈소스 CLI 코딩 에이전트를 벤치마킹해 개선안을 낸다. TUI 는 지금 것을 고치지 않고 처음부터 다시 만든다.
 
@@ -34,7 +34,7 @@
 | P0 | 완료 | k71(`535bd75` · `3a0706d` · `6b04821`, 3절 측정 · E2 9개 범위), k72(`d2bf34a` · `6c8d135` · `02f2de2`, T0 시제품 · 7.10절) |
 | P1 | 완료 | k75(`a1d5acb`, SDK 0.3.349 고정 · E2), k76(`79d5d64` · `0675c17`, E1), k77(`59c4904`, E3 · H2) |
 | P2 | 완료 | k78(`e6b6efe`, H1), k79(`4983d78` · `42701f7`, H3 · k87 검토 결함 수정), k80(`07c5365` · `d776a3b`, H4), k85(`ea385cf`, k84 검토 결함 수정) |
-| P3 | 진행 중 | P3a 합침: k81(`386f8d0` · `d23bf96` · `67f3deb` · `9403ddf` · `8142908`, 새 TUI 대화 화면 · k86 결함 수정 · `session.context`, 사용자 터미널 확인 대기) · P3b 진행 중: k82(k81 뒤) |
+| P3 | 진행 중 | P3a 합침: k81(`386f8d0` · `d23bf96` · `67f3deb` · `9403ddf` · `8142908`, 새 TUI 대화 화면 · k86 결함 수정 · `session.context`, 사용자 터미널 확인 대기) · P3b(k82) 구현 · k89 검토 반영, 합치기 전(브랜치 `worktree-k82-p3b-tui-slash-editor`) |
 | P4 | 예정 | 카드 없음 |
 | P5 | 예정 | 카드 없음 |
 
@@ -196,7 +196,7 @@ Agent SDK 의 입력 `priority` 를 2026-12-16 에 실측했다(SDK 0.3.341, hai
 
 - TUI 는 세션 소켓의 클라이언트다. `tui` 는 같은 프로세스에서 `SessionHost` 를 띄우고 자기 소켓에 붙는다. `attach` 는 serve · card 의 소켓에 붙는다. 이 나눔은 지금과 같고 Codex(app-server) · OpenCode(serve) · Crush(server) 와 같다.
 - 세션 소켓 프로토콜은 판 2(`SESSION_PROTOCOL` 2, JSON-RPC 알림 메서드 `session.event`, `src/events.mjs`, k78 `e6b6efe`)다.
-  - RPC(`src/session.mjs`): 기존 `session.snapshot` · `session.prompt`(`session.queue` 와 같음) · `session.configure` · `session.models` 에, 판 2 에서 `session.steer` · `session.queue` · `session.replace`(`{prompt, threadId}`) · `session.interrupt` · `session.permission`(`{requestId, decision, message}`, k76 · k77)과 `session.context`(k81 `386f8d0`)를 더했다. 아직 없는 RPC(`session.resume` 등)는 P4 로 둔다.
+  - RPC(`src/session.mjs`): 기존 `session.snapshot` · `session.prompt`(`session.queue` 와 같음) · `session.configure` · `session.models` 에, 판 2 에서 `session.steer` · `session.queue` · `session.replace`(`{prompt, threadId}`) · `session.interrupt` · `session.permission`(`{requestId, decision, message}`, k76 · k77)과 `session.context`(k81 `386f8d0`)를 더했다. P3b(k82)에서 `session.resumable`(`{limit}` → `{sessions: [{sessionId, summary, lastModified}]}`)과 `session.resume`(`{sdkSessionId, threadId}`)을 더했다. 계획의 `session.resume{sdkSessionId}` 에 `threadId`(기본값 `tui`)를 더했고, 이 폴더의 세션(`session.resumable` 의 최근 100개)이 아닌 `sdkSessionId` 와 이름이 아닌 `threadId` 는 -32602 로 거절한다(k89 검토 2번). `session.configure` 응답에 엔진이 받지 않은 키 `ignored` 를 더했고 저장은 받은 키만 한다(k89 검토 14번). 세션 목록 화면의 RPC 는 P4 로 둔다.
   - 이벤트(`src/events.mjs` `EVENTS` 15종): 기존 `turn.start` · `text.delta` · `tool.start` · `tool.end` · `turn.end`(`finish_reason` 추가) · `config.updated` · `peer.inbound` · `peer.rejected` 에, 판 2 에서 `turn.input` · `permission.request` · `permission.resolved` · `query.opened` · `query.closed` · `query.waiting` · `result`(`ask --output-format stream-json` 전용)을 더했고, 모든 이벤트와 `session.snapshot` 에 `protocol: 2` 를 싣는다(k76 · k77 · k78). 처음 계획의 `queue.changed` · `usage.updated` 이벤트는 만들지 않았다(k78 c3 · k81 c6 2절).
 - 옛 `src/tui.mjs` 의 코드는 옮기지 않는다.
 
@@ -248,6 +248,22 @@ Agent SDK 의 입력 `priority` 를 2026-12-16 에 실측했다(SDK 0.3.341, hai
 | Ctrl+L | 다시 그리기 |
 
 슬래시 명령: `/model`(`setModel()` 로 세션을 다시 띄우지 않고 바꾼다) · `/effort` · `/resume`(SDK `listSessions()`) · `/config`(API 키 · base URL · 한도. 옛 설정 폼을 대신한다) · `/sessions`.
+
+P3b(k82 c5, k89 검토 반영)가 7.4 · 7.5 와 다르게 정한 것:
+
+| 계획 | P3b | 이유 · 한계 |
+|---|---|---|
+| `/model` 만 `setModel()` | `/effort` 도 열린 query 에 적용한다(SDK `applyFlagSettings({ effortLevel })`). model · effort 는 query 를 다시 여는 기준(`_queryKey`)에서 뺐다 | 같은 `claude` 프로세스가 이어진다. 작업당 한도(기본 $0.50/task)가 있으면 비용을 쓴 query 는 작업마다 새로 열리므로 프로세스가 같은 것은 `--max-budget-usd 0` 일 때다 |
+| `/resume`(SDK `listSessions()`) | `listSessions()` 를 엔진 config 폴더를 `CLAUDE_CONFIG_DIR` 로 준 worker thread 에서 부른다. worker 는 답 · 오류 · 답 없는 종료 · 30 s 중 먼저 온 것에서 끝낸다. 턴이 도는 동안과 이 폴더의 세션이 아닌 id 는 거절한다. 고르면 그 스레드의 `allow_session` 허용을 비우고 상태 줄의 context 를 지운다. 비용 기준은 `~/.claude-peer/threads/*.json` 중 그 세션을 적은 파일의 `totalCostUsd` | 이 프로세스의 env 를 바꾸지 않는다. 스레드 파일에 없는 세션(card · `ask` 가 만든 것)을 이어 가면 첫 턴 비용에 그 세션의 앞선 비용이 들어간다 |
+| `/config`(키 · base URL · 한도) | 키 · base URL · 작업당 한도 · 최대 턴 · 최대 토큰과 동작 세 가지(세션에 적용 · `.env` 저장 · `config.json` 저장). 모델 · effort · 읽기 전용은 `/model` · `/effort` · Shift+Tab 이 갖는다. 키는 `*` 로(최대 40개, 줄 폭 안), 세션 키는 `apiKeyMasked` 로만 보인다. 한도 칸은 숫자만 받고, 세션이 받지 않은 값은 알리고 저장하지 않는다. 빈 base URL 은 지운다 | 저장은 `session.configure` 의 `persist` 그대로다(`saveEnvConfig`: 폴더 700 · 파일 600) |
+| `@` 파일 자동완성 | pi-tui `CombinedAutocompleteProvider` 대신 `src/chat-complete.mjs` 의 `ChatCompletions`. `/` · `~` · `..` 로 밖을 가리키면 빈 목록, 밖을 가리키는 심볼릭 링크는 빼고, 링크된 폴더는 목록에만 넣고 들어가지 않는다. 깊이 4 · 3,000개(한 폴더 안에서도) · `.git` · `node_modules` 제외. 제어 문자 · 양방향 서식 문자가 든 이름은 뺀다. 공백이 든 폴더는 `@"my dir/` 로 넣어 그 안을 이어 찾는다 | `CombinedAutocompleteProvider` 는 `fd` 실행 파일이 있어야 하고 `~/` · `/` · `../` 를 받는다 |
+| Tab: 목록이 없고 작업 중이면 queue | 목록이 있으면 고르기. 없고 작업 중이면 queue 하되, 승인 대화가 기다리는 동안과 목록이 아직 오지 않은 `@` · `/` 낱말 바로 뒤에서는 queue 하지 않는다. 쉬는 중이면 `@` 낱말에서만 목록을 연다 | pi-tui 기본은 아무 낱말이나 경로로 완성한다. 목록은 debounce · 폴더 읽기 뒤에 온다 |
+| 입력 chunk 규칙(자동완성 언급 없음) | 고를 때 지금 글의 prefix 가 목록의 prefix 와 같을 때만 그 목록의 항목을 넣는다. 다르면 지금 글로 바로 찾은 첫 항목을 넣고(`@` · 명령 이름 · `/effort`), 바로 찾을 수 없는 목록(`/model`)이면 글을 그대로 둔다 | pi-tui 는 목록을 비동기로 다시 받아, 같은 chunk 의 글자 뒤 Enter 가 옛 목록을 골랐다(k82 실측 `/conf@한글.md`, k89 실측 `/effort lowdefault `) |
+| Ctrl+R | 이 프로세스에서 보낸 입력만 찾는다(저장하지 않는다). 명령 입력도 들어간다. 검색어가 바뀌면 키를 처리하기 전에 가장 최근 일치로 돌아간다 | - |
+| Ctrl+G | `/bin/sh -c '<$VISUAL 또는 $EDITOR> "$1"'` 로 띄운다. 화면은 `stop({ preserveScreen })` · `start()` 로 이어 그린다. 편집기가 도는 동안 SIGINT 는 무시한다(SIGTERM · SIGHUP 은 그대로 끝낸다). 종료 코드가 0 이 아니거나 파일을 읽지 못하면 입력을 바꾸지 않는다 | 화면이 멈추면 터미널이 raw mode 가 아니어서 Ctrl+C 가 이 프로세스에도 SIGINT 로 간다 |
+| 7.3 「SDK 로 보내는 원문은 바꾸지 않는다」(k81 이 어겼다) | 입력 listener 의 NFC 변환을 지웠다. 편집기는 받은 그대로 갖고 render 만 NFC 로 그린다. 키 입력의 NFD(k86 검토 15번)도 같다 | 조합되지 않는 옛 낱자모를 붙여넣으면 줄이 넘칠 수 있다(k89 검토 16번, 고치지 않음) |
+| 계획에 없음 | 알 수 없는 `/낱말` 은 글로 보낸다. 승인 요청이 오면 열린 Panel 을 닫고, 응답을 기다리던 목록(`/model` · `/resume`)은 승인 대화가 있으면 열지 않는다. Ctrl+R · Ctrl+G 는 승인 대화 중에 받지 않는다 | `/Users/...` 경로 입력. 승인 대화의 숫자 키를 Panel 이 가져가지 않게 |
+| 계획에 없음(k82 c2 보안) | 승인 대화 머리 줄에 `tui` 가 아닌 스레드 이름을 `[이름]` 으로 보인다. 본문의 양방향 서식 문자와, 승인 대화에서는 보이지 않는 문자(U+200B ~ U+200D · U+2060 ~ U+2064 · U+FEFF)까지 `U+XXXX` 로 보인다. 승인 대화의 줄바꿈 축약은 공백 · 탭만 함께 지운다 | 본문의 ZWJ 는 이모지 연결에 쓰여 그대로 둔다 |
 
 ### 7.6 승인 대화(E3)
 
@@ -356,8 +372,8 @@ D="$TMPDIR/claude-peer-t0" && rm -rf "$D" && mkdir -p "$D" && cp ~/LOCAL/01-01_P
 | P1 | E1 · E2 · E3 · H2 | TUI 없이 세션 소켓으로 steer · queue · 중단을 보낸다. Bash 에서 `git push`(자격 증명 없는 원격)가 바로 실패한다 | `priority` 대응을 바꾸면 `docs/04-steer-probe.mjs` 의 `verdict` 가 달라지는지 본다 |
 | P2 | H1 · H3 · H4 | `ask --output-format stream-json` 의 마지막 줄이 `result`. `attach <card>` 로 붙고 steer 를 보낸다. `cards --json` 에 캐시 필드 | card 소켓을 끄면 attach 가 실패를 낸다 |
 | P3a | 새 TUI 대화 화면 · 상태 줄 · 승인 대화 · `session.context`(7.2 ~ 7.7, 세션 목록 · 슬래시 명령 제외, k81). 새 TUI 는 `claude-peer tui`, 옛 TUI 는 P5 까지 `tui --classic`(`attach` 는 P4 까지 옛 TUI) | 7.9절 | hardware cursor 이동을 끈다 |
-| P3b | 슬래시 명령(`/model` · `/effort` · `/resume` · `/config`) · 히스토리(Ctrl+R) · 외부 편집기(Ctrl+G) · `@`/`/` 자동완성 · 10줄 넘는 붙여넣기 접기 · 붙여넣은 원문 보존(7.4 · 7.5, k82, k81 뒤) | 7.9절 | 붙여넣기 접기 · 키 가림 · 원문 보존을 끈다 |
-| P4 | 세션 목록 화면 · attach · peek · `/sessions` · `session.resume`(아직 없는 RPC) | serve · card 세션이 목록에 보이고 attach 된다 | - |
+| P3b | 슬래시 명령(`/model` · `/effort` · `/resume` · `/config`) · 히스토리(Ctrl+R) · 외부 편집기(Ctrl+G) · `@`/`/` 자동완성 · 10줄 넘는 붙여넣기 접기 · 붙여넣은 원문 보존(7.4 · 7.5, k82, k81 뒤). 구현 · k89 검토 반영, 합치기 전 | 7.9절 | 붙여넣기 접기 · 키 가림 · 원문 보존을 끈다 |
+| P4 | 세션 목록 화면 · attach · peek · `/sessions`(`session.resume` 은 P3b 에서 만들었다) | serve · card 세션이 목록에 보이고 attach 된다 | - |
 | P5 | 옛 TUI 지움(`src/tui.mjs` · `test/tui-session.test.mjs`, `tui --classic` 제거), README, 0.4.0 | `git grep` 으로 옛 export 를 부르는 곳이 0건 | - |
 
 ## 9. 위험

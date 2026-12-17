@@ -133,15 +133,18 @@ const KEY_HINT = 'Enter send/steer · Tab queue · Esc stop · Shift+Tab mode ·
 // Lines a list (a picker, the history search's matches) shows at once.
 const LIST_ROWS = 8;
 
+// How long the models session.models answered are used again: /model's argument list asks at every key.
+const MODELS_CACHE_MS = 30_000;
+
 // The /config form's fields (the old TUI's Settings form, src/tui.mjs, without model, effort and
 // read-only: /model, /effort and Shift+Tab set those) and where each action saves (session.configure
 // persist: the user .env or the user config.json, as the old form).
 const CONFIG_FIELDS = Object.freeze([
   { key: 'apiKey', label: 'API key', secret: true },
   { key: 'baseUrl', label: 'Base URL' },
-  { key: 'maxBudgetUsd', label: 'Max budget (USD/task)' },
-  { key: 'maxTurns', label: 'Max turns' },
-  { key: 'maxTokens', label: 'Max tokens' },
+  { key: 'maxBudgetUsd', label: 'Max budget (USD/task)', number: true },
+  { key: 'maxTurns', label: 'Max turns', number: true },
+  { key: 'maxTokens', label: 'Max tokens', number: true },
 ]);
 const CONFIG_ACTIONS = Object.freeze([
   { persist: 'none', label: 'Apply to this session' },
@@ -165,21 +168,28 @@ class ChatInput extends Input {
   }
 }
 
-// The API key field of /config: one * per character (at most 40), never the key. The caret stays at
-// the end of the stars.
+// The API key field of /config: one * per character (at most 40, and no more than the line holds
+// after "> " and the caret), never the key. The caret stays at the end of the stars.
 class SecretInput extends Input {
   render(width) {
-    const stars = '*'.repeat(Math.min(this.getValue().length, 40));
+    const stars = '*'.repeat(Math.min(this.getValue().length, 40, Math.max(0, width - 3)));
     return [truncateToWidth(`> ${stars}${this.focused ? CURSOR_MARKER : ''}`, width)];
   }
 }
 
-// What a tool call is about, on one line: the file, the command or the pattern it was given.
+// What a tool call is about, on one line: the file, the command or the pattern it was given. Only
+// spaces and tabs next to a line break go with it: \s would take U+FEFF and others the permission
+// prompt shows as U+XXXX (displayText strict).
 function toolTarget(input) {
   if (!input || typeof input !== 'object') return '';
   const value = input.file_path ?? input.command ?? input.pattern ?? input.path ?? input.url ?? input.description;
   const text = typeof value === 'string' ? value : JSON.stringify(input);
-  return text.replace(/\s*\n\s*/g, ' ');
+  return oneLine(text, ' ');
+}
+
+// text on one line: each line break, with the spaces and tabs next to it, becomes joint.
+function oneLine(text, joint) {
+  return text.replace(/[ \t]*\r?\n[ \t]*/g, joint);
 }
 
 // One tool call: a line with its name, target and state; Ctrl+O shows its input and output under it.
@@ -506,7 +516,13 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
   };
   // input: a ChatInput or SecretInput the panel types into (it takes the keys and the hardware cursor,
   // so a Korean letter being composed is drawn at its caret, 7.4)
+  // A permission prompt that came while the panel waited (/model asks the session for the models)
+  // keeps the keys: the panel does not open.
   const openPanel = (next, input = null) => {
+    if (view.permissions.length) {
+      notify('Answer the permission prompt first, then run the command again');
+      return;
+    }
     view.panel = next;
     tui.setFocus(input ?? editor);
     render();
@@ -550,7 +566,15 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
     openPanel(picker);
   };
 
-  const modelItems = async () => {
+  // The models for /model: the known ones and those session.models answers, kept MODELS_CACHE_MS (or
+  // until the key or the base URL changes, CONFIG_UPDATED).
+  let modelsCache = null;
+  const modelItems = () => {
+    if (modelsCache && Date.now() - modelsCache.at < MODELS_CACHE_MS) return modelsCache.items;
+    modelsCache = { at: Date.now(), items: loadModelItems() };
+    return modelsCache.items;
+  };
+  const loadModelItems = async () => {
     const ids = KNOWN_MODELS.map((m) => ({ value: m.id, label: m.id, description: m.label }));
     try {
       const res = await clientConn.request('session.models', { limit: 50 });
@@ -580,6 +604,8 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
   const resume = async (sdkSessionId, summary = '') => {
     try {
       await clientConn.request('session.resume', { sdkSessionId, threadId: THREAD });
+      // the closed query's context use is not the resumed session's
+      view.context = null;
       addLine(dim(`(resumed session ${displayText(sdkSessionId)}${summary ? `: ${displayText(summary)}` : ''}; the next message continues it)`));
     } catch (err) {
       addLine(red(`[error] session.resume: ${displayText(err.message)}`));
@@ -595,7 +621,7 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
     }
     const items = sessions.map((x) => ({
       value: x.sessionId,
-      label: displayText(String(x.summary || '(no title)').replace(/\s+/g, ' ')),
+      label: displayText(oneLine(String(x.summary || '(no title)'), ' ')),
       description: `${new Date(x.lastModified).toLocaleString()} · ${x.sessionId.slice(0, 8)}`,
     }));
     openPicker('Resume a session', items, (item) => resume(item.value, item.label));
@@ -635,7 +661,12 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
         }
         if (matchesKey(data, 'enter') && data != '\n') {
           const text = form.input.getValue().trim();
-          if (text) form.draft[form.field.key] = text;
+          if (form.field.number && text && !Number.isFinite(Number(text))) {
+            notify(`${form.field.label} takes a number`);
+            return true;
+          }
+          // an empty field keeps the value, but an empty base URL clears it (the default endpoint)
+          if (text || form.field.key == 'baseUrl') form.draft[form.field.key] = form.field.number ? Number(text) : text;
           form.field = null;
           tui.setFocus(editor);
           render();
@@ -655,7 +686,11 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
           const patch = { ...form.draft };
           closePanel();
           configure(patch, row.persist).then((res) => {
-            if (res) notify(`settings applied${row.persist == 'none' ? '' : ` and saved (${row.persist == 'dotenv' ? 'user .env' : 'user config.json'})`}`);
+            if (!res) return;
+            // a value the session did not take (a limit below its minimum) is neither applied nor saved
+            const ignored = CONFIG_FIELDS.filter((f) => res.ignored?.includes(f.key)).map((f) => f.label);
+            const saved = row.persist == 'none' ? '' : ` and saved (${row.persist == 'dotenv' ? 'user .env' : 'user config.json'})`;
+            notify(`settings applied${saved}${ignored.length ? `; not taken: ${ignored.join(', ')}` : ''}`);
           });
           return true;
         }
@@ -676,25 +711,30 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
   const openSearch = () => {
     const input = new ChatInput({ prompt: 'search: ' });
     const search = { skip: 0, query: '' };
+    // a changed query starts again from the newest match; called before a key uses skip too, since the
+    // keys of one input chunk come before the next render
+    const syncQuery = () => {
+      if (input.getValue() == search.query) return;
+      search.query = input.getValue();
+      search.skip = 0;
+    };
     const matches = () => {
       const want = input.getValue().normalize('NFC').toLowerCase();
       return [...view.sent].reverse().filter((t) => t.normalize('NFC').toLowerCase().includes(want));
     };
     search.render = (width) => {
-      if (input.getValue() != search.query) {
-        search.query = input.getValue();
-        search.skip = 0;
-      }
+      syncQuery();
       const found = matches();
       const match = found[Math.min(search.skip, found.length - 1)];
       return [
         truncateToWidth(` ${bold('History search')} ${dim('Ctrl+R older · Enter use · Esc close')}`, width),
         ...input.render(width),
-        truncateToWidth(match === undefined ? dim(' (no match)') : ` ${displayText(match.replace(/\s*\n\s*/g, ' ⏎ '))} ${dim(`(${Math.min(search.skip, found.length - 1) + 1}/${found.length})`)}`, width),
+        truncateToWidth(match === undefined ? dim(' (no match)') : ` ${displayText(oneLine(match, ' ⏎ '))} ${dim(`(${Math.min(search.skip, found.length - 1) + 1}/${found.length})`)}`, width),
       ];
     };
     search.typing = () => true;
     search.key = (data) => {
+      syncQuery();
       if (matchesKey(data, 'ctrl+r')) {
         search.skip = Math.min(search.skip + 1, Math.max(0, matches().length - 1));
         render();
@@ -715,7 +755,9 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
 
   // Ctrl+G: the editor's text (pastes expanded) in $VISUAL or $EDITOR; what the file holds when the
   // editor exits replaces it. The screen stops while the editor owns the terminal and draws again from
-  // where it was afterwards (the editor of a terminal draws on the alternate screen).
+  // where it was afterwards (the editor of a terminal draws on the alternate screen). With the screen
+  // stopped the terminal is out of raw mode, so its Ctrl+C sends SIGINT to this process as well as to
+  // the editor: SIGINT is ignored until the editor exits. SIGTERM and SIGHUP still end the screen.
   const editExternally = () => {
     const command = process.env.VISUAL || process.env.EDITOR;
     if (!command) {
@@ -724,17 +766,29 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
     }
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-peer-edit-'));
     const file = path.join(dir, 'prompt.md');
+    const ignore = () => {};
     try {
       fs.writeFileSync(file, editor.getExpandedText(), { mode: 0o600 });
       tui.stop({ preserveScreen: true });
+      process.off('SIGINT', onSignal);
+      process.on('SIGINT', ignore);
       // through sh, as git runs $EDITOR: the value can carry arguments (code --wait)
       const run = spawnSync('/bin/sh', ['-c', `${command} "$1"`, 'sh', file], { stdio: 'inherit' });
+      process.off('SIGINT', ignore);
+      process.on('SIGINT', onSignal);
       tui.start();
       if (run.error || run.status !== 0) {
         notify(`The editor ended with ${run.error ? displayText(run.error.message) : `status ${run.status ?? run.signal}`}; the input is as it was`);
         return;
       }
-      editor.setText(fs.readFileSync(file, 'utf8').replace(/\n$/, ''));
+      let text;
+      try {
+        text = fs.readFileSync(file, 'utf8');
+      } catch (err) {
+        notify(`The edited file could not be read (${displayText(err.code || err.message)}); the input is as it was`);
+        return;
+      }
+      editor.setText(text.replace(/\n$/, ''));
       render();
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
@@ -769,12 +823,11 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
       run: () => notify('The session list (/sessions, Ctrl+T) is not in this version yet.'),
     },
   };
-  editor.setAutocompleteProvider(
-    new ChatCompletions({
-      cwd: snapshot.cwd || process.cwd(),
-      commands: Object.entries(COMMANDS).map(([name, c]) => ({ name, description: c.description, argumentHint: c.argumentHint, args: c.args })),
-    }),
-  );
+  const completions = new ChatCompletions({
+    cwd: snapshot.cwd || process.cwd(),
+    commands: Object.entries(COMMANDS).map(([name, c]) => ({ name, description: c.description, argumentHint: c.argumentHint, args: c.args })),
+  });
+  editor.setAutocompleteProvider(completions);
 
   // Runs text as a slash command when it names one: true. A command is not sent to the model.
   const runCommand = (text) => {
@@ -903,6 +956,7 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
         return;
       case EVENTS.CONFIG_UPDATED:
         if (evt.settings) view.settings = { ...evt.settings };
+        if (evt.changed?.some((k) => k == 'apiKey' || k == 'baseUrl')) modelsCache = null;
         render();
         return;
       case EVENTS.PEER_INBOUND:
@@ -993,8 +1047,19 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
       clientConn.request('session.interrupt', { threadId: THREAD }).catch((err) => addLine(red(`[error] session.interrupt: ${displayText(err.message)}`)));
       return { consume: true };
     }
-    // Tab chooses from the completion list when there is one (the editor's), else queues while working
-    if (matchesKey(data, 'tab') && view.working() && !view.instructing && !editor.isShowingAutocomplete() && editor.getText().trim()) {
+    // Tab chooses from the completion list when there is one (the editor's), else queues while working.
+    // Not while a permission prompt waits (the draft is not for the turn yet), nor after a word the
+    // list is for (@alp, /mo): its list comes a moment after the keys (a debounce, a folder read).
+    const cursor = editor.getCursor();
+    if (
+      matchesKey(data, 'tab') &&
+      view.working() &&
+      !request &&
+      !view.instructing &&
+      !editor.isShowingAutocomplete() &&
+      !completions.completing(editor.getLines(), cursor.line, cursor.col) &&
+      editor.getText().trim()
+    ) {
       // expanded: a pasted text shows as a marker in getText; a paste of blank lines sends nothing
       const text = editor.getExpandedText();
       if (!text.trim()) return { consume: true };

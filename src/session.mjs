@@ -285,6 +285,9 @@ export class SessionHost {
       // [{ sessionId, summary, lastModified }] }, newest first.
       case 'session.resumable': {
         const { limit = 20 } = params;
+        if (typeof this.engine.resumableSessions !== 'function') {
+          throw Object.assign(new Error('session.resumable is not taken by this session: its engine lists no sessions'), { code: -32601 });
+        }
         return { sessions: await this.engine.resumableSessions({ limit }) };
       }
       // A thread's next turn resumes the SDK session sdkSessionId (EngineTaskRunner resumeSession).
@@ -292,6 +295,9 @@ export class SessionHost {
         const { sdkSessionId, threadId = this.threadId } = params;
         if (!this.configurable) {
           throw Object.assign(new Error('session.resume is not taken by this session: its session comes from its command line'), { code: -32601 });
+        }
+        if (typeof this.engine.resumeSession !== 'function') {
+          throw Object.assign(new Error('session.resume is not taken by this session: its engine resumes no sessions'), { code: -32601 });
         }
         return await this.engine.resumeSession(threadId, sdkSessionId);
       }
@@ -306,12 +312,15 @@ export class SessionHost {
         for (const k of ALLOWED_KEYS) {
           if (rawPatch[k] !== undefined) safePatch[k] = rawPatch[k];
         }
-        this.engine.updateSettings(safePatch);
+        // only what the engine took is saved: a value it left as it was (maxBudgetUsd "abc") is
+        // answered in ignored, and the files keep theirs
+        const { changed } = this.engine.updateSettings(safePatch);
+        const ignored = Object.keys(safePatch).filter((k) => !changed.includes(k));
         // ask belongs to this session only: no config file reads it.
-        const { ask, ...persisted } = safePatch;
+        const persisted = Object.fromEntries(Object.entries(safePatch).filter(([k]) => k !== 'ask' && changed.includes(k)));
         if (persist === 'dotenv') saveEnvConfig(persisted);
         else if (persist === 'user') saveUserConfig(persisted);
-        return { settings: this.engine.getSettings(), persisted: persist };
+        return { settings: this.engine.getSettings(), persisted: persist, ignored };
       }
       case 'session.models': {
         const { limit = 20 } = params;

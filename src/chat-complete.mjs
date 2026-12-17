@@ -15,16 +15,28 @@ const SEARCH_MAX_DEPTH = 4;
 const SEARCH_MAX_ENTRIES = 3000;
 const SUGGESTIONS_MAX = 20;
 
-// `@` and what follows it up to the cursor, when it starts a word: '@' then the query.
-const AT_TOKEN = /(?:^|\s)@(\S*)$/u;
+// `@` and what follows it up to the cursor, when it starts a word: '@' then the query. A query that
+// starts with a quote runs to the cursor, spaces and all: a folder with a space is put in the editor as
+// @"my dir/ (completionValue), and what is typed after it goes on searching in that folder.
+const AT_TOKEN = /(?:^|\s)@("[^"]*|\S*)$/u;
 
 // Names compared as the user sees them: a typed query is NFC, a file name on macOS is NFD.
 const comparable = (text) => text.normalize('NFC').toLowerCase();
 
-// Whether target (a real path) is the folder root or inside it.
+// Whether target (a real path) is the folder root or inside it. A name that only starts with two dots
+// (..notes) is inside.
 function inside(root, target) {
   const rel = path.relative(root, target);
-  return rel == '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  return rel == '' || (rel != '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+// Whether file (a real path) is a folder; null when it is gone (removed after its folder was read).
+function isFolder(file) {
+  try {
+    return fs.statSync(file).isDirectory();
+  } catch {
+    return null;
+  }
 }
 
 function realPath(file) {
@@ -49,16 +61,19 @@ function entriesOf(root, dir, dirents) {
     }
     const target = realPath(path.join(dir, entry.name));
     if (!target || !inside(root, target)) continue;
+    const isDirectory = isFolder(target);
+    if (isDirectory === null) continue;
     // a linked folder is listed but not searched: it can lead back to a folder already read
-    out.push({ name: entry.name, isDirectory: fs.statSync(target).isDirectory(), followed: false });
+    out.push({ name: entry.name, isDirectory, followed: false });
   }
   return out;
 }
 
-// The value put in the editor for a path: @path, quoted when it has a space.
+// The value put in the editor for a path: @path, quoted when it has a space. A folder's quote is left
+// open (@"my dir/), so the search goes on in it as its names are typed (AT_TOKEN).
 function completionValue(rel, isDirectory) {
-  const value = isDirectory ? `${rel}/` : rel;
-  return /\s/u.test(value) ? `@"${value}"` : `@${value}`;
+  if (!/\s/u.test(rel)) return isDirectory ? `@${rel}/` : `@${rel}`;
+  return isDirectory ? `@"${rel}/` : `@"${rel}"`;
 }
 
 // The files and folders for the query after `@`, as a generator: it yields each folder it reads and is
@@ -88,6 +103,8 @@ function* fileSearch(root, query) {
   while (queue.length && read < SEARCH_MAX_ENTRIES) {
     const { dir, rel, depth } = queue.shift();
     for (const entry of entriesOf(root, dir, yield dir)) {
+      // one folder can hold more than SEARCH_MAX_ENTRIES
+      if (read >= SEARCH_MAX_ENTRIES) break;
       read += 1;
       if (SKIPPED_DIRS.has(entry.name)) continue;
       const file = rel ? `${rel}/${entry.name}` : entry.name;
@@ -173,18 +190,38 @@ export class ChatCompletions {
     return items.length ? { items, prefix: context.argument } : null;
   }
 
+  // The prefix a list for context replaces: the one getSuggestions gives with it.
+  _prefix(context) {
+    if (context.at !== undefined) return `@${context.at}`;
+    return context.items ? context.prefix : context.argument;
+  }
+
+  // Whether the text before the cursor is one this provider completes (an `@` word, a command name, a
+  // command's argument): Tab there is for the list, which may not have come yet (src/chat-tui.mjs).
+  completing(lines, cursorLine, cursorCol) {
+    const context = this._context(lines, cursorLine, cursorCol);
+    return Boolean(context && (context.at !== undefined || context.items?.length || context.spec));
+  }
+
   // The editor asks for the list again as the text changes, but the answer comes after the keys of the
   // same input chunk: a word and Enter in one chunk (an IME commits the last syllable with the Enter,
-  // 7.4) find the list made for the text before them. So the chosen item is taken only when the text
-  // before the cursor still ends with the list's prefix. Otherwise the first item for the text as it is
-  // now is taken, found at once (a command's argument list, which may ask the session, is not), or
-  // nothing.
+  // 7.4) find the list made for the text before them. So the chosen item is taken only when the prefix
+  // of the text as it is now is the list's prefix: the list was made for this text. Otherwise the first
+  // item for the text as it is now is taken, found at once, or the text stays as it is. A command's
+  // argument list that asks the session (/model) is not found at once.
   applyCompletion(lines, cursorLine, cursorCol, item, prefix) {
-    const before = (lines[cursorLine] || '').slice(0, cursorCol);
-    if (before.endsWith(prefix)) return this._apply(lines, cursorLine, cursorCol, item, prefix);
     const context = this._context(lines, cursorLine, cursorCol);
-    const fresh = context?.at !== undefined ? { items: searchFilesNow(this.root, context.at), prefix: `@${context.at}` } : context?.items ? context : null;
-    return fresh?.items.length ? this._apply(lines, cursorLine, cursorCol, fresh.items[0], fresh.prefix) : { lines, cursorLine, cursorCol };
+    if (context && this._prefix(context) == prefix) return this._apply(lines, cursorLine, cursorCol, item, prefix);
+    const fresh = context ? this._itemsNow(context) : [];
+    return fresh.length ? this._apply(lines, cursorLine, cursorCol, fresh[0], this._prefix(context)) : { lines, cursorLine, cursorCol };
+  }
+
+  // The items for context found without waiting: [] when they need a wait.
+  _itemsNow(context) {
+    if (context.at !== undefined) return searchFilesNow(this.root, context.at);
+    if (context.items) return context.items;
+    const items = context.spec.args?.(context.argument);
+    return Array.isArray(items) ? items : [];
   }
 
   _apply(lines, cursorLine, cursorCol, item, prefix) {
