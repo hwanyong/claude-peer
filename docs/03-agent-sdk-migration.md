@@ -637,11 +637,12 @@ steer-probe 의 첫 실행은 `cost=` 를 더하기 전이라 비용이 남지 �
 | 항목 | 정한 값 | 근거 |
 |---|---|---|
 | 입력 전달 | steer `next`, queue `later`, replace `now`, 중단만 할 때 `interrupt()`. 턴이 돌지 않으면 셋 다 턴을 시작한다 | 개선 계획 5절 · 10절 3 |
+| 설정이 다른 query 에 온 입력 | steer 는 query 를 연 설정(아래 「설정이 바뀐 뒤」의 값)이 이 작업의 설정과 같을 때만 진행 중인 턴에 들어간다. 다르면 queue 와 같이 턴이 끝나기를 기다린 뒤 이 작업의 설정으로 resume 한 새 query 에서 돈다. replace 는 진행 중인 턴을 `interrupt()` 로 멈추고(그 턴의 입력은 `stopReason` `interrupted`) 같은 방법으로 새 query 에서 돈다 | read-only 작업이 쓰기 도구가 있는 query 에서 돌면 안 된다(security-guidance 플러그인의 검토가 찾았다). 설정이 다른 query 에는 `'now'` 를 보낼 수 없으므로 replace 는 `interrupt()` 로 멈춘다 |
 | 턴과 입력의 대응 | 입력 uuid 를 result 의 `user_message_uuids` 와 맞춘다. 맞는 uuid 가 없는 result 는 백그라운드 명령의 알림 턴이다 | 위 실측 |
 | idle 닫기 | `--query-idle` 기본 300초. 턴도 백그라운드 명령도 없을 때부터 센다. 닫을 때는 입력만 닫는다 | 개선 계획 3절: idle 1분 148 MB · 5분 153 MB, 같은 query 의 다음 턴 첫 바이트 655 ms, resume 868 ~ 971 ms. 300초는 약 150 MB 로 턴마다 약 0.3초를 줄인다. 입력을 닫아도 백그라운드 명령이 죽지 않는다(위 실측) |
-| `loadConfig` 없이 만든 `EngineTaskRunner` | `queryIdleSec` 기본 0 | 라이브러리 호출과 `test/` 가 러너를 닫지 않는다. 300이면 `test/bridge.test.mjs` 가 305초 걸렸다(0 이면 5초) |
+| `loadConfig` 없이 만든 `EngineTaskRunner` | `queryIdleSec` 기본 0. 0 이면 턴이 끝날 때 query 를 닫고, 턴도 백그라운드 명령도 없으면 `runTask` 가 `claude` 자식이 끝난 뒤 돌아온다 | 라이브러리 호출과 `test/` 가 러너를 닫지 않는다. 300이면 `test/bridge.test.mjs` 가 305초 걸렸다(0 이면 5초). 자식이 끝나기 전에 돌아오면 호출한 쪽이 지운 폴더에 자식이 아직 쓸 수 있다: `test/context.test.mjs` 의 afterEach `fs.rmSync` 가 한 번 `ENOTEMPTY` 로 실패했다. 0.3.1 의 `runTask` 는 자식이 끝난 뒤 돌아왔다 |
 | 동시 query 상한 | `--max-queries` 기본 4. 넘으면 다른 thread 의 idle query 가운데 가장 오래 쓰지 않은 것을 닫고, 없으면 기다린다(거절하지 않는다) | query 하나 176 ~ 187 MB(2절), 4개 약 750 MB. 거절하면 peer 는 그 메시지를 다시 보낼 수단이 없다 |
-| 비용 상한이 있는 작업 | 턴을 시작하는 작업이 query 가 이미 비용을 썼으면 그 query 를 닫고(턴과 백그라운드 명령이 끝난 뒤) resume 한 새 query 로 간다 | `maxBudgetUsd` 를 query 전체로 세므로(위 실측) 작업마다 상한을 주려면 query 가 작업마다 따로여야 한다. 기본 `--max-budget-usd` 0.50 인 serve · tui 는 그래서 턴마다 resume 한다. steer · queue · replace 는 진행 중인 턴에 그대로 들어간다 |
+| 비용 상한이 있는 작업 | 턴을 시작하는 작업이 query 가 이미 비용을 썼으면 그 query 를 닫고(턴과 백그라운드 명령이 끝난 뒤) resume 한 새 query 로 간다 | `maxBudgetUsd` 를 query 전체로 세므로(위 실측) 작업마다 상한을 주려면 query 가 작업마다 따로여야 한다. 기본 `--max-budget-usd` 0.50 인 serve · tui 는 그래서 턴마다 resume 한다. steer · queue · replace 는 설정이 같으면 진행 중인 턴에 그대로 들어간다 |
 | 설정이 바뀐 뒤 | model · effort · 한도 · 키 · base URL · read-only · peer_send 유무가 query 를 연 값과 다르면 위와 같이 닫고 resume 한다 | query 옵션은 연 뒤 바꿀 수 없다 |
 | serve | thread 마다 query. 같은 thread 의 후속 메시지는 steer(`delivery: 'steer'`), 다른 thread 는 동시에 돈다. 한 턴에 들어간 메시지들에는 같은 sender · `thread_id` 로 답을 한 번만 보낸다(contract 의 `task.complete` 는 메시지마다) | 개선 계획 6절 E1 |
 | card | 코멘트는 지금처럼 턴 사이에만 `--between-turns` 로 받는다. 작업마다 남은 한도로 query 를 새로 연다 | card 의 `--max-turns` 는 세션 전체로 세는데 Claude Code 는 턴마다 센다(위 실측). 진행 중인 턴에 넣으려면 턴 중에 `--between-turns` 명령을 돌려야 하고 그러면 uk 계약(출력 · 종료 코드 4)의 뜻이 바뀐다. card 의 세션 소켓은 H3 이다 |
@@ -674,11 +675,15 @@ steer-probe 의 첫 실행은 `cost=` 를 더하기 전이라 비용이 남지 �
 | 6 Bash 백그라운드 | `node c6.mjs <cli>`(`ask`, `BASH_DEFAULT_TIMEOUT_MS=3000`, `sleep 6`) · `node c5.mjs bg`(serve) | ask: 4.4초에 `ANSWER r2 []`, 7.5초에 `ANSWER r3 []` 와 `background turns=1`. `--json` 은 `"text": "ANSWER r2 []"` 와 `background` 배열. serve: 답 `ANSWER r2 []` 뒤 `[background command ended] ANSWER r3 []` | HEAD `a1d5acb` 의 `ask`: 7.7초에 `ANSWER r3 []` 하나(앞 턴의 답이 알림 턴 답으로 바뀜) |
 | 7 옛 TUI | `node c7.mjs`: `claude-peer attach <세션>` 을 Python `pty.fork` 로 띄워 입력 | `You > hello from attach` · `ANSWER r1 [hello from attach]` 가 화면에 있고 세션 로그에 `turn.start turn.end`. HEAD `a1d5acb` 로 돌려도 같다 | - |
 | 8 실제 API | `node c8.mjs`(haiku, `--max-budget-usd 0.1`) | `text=a-word b-word c-word d-word STEERED`, `delivered=steered sameTurn=true`, Read 4번, $0.0017 | - |
+| 자식 종료 대기 | `node c10.mjs 5`: `loadConfig` 없이 만든 러너(queryIdleSec 0)로 작업 다섯 번, `runTask` 가 돌아온 순간 `claude` 자식 수를 센다 | 다섯 번 모두 `claude children at return=0`(606 ~ 932 ms). `npm test` 다섯 번 모두 종료 코드 0, 59개 통과 | `_closeQuiet` 호출을 뺀 판: 다섯 번 모두 `claude children at return=1`(358 ~ 375 ms). 같은 판으로 `node --test test/context.test.mjs` 를 여섯 번 돌렸을 때는 `ENOTEMPTY` 가 다시 나지 않았다(간헐) |
+| readOnly 와 steer · replace | `node c11.mjs steer` · `node c11.mjs replace`(`--max-budget-usd 0`): `session.queue`(`SCRIPT:read4`), 첫 `tool.start` 뒤 `session.configure` 로 readOnly 를 켜고 `SCRIPT:bash:1` 입력을 steer · replace | steer: 앞 턴 `ANSWER r5 []`, 입력은 다른 턴(`delivered=started`), 이벤트 `query.closed(settings) query.opened turn.start[steer]`, Bash 의 tool_result 는 `No such tool available: Bash. Bash is disabled for this session`. replace: 앞 턴 `stop=interrupted`, 새 query 에서 같은 거부 | 키 비교를 뺀 판의 steer: 두 입력이 같은 턴(`delivered=steered`), 이벤트 `turn.input[steer]`, Bash 의 tool_result `slept`(쓰기 query 에서 실행됨) |
 | card | `node c9.mjs <cli>`(`SCRIPT:bash:6` 카드) | `working` → 5.1초에 `costUsd` 0.0000105(첫 턴) → 8.1초에 `done` · `finished` · 0.0000175. 상태 파일 키가 HEAD 와 같다 | HEAD: 7.9초에 `done` · 0.0000175 |
 
-`npm test` 종료 코드 0, 59개 통과(사례 수 그대로).
+`npm test` 종료 코드 0, 59개 통과(사례 수 그대로). 확인 1 ~ 3 은 위 두 가지를 고친 뒤 다시 돌렸고 결과가 같았다.
 
 #### 남은 것
+
+- 쓰기 도구가 있던 SDK 세션을 read-only query 로 resume 하면, 모의 API 가 받은 요청의 `tools` 에 Write · Edit · Bash 가 남는다. 그 query 에서 Bash 를 부르면 Claude Code 가 `No such tool available: Bash` 로 거부했다(`node c13.mjs`). HEAD `a1d5acb` 에서 턴 사이에 `/readonly on` 으로 바꿔도 같았다. 그래서 확인 「readOnly 와 steer · replace」 는 요청의 `tools` 가 아니라 tool_result 로 판정했다.
 
 - `docs/04-steer-probe.mjs` 는 다시 돌리지 않았다. 확인 1 의 깬 판이 대신 `priority` 대응을 바꾸면 결과가 달라지는 것을 보였고, 확인 8 이 실제 API 의 steer 를 한 번 보였다.
 - 모의 API 의 요청 2번째는 steer 보다 먼저 나갔다. 세션 소켓의 `tool.start` 이벤트가 오는 동안 Read 가 끝나고 다음 요청이 나갔기 때문이다. steer 는 「진행 중인 턴의 다음 모델 호출」이 아니라 「그 뒤의 모델 호출」에 들어갈 수 있다.

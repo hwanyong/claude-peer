@@ -601,6 +601,17 @@ export class EngineTaskRunner {
     return !live.busy && live.backgroundTasks === 0 && !live.inputEnded;
   }
 
+  // Closes the thread's query if nothing runs in it and waits for its claude child to exit.
+  async _closeQuiet(thread, live) {
+    if (thread.live === live && EngineTaskRunner._quiet(live)) {
+      clearTimeout(thread.idleTimer);
+      thread.idleTimer = null;
+      live.endInput();
+      this._emit({ type: 'query.closed', threadId: thread.id, reason: 'idle', idleSec: 0 });
+    }
+    if (live.inputEnded) await live.ended;
+  }
+
   // After a query's turn or background commands changed: wakes the tasks waiting for the thread to be
   // quiet or for a free query, and starts or stops the idle timer.
   _settle(thread) {
@@ -661,9 +672,14 @@ export class EngineTaskRunner {
     const key = this._queryKey(readOnly);
     const live = thread.live;
     if (live && !live.inputEnded) {
-      if (delivery === 'steer' && live.busy) return live;
+      // A steer goes into the running turn only when the query was opened with this task's settings: a
+      // read-only task never runs in a query opened with the write tools.
+      if (delivery === 'steer' && live.busy && thread.key === key) return live;
       const spent = this.maxBudgetUsd > 0 && (live.spentUsd ?? thread.openCost) > thread.openCost;
       if (thread.key === key && !spent) return live;
+      // A replace stops the running turn (its inputs get stopReason 'interrupted'); steer and queue wait
+      // for it. The task then runs in a query opened with its own settings, resuming the session.
+      if (delivery === 'replace' && live.busy) await live.interrupt();
       if (live.busy || live.backgroundTasks > 0) await new Promise((resolve) => thread.quietWaiters.push(resolve));
       live.endInput();
       this._emit({ type: 'query.closed', threadId: thread.id, reason: spent ? 'budget' : 'settings' });
@@ -852,6 +868,10 @@ export class EngineTaskRunner {
         continue;
       }
       const result = out.task ?? this._turnResult(thread, out);
+      // With queryIdleSec 0 the query closes when its turn ends, and the task resolves once its claude
+      // child has exited, as before the query outlived a task: a caller can then remove the child's
+      // folders. A query still running a turn or a background command stays open.
+      if (this.queryIdleMs == 0) await this._closeQuiet(thread, live);
       return { ...result, delivered: result.turnId && result.turnId !== uuid ? 'steered' : 'started' };
     }
   }

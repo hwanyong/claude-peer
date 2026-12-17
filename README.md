@@ -184,7 +184,7 @@ Each thread keeps one SDK query (one `claude` child) while it has work, so input
 
 - `--max-queries`: queries running at once. A query's `claude` child takes 176 to 187 MB. Past the limit, the least recently used query with nothing running is closed; when every query is running, the task waits (event `query.waiting`). This is not `--max-threads`, which counts the threads of the thread file.
 - `--query-idle`: seconds a query stays open with no turn and no background command running. Then its input is closed, and the thread's next input resumes its SDK session (event `query.closed`). `0` closes it when its turn ends.
-- With a per-task budget (`--max-budget-usd` above 0), a task that starts a turn gets a query of its own: Claude Code counts the budget over a whole query. Steering into a running turn still works.
+- With a per-task budget (`--max-budget-usd` above 0), a task that starts a turn gets a query of its own: Claude Code counts the budget over a whole query. Steering into a running turn with the same settings still works.
 
 How an input goes into a running turn of its thread:
 
@@ -195,7 +195,7 @@ How an input goes into a running turn of its thread:
 | replace | `session.replace` | - | The running turn stops (`stopReason` `replaced`) and the input runs instead |
 | interrupt | `session.interrupt` | - | The running turn stops (`stopReason` `interrupted`) |
 
-With no turn running, steer, queue and replace all start a turn. Each method takes `{ prompt, threadId }` (`threadId` defaults to `tui`; `session.interrupt` takes only `threadId`) and answers with the result of the turn the prompt went into, with `delivered` (`started` or `steered`) and `turnId`.
+With no turn running, steer, queue and replace all start a turn. A steer goes into a running turn only if the turn's query was opened with the same settings (read-only, model, limits); otherwise it waits for the turn to end and runs in a new query with its own settings, and a replace stops the running turn (`stopReason` `interrupted`) first. Each method takes `{ prompt, threadId }` (`threadId` defaults to `tui`; `session.interrupt` takes only `threadId`) and answers with the result of the turn the prompt went into, with `delivered` (`started` or `steered`) and `turnId`.
 
 **Bash commands moved to the background.** Claude Code moves a Bash command that runs past its timeout (`BASH_DEFAULT_TIMEOUT_MS`, 120000 ms by default) to the background; when it ends, Claude Code runs one more turn to answer it. That turn's answer does not replace the task's answer:
 
@@ -568,7 +568,7 @@ claude-peer doctor --json   # read_only, allow_write, accept_from
 
 - `--max-queries`: 동시에 도는 query 수. query 하나의 `claude` 자식이 176 ~ 187 MB 다. 상한에 이르면 아무것도 돌지 않는 query 가운데 가장 오래 쓰지 않은 것을 닫고, 모든 query 가 돌고 있으면 작업이 기다린다(이벤트 `query.waiting`). 스레드 파일의 스레드 수인 `--max-threads` 와 다른 값이다.
 - `--query-idle`: 턴도 백그라운드 명령도 돌지 않는 query 를 열어 두는 초. 지나면 입력을 닫고, 그 스레드의 다음 입력이 SDK 세션을 resume 한다(이벤트 `query.closed`). `0` 이면 턴이 끝날 때 닫는다.
-- 작업당 비용 상한(`--max-budget-usd` 가 0 보다 큼)이 있으면 턴을 시작하는 작업마다 query 를 따로 연다. Claude Code 가 상한을 query 전체로 세기 때문이다. 진행 중인 턴에 steer 하는 것은 그대로 된다.
+- 작업당 비용 상한(`--max-budget-usd` 가 0 보다 큼)이 있으면 턴을 시작하는 작업마다 query 를 따로 연다. Claude Code 가 상한을 query 전체로 세기 때문이다. 설정이 같은 진행 중인 턴에 steer 하는 것은 그대로 된다.
 
 입력이 그 스레드의 진행 중인 턴에 들어가는 방식:
 
@@ -579,7 +579,7 @@ claude-peer doctor --json   # read_only, allow_write, accept_from
 | replace | `session.replace` | - | 진행 중인 턴을 멈추고(`stopReason` `replaced`) 이 입력을 돌린다 |
 | interrupt | `session.interrupt` | - | 진행 중인 턴을 멈춘다(`stopReason` `interrupted`) |
 
-돌고 있는 턴이 없으면 steer · queue · replace 모두 턴을 시작한다. 각 메서드는 `{ prompt, threadId }` 를 받고(`threadId` 기본값 `tui`, `session.interrupt` 는 `threadId` 만), 입력이 들어간 턴의 결과를 `delivered`(`started` 또는 `steered`) · `turnId` 와 함께 돌려준다.
+돌고 있는 턴이 없으면 steer · queue · replace 모두 턴을 시작한다. steer 는 진행 중인 턴의 query 가 같은 설정(read-only · 모델 · 한도)으로 열렸을 때만 그 턴에 들어간다. 설정이 다르면 그 턴이 끝나기를 기다려 자기 설정의 새 query 에서 돌고, replace 는 진행 중인 턴을 먼저 멈춘다(`stopReason` `interrupted`). 각 메서드는 `{ prompt, threadId }` 를 받고(`threadId` 기본값 `tui`, `session.interrupt` 는 `threadId` 만), 입력이 들어간 턴의 결과를 `delivered`(`started` 또는 `steered`) · `turnId` 와 함께 돌려준다.
 
 **백그라운드로 옮겨진 Bash 명령.** Claude Code 는 시간 제한(`BASH_DEFAULT_TIMEOUT_MS`, 기본 120000 ms)을 넘긴 Bash 명령을 백그라운드로 옮기고, 그 명령이 끝나면 턴을 하나 더 돈다. 그 턴의 답은 작업의 답을 바꾸지 않는다.
 
