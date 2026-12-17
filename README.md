@@ -200,7 +200,7 @@ With no turn running, steer, queue and replace all start a turn. A steer goes in
 **Bash commands moved to the background.** Claude Code moves a Bash command that runs past its timeout (`BASH_DEFAULT_TIMEOUT_MS`, 120000 ms by default) to the background; when it ends, Claude Code runs one more turn to answer it. That turn's answer does not replace the task's answer:
 
 - `serve`: sent to the sender of the thread's latest message that expected an outcome, as one more message on the same `thread_id`, starting with `[background command ended]`.
-- `ask`: printed after the task's answer once the command ends; `ask` waits for it. `--json` prints one object with a `background` array and `usage_total` summed across all turns including background turns (`input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `cache_hit_ratio`; existing `usage` and `background[].usage` keep their per-turn shape; see [docs/executor-contract.md](docs/executor-contract.md)).
+- `ask`: printed after the task's answer once the command ends; `ask` waits for it. `--json` prints one object with a `background` array and `usage_total` summed across all turns including background turns (`input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `cache_hit_ratio`; existing `usage` and `background[].usage` keep their per-turn shape; see [docs/executor-contract.md](docs/executor-contract.md)). `--output-format stream-json` writes that turn's events and its `result` after the task's `result`.
 - attach, `tui`: shown as its own turn (`turn.start` and `turn.end` with `origin: "background"`).
 - `card`: its cost is in `costUsd` and its tokens are in `usage`; the state is written after it ends. The existing state file and `cards --json` fields and the exit codes are unchanged.
 
@@ -218,6 +218,20 @@ A third permission mode beside read-only and write: the write tools (`Write`, `E
 - A refusal goes to the model as the tool's result (`The user denied this Write call.`; with an instruction, `... and said: <message>`). The task result's `denials` counts the tool calls refused in the turn, by the user or by the path guard.
 - `session.snapshot` lists the requests still waiting in `pendingPermissions`.
 - `ask` ends with an exit code for each reason, adds accumulated token totals and `cache_hit_ratio` as `usage_total` in `--json` (keeping per-turn `usage`), and appends that turn's `cache=<ratio>` to each stderr summary line (whole-run ratio is in `--json` `usage_total.cache_hit_ratio`); see [docs/executor-contract.md](docs/executor-contract.md).
+
+### `ask` output (`--output-format`)
+
+| `--output-format` | stdout |
+|---|---|
+| `text` (default) | The answer |
+| `json` (same as `--json`) | One JSON object: the task result with `finish_reason` and `background` |
+| `stream-json` | One event per line (JSON Lines) as the turn runs: `turn.start`, `text.delta`, `tool.start`, `tool.end`, `turn.end`, then a `result` event with `finish_reason`, `usage`, `cost_usd` and `session_id`. The last line is always a `result` |
+
+```bash
+claude-peer ask "Summarize src/events.mjs" --output-format stream-json | jq -c 'select(.type == "result")'
+```
+
+Every event has `protocol` (the session socket protocol version, now `2`). The events are the session socket's (`src/events.mjs`); the SDK's messages are not passed through. The event list, the `result` fields and the exit codes are in [docs/executor-contract.md](docs/executor-contract.md) sections 6 and 7.
 
 ### Network limits
 
@@ -423,7 +437,7 @@ peer-bridge (`pbridged`) is a local broker that lets multiple AI coding agents (
 - Plan: [docs/01-plan.md](docs/01-plan.md)
 - Dogfooding evaluation report: [docs/02-dogfood-report.md](docs/02-dogfood-report.md)
 - Move to the Claude Agent SDK: [docs/03-agent-sdk-migration.md](docs/03-agent-sdk-migration.md)
-- `ask` finish reasons and exit codes: [docs/executor-contract.md](docs/executor-contract.md)
+- `ask` finish reasons and exit codes, session socket events, `ask --output-format stream-json`: [docs/executor-contract.md](docs/executor-contract.md)
 - Tests: `npm test`
 
 ### Library exports (`src/index.mjs`)
@@ -443,6 +457,7 @@ peer-bridge (`pbridged`) is a local broker that lets multiple AI coding agents (
 | `TASK_DELIVERIES` | `src/engine-runner.mjs` | `['steer', 'queue', 'replace']`, the `delivery` values of `EngineTaskRunner.runTask` |
 | `finishReason` | `src/engine-runner.mjs` | The finish reason of a task result (`ask`'s `finish_reason`, the card's `exitReason`; [docs/executor-contract.md](docs/executor-contract.md)) |
 | `summarizeUsage`, `formatCacheHitRatio` | `src/engine-runner.mjs` | Sums Anthropic token usage fields across turns, computes `cache_hit_ratio`, and formats `cache=<ratio>` for summary lines ([docs/executor-contract.md](docs/executor-contract.md)) |
+| `EVENTS`, `EVENT_FIELDS`, `SESSION_PROTOCOL`, `SESSION_EVENT_METHOD` | `src/events.mjs` | Names and fields of the session socket events, the protocol version, and the notification method that carries them ([docs/executor-contract.md](docs/executor-contract.md) section 6) |
 
 ## License
 
@@ -602,7 +617,7 @@ claude-peer doctor --json   # read_only, allow_write, accept_from
 **백그라운드로 옮겨진 Bash 명령.** Claude Code 는 시간 제한(`BASH_DEFAULT_TIMEOUT_MS`, 기본 120000 ms)을 넘긴 Bash 명령을 백그라운드로 옮기고, 그 명령이 끝나면 턴을 하나 더 돈다. 그 턴의 답은 작업의 답을 바꾸지 않는다.
 
 - `serve`: 그 스레드에서 결과를 기다린 마지막 메시지의 보낸 쪽에게 같은 `thread_id` 로 메시지를 하나 더 보낸다. 본문은 `[background command ended]` 로 시작한다.
-- `ask`: 명령이 끝나면 작업의 답 뒤에 출력한다. `ask` 는 그때까지 기다린다. `--json` 은 객체 하나에 `background` 배열과, 백그라운드 알림 턴을 포함한 전체 누계 `usage_total`(`input_tokens` · `output_tokens` · `cache_read_input_tokens` · `cache_creation_input_tokens` · `cache_hit_ratio`)을 넣어 출력한다(기존 `usage` 와 `background[]` 안의 `usage` 는 그 턴의 모양 그대로다. [docs/executor-contract.md](docs/executor-contract.md)).
+- `ask`: 명령이 끝나면 작업의 답 뒤에 출력한다. `ask` 는 그때까지 기다린다. `--json` 은 객체 하나에 `background` 배열과, 백그라운드 알림 턴을 포함한 전체 누계 `usage_total`(`input_tokens` · `output_tokens` · `cache_read_input_tokens` · `cache_creation_input_tokens` · `cache_hit_ratio`)을 넣어 출력한다(기존 `usage` 와 `background[]` 안의 `usage` 는 그 턴의 모양 그대로다. [docs/executor-contract.md](docs/executor-contract.md)). `--output-format stream-json` 은 작업의 `result` 뒤에 그 턴의 이벤트와 `result` 를 낸다.
 - attach · `tui`: 따로 된 턴으로 보인다(`origin: "background"` 인 `turn.start` · `turn.end`).
 - `card`: 그 비용이 `costUsd` 에, 토큰이 `usage` 에 들어가고, 상태는 그 턴이 끝난 뒤 적는다. 기존 상태 파일 · `cards --json` 필드와 종료 코드는 그대로다.
 
@@ -620,6 +635,20 @@ claude-peer doctor --json   # read_only, allow_write, accept_from
 - 거부는 모델이 그 도구의 결과로 받는다(`The user denied this Write call.`, 지시가 있으면 `... and said: <message>`). 작업 결과의 `denials` 는 그 턴에서 사용자 또는 경로 검사가 거부한 도구 호출 수다.
 - `session.snapshot` 의 `pendingPermissions` 에 응답을 기다리는 요청이 있다.
 - `ask` 의 이유별 종료 코드 · `--json` 의 `usage_total`(`cache_hit_ratio`, 기존 `usage` 유지) · stderr 요약 줄의 `cache=<비율>`(그 턴 값, 실행 전체 비율은 `--json` 의 `usage_total.cache_hit_ratio`)은 [docs/executor-contract.md](docs/executor-contract.md) 에 있다.
+
+### `ask` 출력 형식(`--output-format`)
+
+| `--output-format` | stdout |
+|---|---|
+| `text`(기본) | 답 |
+| `json`(`--json` 과 같다) | JSON 객체 하나: `finish_reason` 과 `background` 가 든 작업 결과 |
+| `stream-json` | 턴이 도는 동안 한 줄에 이벤트 하나(JSON Lines): `turn.start` · `text.delta` · `tool.start` · `tool.end` · `turn.end`, 그 뒤에 `finish_reason` · `usage` · `cost_usd` · `session_id` 가 든 `result` 이벤트. 마지막 줄은 늘 `result` 다 |
+
+```bash
+claude-peer ask "src/events.mjs 를 요약해" --output-format stream-json | jq -c 'select(.type == "result")'
+```
+
+모든 이벤트에 `protocol`(세션 소켓 프로토콜 판, 지금 `2`)이 있다. 이벤트는 세션 소켓의 것(`src/events.mjs`)이고 SDK 메시지를 그대로 내보내지 않는다. 이벤트 목록 · `result` 의 필드 · 종료 코드는 [docs/executor-contract.md](docs/executor-contract.md) 6 · 7절에 있다.
 
 ### 네트워크 제한
 
@@ -801,7 +830,7 @@ claude-peer stop <sessionId|shortId>
 - 기획서: [docs/01-plan.md](docs/01-plan.md)
 - 실전 도그푸딩 평가 보고서: [docs/02-dogfood-report.md](docs/02-dogfood-report.md)
 - Claude Agent SDK 로 옮긴 기록: [docs/03-agent-sdk-migration.md](docs/03-agent-sdk-migration.md)
-- `ask` 의 종료 이유와 종료 코드: [docs/executor-contract.md](docs/executor-contract.md)
+- `ask` 의 종료 이유와 종료 코드, 세션 소켓 이벤트, `ask --output-format stream-json`: [docs/executor-contract.md](docs/executor-contract.md)
 - 테스트 실행: `npm test`
 
 ### 라이브러리 export(`src/index.mjs`)
@@ -820,6 +849,7 @@ claude-peer stop <sessionId|shortId>
 | `DEFAULT_MAX_QUERIES` · `DEFAULT_QUERY_IDLE_SEC` | `src/config.mjs` | `--max-queries` 기본값(4) · `--query-idle` 기본값(300) |
 | `TASK_DELIVERIES` | `src/engine-runner.mjs` | `['steer', 'queue', 'replace']`. `EngineTaskRunner.runTask` 의 `delivery` 값 |
 | `finishReason` | `src/engine-runner.mjs` | 작업 결과의 종료 이유(`ask` 의 `finish_reason`, 카드의 `exitReason`. [docs/executor-contract.md](docs/executor-contract.md)) |
+| `EVENTS` · `EVENT_FIELDS` · `SESSION_PROTOCOL` · `SESSION_EVENT_METHOD` | `src/events.mjs` | 세션 소켓 이벤트의 이름 · 필드, 프로토콜 판, 이벤트를 싣는 알림 메서드([docs/executor-contract.md](docs/executor-contract.md) 6절) |
 
 ### 라이선스
 

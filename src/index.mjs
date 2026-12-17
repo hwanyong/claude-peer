@@ -54,6 +54,7 @@ export {
   summarizeUsage,
   threadSessionsPath,
 } from './engine-runner.mjs';
+export { EVENTS, EVENT_FIELDS, SESSION_EVENT_METHOD, SESSION_PROTOCOL } from './events.mjs';
 export {
   SessionHost,
   connectSessionClient,

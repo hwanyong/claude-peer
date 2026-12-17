@@ -1,5 +1,6 @@
 import net from 'node:net';
 import { parseHandleList, resolveBrokerSockPath } from './config.mjs';
+import { EVENTS, makeEvent } from './events.mjs';
 
 export function encodeFrame(obj) {
   return `${JSON.stringify(obj)}\n`;
@@ -442,7 +443,7 @@ export class PeerBridgeWorker {
 
     // One report at a time, so the broker gets the changes in the order they were made.
     this.unsubscribeConfig = this.engine.onEvent((evt) => {
-      if (evt.type !== 'config.updated') return;
+      if (evt.type !== EVENTS.CONFIG_UPDATED) return;
       if (!evt.changed.some((key) => key === 'model' || key === 'effort' || key === 'baseUrl')) return;
       this._configQueue = this._configQueue.then(() => this._reportConfig(evt.settings));
     });
@@ -451,7 +452,7 @@ export class PeerBridgeWorker {
     // ended goes to the sender of the thread's latest message that expected an outcome (card k76, user
     // decision A).
     this.unsubscribeBackground = this.engine.onEvent((evt) => {
-      if (evt.type !== 'turn.end' || evt.origin !== 'background') return;
+      if (evt.type !== EVENTS.TURN_END || evt.origin !== 'background') return;
       const envelope = this.outcomeThreads.get(evt.threadId);
       if (envelope) this._sendBackgroundAnswer(envelope, evt).catch(() => {});
     });
@@ -565,15 +566,14 @@ export class PeerBridgeWorker {
     const contract = envelope.contract || null;
     const reason = `Rejected by ${this.handle}: sender "${senderHandle ?? '(unknown)'}" is not in accept-from (${this.acceptFrom.join(', ')}).`;
     this.logger?.warn?.(`[claude-peer] ${reason}`);
-    this.sessionHost?.recordEvent({
-      type: 'peer.rejected',
+    this.sessionHost?.recordEvent(makeEvent(EVENTS.PEER_REJECTED, {
       ts: new Date().toISOString(),
       from: envelope.from,
       senderHandle,
       threadId: resolveThreadKey(senderHandle, envelope),
       requestId: contract?.request_id || null,
       reason,
-    });
+    }));
     await this._reportOutcome(envelope, { text: reason, isError: true });
   }
 
@@ -649,15 +649,14 @@ export class PeerBridgeWorker {
     const promptText = buildInboundPrompt(envelope, this.cwd, senderHandle, receivedAt, this.peerSendTool);
     const workSnippet = shortSnippet(contract?.title || envelope.body, 70);
     const threadId = this._taskThread(senderHandle, envelope);
-    this.sessionHost?.recordEvent({
-      type: 'peer.inbound',
+    this.sessionHost?.recordEvent(makeEvent(EVENTS.PEER_INBOUND, {
       ts: receivedAt,
       from: envelope.from,
       senderHandle,
       threadId,
       hasContract: Boolean(contract?.request_id),
       preview: workSnippet,
-    });
+    }));
     if (resolveOutcomeRoute(envelope)) {
       this.outcomeThreads.delete(threadId);
       this.outcomeThreads.set(threadId, envelope);

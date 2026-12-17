@@ -4,6 +4,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { createLineSplitter, encodeFrame } from './bridge.mjs';
 import { saveEnvConfig, saveUserConfig } from './config.mjs';
+import { SESSION_EVENT_METHOD, SESSION_PROTOCOL } from './events.mjs';
 
 export function resolveSessionDir(env = process.env) {
   return env.CLAUDE_PEER_SESSION_DIR || path.join('/tmp', `claude-peer-${process.getuid?.() ?? 'user'}`);
@@ -144,7 +145,7 @@ export class SessionHost {
     } catch {
       // best effort
     }
-    const frame = encodeFrame({ jsonrpc: '2.0', method: 'session.event', params: evt });
+    const frame = encodeFrame({ jsonrpc: '2.0', method: SESSION_EVENT_METHOD, params: evt });
     for (const socket of this.clients) {
       try {
         socket.write(frame);
@@ -192,6 +193,7 @@ export class SessionHost {
     switch (method) {
       case 'session.snapshot':
         return {
+          protocol: SESSION_PROTOCOL,
           sessionId: this.sessionId,
           name: this.name,
           handle: this.handle,
@@ -425,7 +427,7 @@ export async function connectSessionClient({
         return;
       }
       if (!msg || typeof msg !== 'object') return;
-      if (msg.method === 'session.event') {
+      if (msg.method === SESSION_EVENT_METHOD) {
         if (typeof eventHandler === 'function') {
           try {
             eventHandler(msg.params);

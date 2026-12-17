@@ -9,6 +9,7 @@ import path from 'node:path';
 import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod/v4';
 import { DEFAULT_MAX_QUERIES, DEFAULT_MAX_THREADS, maskApiKey, normalizeEffort, resolveModel } from './config.mjs';
+import { EVENTS, makeEvent } from './events.mjs';
 import { listModels } from './models-api.mjs';
 import {
   buildEngineEnv,
@@ -216,17 +217,17 @@ export function createEventMapper({ threadId, emit, partial = false }) {
       const event = message.event;
       if (event?.type === 'message_start') startResponse(event.message?.id);
       if (event?.type === 'content_block_delta' && event.delta?.type === 'text_delta' && event.delta.text) {
-        emit({ type: 'text.delta', threadId, turn, text: event.delta.text });
+        emit(makeEvent(EVENTS.TEXT_DELTA, { threadId, turn, text: event.delta.text }));
       }
       return;
     }
     if (message.type === 'assistant') {
       startResponse(message.message?.id);
       for (const block of message.message?.content ?? []) {
-        if (block?.type === 'text' && !partial && block.text) emit({ type: 'text.delta', threadId, turn, text: block.text });
+        if (block?.type === 'text' && !partial && block.text) emit(makeEvent(EVENTS.TEXT_DELTA, { threadId, turn, text: block.text }));
         if (block?.type === 'tool_use') {
           toolNames.set(block.id, block.name);
-          emit({ type: 'tool.start', threadId, turn, id: block.id, name: block.name, input: block.input });
+          emit(makeEvent(EVENTS.TOOL_START, { threadId, turn, id: block.id, name: block.name, input: block.input }));
         }
       }
       return;
@@ -234,15 +235,16 @@ export function createEventMapper({ threadId, emit, partial = false }) {
     if (message.type === 'user' && Array.isArray(message.message?.content)) {
       for (const block of message.message.content) {
         if (block?.type !== 'tool_result') continue;
-        emit({
-          type: 'tool.end',
-          threadId,
-          turn,
-          id: block.tool_use_id,
-          name: toolNames.get(block.tool_use_id) ?? null,
-          isError: Boolean(block.is_error),
-          content: blockText(block.content),
-        });
+        emit(
+          makeEvent(EVENTS.TOOL_END, {
+            threadId,
+            turn,
+            id: block.tool_use_id,
+            name: toolNames.get(block.tool_use_id) ?? null,
+            isError: Boolean(block.is_error),
+            content: blockText(block.content),
+          }),
+        );
       }
     }
   };
@@ -530,8 +532,7 @@ export class EngineTaskRunner {
     if (thread.allowed.has(key)) return Promise.resolve({ behavior: 'allow' });
     const requestId = crypto.randomUUID();
     const decisions = request.oneTimeOnly ? PERMISSION_DECISIONS.filter((d) => d !== 'allow_session') : [...PERMISSION_DECISIONS];
-    const event = {
-      type: 'permission.request',
+    const event = makeEvent(EVENTS.PERMISSION_REQUEST, {
       threadId: thread.id,
       requestId,
       toolName: request.toolName,
@@ -541,7 +542,7 @@ export class EngineTaskRunner {
       decisionReason: request.decisionReason,
       blockedPath: request.blockedPath,
       decisions,
-    };
+    });
     return new Promise((resolve) => {
       const onAbort = () => this.answerPermission(requestId, { decision: 'cancelled' });
       this._permissions.set(requestId, { thread, key, toolName: request.toolName, decisions, event, resolve, signal, onAbort });
@@ -569,7 +570,7 @@ export class EngineTaskRunner {
     if (decision === 'allow_session') pending.thread.allowed.add(pending.key);
     const allowed = decision === 'allow_once' || decision === 'allow_session';
     pending.resolve(allowed ? { behavior: 'allow' } : { behavior: 'deny', message: denyMessage(pending.toolName, decision, instruction) });
-    this._emit({ type: 'permission.resolved', threadId: pending.thread.id, requestId, decision });
+    this._emit(makeEvent(EVENTS.PERMISSION_RESOLVED, { threadId: pending.thread.id, requestId, decision }));
     return { requestId, decision };
   }
 
@@ -657,7 +658,7 @@ export class EngineTaskRunner {
       changed.push('baseUrl');
     }
     const settings = this.getSettings();
-    this._emit({ type: 'config.updated', changed, settings });
+    this._emit(makeEvent(EVENTS.CONFIG_UPDATED, { changed, settings }));
     return settings;
   }
 
@@ -772,7 +773,7 @@ export class EngineTaskRunner {
       clearTimeout(thread.idleTimer);
       thread.idleTimer = null;
       live.endInput();
-      this._emit({ type: 'query.closed', threadId: thread.id, reason: 'idle', idleSec: 0 });
+      this._emit(makeEvent(EVENTS.QUERY_CLOSED, { threadId: thread.id, reason: 'idle', idleSec: 0 }));
     }
     if (live.inputEnded) await live.ended;
   }
@@ -790,7 +791,7 @@ export class EngineTaskRunner {
       thread.idleTimer = setTimeout(() => {
         if (thread.live !== live || !EngineTaskRunner._quiet(live)) return;
         live.endInput();
-        this._emit({ type: 'query.closed', threadId: thread.id, reason: 'idle', idleSec: this.queryIdleMs / 1000 });
+        this._emit(makeEvent(EVENTS.QUERY_CLOSED, { threadId: thread.id, reason: 'idle', idleSec: this.queryIdleMs / 1000 }));
       }, this.queryIdleMs);
       thread.idleTimer.unref?.();
     }
@@ -810,13 +811,13 @@ export class EngineTaskRunner {
       if (idle) {
         clearTimeout(idle.idleTimer);
         idle.live.endInput();
-        this._emit({ type: 'query.closed', threadId: idle.id, reason: 'max_queries', forThread: thread.id });
+        this._emit(makeEvent(EVENTS.QUERY_CLOSED, { threadId: idle.id, reason: 'max_queries', forThread: thread.id }));
         await idle.live.ended;
         continue;
       }
       if (!announced) {
         announced = true;
-        this._emit({ type: 'query.waiting', threadId: thread.id, maxQueries: this.maxQueries });
+        this._emit(makeEvent(EVENTS.QUERY_WAITING, { threadId: thread.id, maxQueries: this.maxQueries }));
       }
       await new Promise((resolve) => this._queryWaiters.push(resolve));
     }
@@ -847,7 +848,7 @@ export class EngineTaskRunner {
       if (delivery === 'replace' && live.busy) await live.interrupt();
       if (live.busy || live.backgroundTasks > 0) await new Promise((resolve) => thread.quietWaiters.push(resolve));
       live.endInput();
-      this._emit({ type: 'query.closed', threadId: thread.id, reason: spent ? 'budget' : 'settings' });
+      this._emit(makeEvent(EVENTS.QUERY_CLOSED, { threadId: thread.id, reason: spent ? 'budget' : 'settings' }));
     }
     if (thread.live) await thread.live.ended;
     await this._acquireQuery(thread);
@@ -891,7 +892,7 @@ export class EngineTaskRunner {
       onMessage: createEventMapper({ threadId: thread.id, emit: (evt) => this._emit(evt), partial: this.includePartialMessages }),
       onTranscriptPath: (file) => thread.onTranscriptPath?.(file),
       onTurnStart: ({ background }) => {
-        if (background) this._emit({ type: 'turn.start', threadId: thread.id, origin: 'background', prompt: '(a background command ended)' });
+        if (background) this._emit(makeEvent(EVENTS.TURN_START, { threadId: thread.id, origin: 'background', prompt: '(a background command ended)' }));
       },
       onResult: (outcome, { background }) => this._turnResult(thread, outcome, { background }),
       onStateChange: () => this._settle(thread),
@@ -900,7 +901,7 @@ export class EngineTaskRunner {
       context: this.context,
     });
     thread.live = opened;
-    this._emit({ type: 'query.opened', threadId: thread.id, resumed: thread.resumed });
+    this._emit(makeEvent(EVENTS.QUERY_OPENED, { threadId: thread.id, resumed: thread.resumed }));
     opened.ended.then(() => {
       if (thread.live === opened) thread.live = null;
       clearTimeout(thread.idleTimer);
@@ -959,13 +960,15 @@ export class EngineTaskRunner {
       turnId: out.userMessageUuids?.[0] ?? null,
       background,
     };
-    this._emit({
-      type: 'turn.end',
-      threadId: thread.id,
-      ...(background ? { origin: 'background' } : {}),
-      ...result,
-      ...(out.isError && out.reason === 'error' ? { error: result.text } : {}),
-    });
+    this._emit(
+      makeEvent(EVENTS.TURN_END, {
+        threadId: thread.id,
+        ...(background ? { origin: 'background' } : {}),
+        finish_reason: finishReason(result),
+        ...result,
+        ...(out.isError && out.reason === 'error' ? { error: result.text } : {}),
+      }),
+    );
     return result;
   }
 
@@ -999,7 +1002,7 @@ export class EngineTaskRunner {
 
   async _runTask(prompt, { threadId, readOnly, session, previousSessionCostUsd, onTranscriptPath, delivery }) {
     if (!this.apiKey) {
-      this._emit({ type: 'turn.start', threadId, prompt });
+      this._emit(makeEvent(EVENTS.TURN_START, { threadId, prompt }));
       const result = {
         text: `Error: ${MISSING_API_KEY}`,
         isError: true,
@@ -1018,7 +1021,7 @@ export class EngineTaskRunner {
         background: false,
         delivered: 'started',
       };
-      this._emit({ type: 'turn.end', threadId, ...result, error: result.text });
+      this._emit(makeEvent(EVENTS.TURN_END, { threadId, finish_reason: finishReason(result), ...result, error: result.text }));
       return result;
     }
     const thread = this._thread(threadId);
@@ -1028,7 +1031,7 @@ export class EngineTaskRunner {
       thread.lastUsed = Date.now();
       // The old attach screen shows a turn.start as a new turn: a steer into a running one is turn.input.
       const into = delivery === 'steer' && live.busy;
-      this._emit({ type: into ? 'turn.input' : 'turn.start', threadId, prompt, delivery });
+      this._emit(makeEvent(into ? EVENTS.TURN_INPUT : EVENTS.TURN_START, { threadId, prompt, delivery }));
       const { uuid, done } = live.send(prompt, delivery);
       const out = await done;
       // A session file can be gone (the config folder was cleared): the resumed query then ends with

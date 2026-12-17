@@ -1,6 +1,6 @@
-# claude-peer 실행 계약: `ask` 의 종료 이유 · 종료 코드 · `usage`
+# claude-peer 실행 계약: `ask` 의 종료 이유 · 종료 코드 · `usage` 와 세션 소켓 이벤트
 
-이 문서는 claude-peer 가 원본을 갖는 명령 계약을 적는다. 카드 세션의 상태 계약(실행기 상태 계약 1 v1: `cards --json` 의 기존 필드, `state` · `exitReason`, between-turns 명령의 종료 코드)의 원본은 skill-kanban 저장소의 `docs/executor-contract.md` 이고 이 문서는 기존 필드 · 값 · 종료 코드를 바꾸지 않는다. 2026-12-16 카드 k77 이 `docs/04-improvement-plan.md` 6절 H2 로 종료 이유 · 종료 코드를 정했고, 카드 k80 이 6절 H4 로 `usage` 보고를 더했다.
+이 문서는 claude-peer 가 원본을 갖는 명령 계약을 적는다. 카드 세션의 상태 계약(실행기 상태 계약 1 v1: `cards --json` 의 기존 필드, `state` · `exitReason`, between-turns 명령의 종료 코드)의 원본은 skill-kanban 저장소의 `docs/executor-contract.md` 이고 이 문서는 기존 필드 · 값 · 종료 코드를 바꾸지 않는다. 2026-12-16 카드 k77 이 `docs/04-improvement-plan.md` 6절 H2 로 종료 이유 · 종료 코드를 정했고, 카드 k80 이 6절 H4 로 `usage` 보고를, 카드 k78 이 6절 H1 로 세션 소켓 이벤트와 `ask --output-format stream-json` 을 더했다.
 
 ## 1. `finish_reason`
 
@@ -72,4 +72,58 @@ Anthropic Messages API 의 프롬프트 캐싱 문서(Prompt caching · `usage` 
 
 - **카드 상태 파일 · `cards --json`**: 기존 21개 필드(차례 · 값 · 종료 코드 포함)를 그대로 두고 끝에 `usage` 객체만 더한다. `usage` 가 없는 이전 버전의 상태 파일은 `cards --json` 에서 `usage: null` 로 낸다.
 - **`ask --json`**: 기존 `usage`(그 턴의 값, `turns` 포함, 키 차례)와 `background[]` 안의 `usage` 를 그대로 두고, 실행 전체(백그라운드 알림 턴 포함)를 합친 같은 5필드 객체를 새 키 `usage_total` 로 더한다. 다른 키 · 값과 종료 코드는 그대로다.
+- **`ask --output-format stream-json`**: `result` 이벤트의 `usage` 는 그 턴의 값이고 `ask --json` 의 `usage` 와 같은 뜻이다. `usage_total` 은 내지 않는다(7절).
 - **사람이 읽는 요약 줄**: `ask` 본 턴 요약 줄과 백그라운드 알림 턴 요약 줄의 stderr 끝에 붙는 `cache=<비율>`(`formatCacheHitRatio`: 소수 첫째 자리 백분율 또는 `-`)은 각각 **그 줄의 턴** 값이다. 실행 전체의 캐시 적중률은 `--json` 의 `usage_total.cache_hit_ratio` 를 본다. 카드 worker 의 종료 요약 줄(`[claude-peer card] ...`)은 카드 전체 누계 `usage.cache_hit_ratio` 를 낸다.
+
+## 6. 세션 소켓 이벤트
+
+세션 소켓(`serve` · `tui` 의 `SessionHost`, `src/session.mjs`)은 이벤트 하나를 JSON-RPC 알림 `session.event` 하나로 보낸다(`params` 가 이벤트). 이벤트의 이름과 필드는 `src/events.mjs` 한 곳에 정의되어 있다. 내는 쪽은 `makeEvent` 로 만들고 읽는 쪽은 `EVENTS` 의 이름과 비교한다. `makeEvent` 는 아래 표의 필드만 남긴다. 2026-12-16 카드 k78 이 `docs/04-improvement-plan.md` 6절 H1 로 정했다.
+
+- 모든 이벤트에 `protocol`(세션 소켓 프로토콜 판, 지금 `2`)과 `type` 이 있다. `session.snapshot` 의 결과에도 `protocol` 이 있다. 판 1 은 k76 전의 프로토콜이고(`protocol` 필드가 없다), 판 2 는 k76 · k77 이 더한 RPC(`session.steer` · `session.queue` · `session.replace` · `session.interrupt` · `session.permission`)와 이벤트(`turn.input` · `query.*` · `permission.*`), k78 의 `protocol` · `turn.end` 의 `finish_reason` 을 갖는다.
+- `ts` 는 낸 시각이다. `src/engine-runner.mjs` 가 낸 것은 ms 수, `src/bridge.mjs` 가 낸 것은 ISO 8601 문자열이다.
+
+| `type` | 필드 | 내는 곳 | 언제 |
+|---|---|---|---|
+| `turn.start` | `threadId` · `prompt` · `delivery` · `origin` | `src/engine-runner.mjs` `_runTask` · `_ensureLive`(`onTurnStart`) | 턴이 시작했다. `origin: "background"` 는 백그라운드로 옮긴 Bash 명령이 끝나 Claude Code 가 시작한 턴이다 |
+| `turn.input` | `threadId` · `prompt` · `delivery` | `src/engine-runner.mjs` `_runTask` | steer 한 입력이 진행 중인 턴에 들어갔다 |
+| `text.delta` | `threadId` · `turn` · `text` | `src/engine-runner.mjs` `createEventMapper` | 모델의 답 텍스트 조각. `turn` 은 그 query 안에서 모델 응답의 순번이다 |
+| `tool.start` | `threadId` · `turn` · `id` · `name` · `input` | `src/engine-runner.mjs` `createEventMapper` | 도구 호출 |
+| `tool.end` | `threadId` · `turn` · `id` · `name` · `isError` · `content` | `src/engine-runner.mjs` `createEventMapper` | 도구 결과 |
+| `turn.end` | `threadId` · `origin` · `finish_reason` · `text` · `isError` · `denials` · `authFailed` · `apiError` · `turns` · `stopReason` · `usage` · `costUsd` · `totalCostUsd` · `sessionCostUsd` · `sessionId` · `transcriptPath` · `turnId` · `background` · `delivered` · `error` | `src/engine-runner.mjs` `_turnResult` · `_runTask`(API 키 없음) | 턴이 끝났다. `finish_reason` 은 1절의 값이다 |
+| `permission.request` | `threadId` · `requestId` · `toolName` · `input` · `title` · `description` · `decisionReason` · `blockedPath` · `decisions` | `src/engine-runner.mjs` `_askPermission` | 묻기 모드의 도구 호출이 답을 기다린다(4절) |
+| `permission.resolved` | `threadId` · `requestId` · `decision` | `src/engine-runner.mjs` `answerPermission` | 그 요청에 답했다 |
+| `query.opened` | `threadId` · `resumed` | `src/engine-runner.mjs` `_ensureLive` | 스레드의 SDK query 를 열었다 |
+| `query.closed` | `threadId` · `reason` · `idleSec` · `forThread` | `src/engine-runner.mjs` `_closeQuiet` · `_settle` · `_acquireQuery` · `_ensureLive` | query 를 닫았다. `reason` 은 `idle` · `max_queries` · `budget` · `settings` |
+| `query.waiting` | `threadId` · `maxQueries` | `src/engine-runner.mjs` `_acquireQuery` | `--max-queries` 에 이르러 작업이 기다린다 |
+| `config.updated` | `changed` · `settings` | `src/engine-runner.mjs` `updateSettings` | `session.configure` 로 설정이 바뀌었다 |
+| `peer.inbound` | `from` · `senderHandle` · `threadId` · `hasContract` · `preview` | `src/bridge.mjs` `_processEnvelope` | peer 메시지를 받았다 |
+| `peer.rejected` | `from` · `senderHandle` · `threadId` · `requestId` · `reason` | `src/bridge.mjs` `_rejectEnvelope` | `--accept-from` 에 없는 peer 의 메시지를 거절했다 |
+| `result` | `threadId` · `origin` · `finish_reason` · `text` · `is_error` · `turns` · `denials` · `usage` · `cost_usd` · `session_id` | `bin/claude-peer.mjs` `runAsk` | `ask --output-format stream-json` 에만 있다(7절) |
+
+읽는 곳: `src/tui.mjs` `applySessionEventToState`(옛 TUI), `src/bridge.mjs`(`config.updated` · 백그라운드 `turn.end`), `src/card.mjs`(`turn.end` 의 `sessionCostUsd`), `bin/claude-peer.mjs` `runAsk`.
+
+## 7. `ask --output-format stream-json`
+
+`--output-format` 은 `text`(기본) · `json`(`--json` 과 같다) · `stream-json` 이다. 다른 값과, `--json` 에 `json` 이 아닌 `--output-format` 을 함께 주는 것은 사용법 오류(종료 코드 2)다.
+
+- stdout 은 한 줄에 이벤트 하나(JSON Lines)다. 이벤트는 6절의 정의를 쓰고 SDK 메시지를 그대로 내지 않는다.
+- 턴의 이벤트(`turn.start` · `turn.input` · `text.delta` · `tool.start` · `tool.end` · `turn.end` · `permission.*`, `src/events.mjs` `TURN_EVENTS`)만 낸다. 세션의 이벤트(`query.*` · `config.updated` · `peer.*`)는 내지 않는다.
+- `turn.end` 마다 바로 뒤에 그 턴의 `result` 를 낸다. 마지막 줄은 늘 `result` 다.
+- 작업의 턴의 `result` 의 `finish_reason` 은 `ask` 가 끝나는 이유이고 종료 코드는 2절의 표대로다. 턴이 시작하기 전에 신호를 받아 query 를 닫았으면 `turn.end` 의 `finish_reason` 과 다를 수 있고, 그때 `result` 는 `interrupted` 다(종료 코드 130).
+- 백그라운드로 옮긴 Bash 명령이 있으면 `ask` 는 그 명령이 끝나 Claude Code 가 도는 턴까지 기다린다(k76 결정 A). 그 턴은 `turn.start`(`origin: "background"`) ~ `turn.end` 와 `result`(`origin: "background"`)를 이어 내고, 마지막 줄은 그 턴의 `result` 다. 종료 코드는 작업의 턴의 `finish_reason` 으로 정한다.
+- stderr 는 `text` 와 같다: 요약 줄, 또는 `error` · `rate_limited` 의 오류 메시지. 백그라운드 턴의 요약 줄은 내지 않는다(그 턴의 `result` 에 있다).
+- API 키가 없으면(종료 코드 1) 작업을 시작하지 않으므로 stdout 에 아무것도 내지 않는다. 사용법 오류(종료 코드 2)도 같다. 두 번째 신호로 바로 끝나면(130) `result` 를 내지 못한다.
+
+`result` 의 필드:
+
+| 필드 | 값 |
+|---|---|
+| `finish_reason` | 1절의 값 |
+| `text` | 턴의 답, 한도로 멈췄으면 `Stopped: …` 문장, 실패했으면 `Error: …` |
+| `is_error` | 턴이 실패 · 한도로 끝났으면 `true` |
+| `turns` | 그 턴의 모델 호출 수(SDK result 의 `num_turns`) |
+| `denials` | 그 턴에서 거부된 도구 호출 수(3절) |
+| `usage` | 그 턴의 값: `turns` · `input_tokens` · `output_tokens` · `cache_creation_input_tokens` · `cache_read_input_tokens`. `ask --json` 의 `usage` · `background[].usage` 와 같은 뜻 · 모양이다. 실행 전체의 누계(`usage_total`)는 내지 않으므로 호출자가 `result` 줄의 `usage` 를 더한다 |
+| `cost_usd` | 그 턴의 비용(USD) |
+| `session_id` | SDK 세션 id |
+| `threadId` · `origin` | `default`, 백그라운드 턴이면 `origin: "background"` |

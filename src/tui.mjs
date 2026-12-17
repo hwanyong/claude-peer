@@ -1,5 +1,6 @@
 import readline from 'node:readline';
 import { EFFORT_LEVELS, KNOWN_MODELS } from './config.mjs';
+import { EVENTS } from './events.mjs';
 
 export const SETTINGS_FIELDS = Object.freeze([
   { key: 'model', label: 'Model', kind: 'model' },
@@ -50,21 +51,21 @@ export function applySessionEventToState(state, evt, { replay = false } = {}) {
   if (!evt || typeof evt !== 'object') return state;
   const push = (e) => state.entries.push(e);
   switch (evt.type) {
-    case 'turn.start': closeStreaming(state); push({ kind: 'user', text: `You > ${evt.prompt ?? ''}` }); state.state = 'busy'; break;
-    case 'peer.inbound': push({ kind: 'peer', text: `[peer <- ${inboundSender(evt)}] ${evt.preview || ''}` }); break;
-    case 'text.delta': {
+    case EVENTS.TURN_START: closeStreaming(state); push({ kind: 'user', text: `You > ${evt.prompt ?? ''}` }); state.state = 'busy'; break;
+    case EVENTS.PEER_INBOUND: push({ kind: 'peer', text: `[peer <- ${inboundSender(evt)}] ${evt.preview || ''}` }); break;
+    case EVENTS.TEXT_DELTA: {
       const last = state.entries[state.entries.length - 1];
       if (last && last.kind === 'claude' && last.streaming) last.text += evt.text || '';
       else push({ kind: 'claude', text: `Claude > ${evt.text || ''}`, streaming: true });
       break;
     }
-    case 'tool.start': closeStreaming(state); push({ kind: 'tool', id: evt.id, name: evt.name, status: 'running', text: `[tool] ${evt.name}` }); break;
-    case 'tool.end': {
+    case EVENTS.TOOL_START: closeStreaming(state); push({ kind: 'tool', id: evt.id, name: evt.name, status: 'running', text: `[tool] ${evt.name}` }); break;
+    case EVENTS.TOOL_END: {
       const t = [...state.entries].reverse().find((e) => e.kind === 'tool' && (evt.id ? e.id === evt.id : e.name === evt.name && e.status === 'running'));
       if (t) t.status = evt.isError ? 'err' : 'ok';
       break;
     }
-    case 'turn.end': {
+    case EVENTS.TURN_END: {
       closeStreaming(state);
       state.state = 'idle';
       if (!replay && evt.usage) {
@@ -75,7 +76,7 @@ export function applySessionEventToState(state, evt, { replay = false } = {}) {
       if (evt.error) push({ kind: 'error', text: `[error] ${evt.error}` });
       break;
     }
-    case 'config.updated':
+    case EVENTS.CONFIG_UPDATED:
       if (evt.settings) { state.settings = { ...evt.settings }; if (!state.settingsOpen) state.draftSettings = draftFrom(state.settings); }
       break;
   }

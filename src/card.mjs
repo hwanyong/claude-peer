@@ -15,6 +15,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createEngineRunner, finishReason, formatCacheHitRatio, summarizeUsage } from './engine-runner.mjs';
+import { EVENTS } from './events.mjs';
 import { dropParentSessionEnv } from './child-env.mjs';
 
 export const CARD_EXECUTOR = 'claude-peer';
@@ -698,7 +699,7 @@ export async function runCardWorker({ sessionId, prompt, cfg, dir = resolveCards
     };
     // The session's total after each turn, background turns too (below).
     engine.onEvent((evt) => {
-      if (evt.type !== 'turn.end') return;
+      if (evt.type !== EVENTS.TURN_END) return;
       if (evt.sessionCostUsd > 0) previousSessionCostUsd = evt.sessionCostUsd;
       if (!stopping && evt.origin === 'background') {
         Object.assign(state, { costUsd: engine.totalCostUsd, sessionCostUsd: previousSessionCostUsd, usage: engine.getUsageSummary() });

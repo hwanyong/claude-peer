@@ -44,6 +44,7 @@ import {
   runCardWorker,
   stopCard,
 } from '../src/card.mjs';
+import { EVENTS, TURN_EVENTS, resultEvent } from '../src/events.mjs';
 
 // The option of `card` that names the environment file (readEnvFile).
 const ENV_JSON_FLAG = 'env-json';
@@ -83,6 +84,7 @@ const VALUE_FLAGS = new Set([
   'api-key',
   'sock',
   'origin',
+  'output-format',
 ]);
 const SELF_PATH = fileURLToPath(import.meta.url);
 
@@ -208,6 +210,8 @@ Options:
   --probe-api              (doctor) Run a tiny engine query to verify the executable, API key and API
   --json                   Machine-readable JSON output (card: one line with sessionId, shortId,
                            statePath, transcriptPath)
+  --output-format <fmt>    (ask) text (default) | json (same as --json) | stream-json: one event per
+                           line (JSON Lines) as the turn runs; the last line is a result event
   -h, --help               Show this help
   --version                Print the claude-peer version
 `);
@@ -441,12 +445,32 @@ function formatAgentsMd(agentsMd) {
   return agentsMd.files.map((f, i) => `${i ? '              ' : 'AGENTS.md:    '}${f.path} (${AGENTS_MD_BY[f.by]})`);
 }
 
+// The output format of `ask`: 'text', 'json' (--json) or 'stream-json'. Throws CliUsageError for an
+// unknown one or for --json with another format.
+const ASK_OUTPUT_FORMATS = Object.freeze(['text', 'json', 'stream-json']);
+function askOutputFormat(flags) {
+  const raw = flags['output-format'];
+  if (raw === undefined) return flags.json ? 'json' : 'text';
+  if (!ASK_OUTPUT_FORMATS.includes(raw)) {
+    throw new CliUsageError(`Invalid value "${raw}" for "--output-format" (one of: ${ASK_OUTPUT_FORMATS.join(', ')}).`);
+  }
+  if (flags.json && raw !== 'json') throw new CliUsageError('Use only one of --json and --output-format.');
+  return raw;
+}
+
+// One line of `ask --output-format stream-json` (src/events.mjs).
+function writeEventLine(evt) {
+  process.stdout.write(`${JSON.stringify(evt)}\n`);
+}
+
 async function runAsk(positionals, flags) {
   const prompt = positionals.slice(1).join(' ').trim();
   if (!prompt) {
     process.stderr.write('Error: "ask" requires a prompt string.\n');
     return 2;
   }
+  const format = askOutputFormat(flags);
+  const stream = format === 'stream-json';
   const cfg = loadConfig(buildConfigOverrides(flags));
   if (!cfg.apiKey) {
     process.stderr.write('Error: Missing API key. Set CLAUDE_PEER_API_KEY in the environment or in ~/.config/claude-peer/.env.\n');
@@ -455,7 +479,10 @@ async function runAsk(positionals, flags) {
   const engine = buildEngine(cfg);
   // A Bash command the turn moved to the background (its timeout, 120 s by default) is waited for, and
   // the answer of the turn Claude Code runs when it ends follows the task's answer (card k76, user
-  // decision A): printed as it comes, or with --json in the field background.
+  // decision A): printed as it comes, or with --json in the field background. stream-json writes the
+  // events of every turn as they come and a result event after each turn.end: the task's turn gets
+  // its result once runTask has resolved (its finish_reason is the one `ask` exits with), a background
+  // turn right after its turn.end. A background turn starts only after the task's turn has ended.
   let answered = false;
   const background = [];
   const printBackground = (bg) => {
@@ -466,10 +493,12 @@ async function runAsk(positionals, flags) {
     );
   };
   engine.onEvent((evt) => {
-    if (evt.type !== 'turn.end' || evt.origin !== 'background') return;
-    const { type, ts, threadId, origin, ...bg } = evt;
+    if (stream && TURN_EVENTS.has(evt.type)) writeEventLine(evt);
+    if (evt.type !== EVENTS.TURN_END || evt.origin !== 'background') return;
+    if (stream) writeEventLine(resultEvent(evt));
+    const { type, ts, threadId, origin, protocol, finish_reason, ...bg } = evt;
     background.push(bg);
-    if (answered && !flags.json) printBackground(bg);
+    if (answered && format == 'text') printBackground(bg);
   });
   // SIGINT or SIGTERM stops the turn (finish_reason interrupted); a second one exits at once. Before
   // a turn runs there is nothing to interrupt, so the query is closed.
@@ -485,6 +514,7 @@ async function runAsk(positionals, flags) {
   const res = await engine.runTask(prompt, { threadId: 'default' });
   answered = true;
   const finish = signalled ? 'interrupted' : finishReason(res);
+  if (stream) writeEventLine(resultEvent({ threadId: 'default', ...res }, finish));
 
   // A failed query (not a limit) ends as 0.2.2 ended when the API call threw: the error on stderr
   // and nothing on stdout.
@@ -493,18 +523,18 @@ async function runAsk(positionals, flags) {
     await engine.abort();
     return ASK_EXIT_CODES[finish];
   }
-  if (!flags.json) {
+  if (format != 'json') {
     const mainUsage = summarizeUsage(res.usage);
-    process.stdout.write(`${res.text}\n`);
+    if (!stream) process.stdout.write(`${res.text}\n`);
     process.stderr.write(
       `[claude-peer] turns=${res.turns} stop=${res.stopReason} cost=$${res.costUsd.toFixed(6)} finish=${finish} denials=${res.denials} cache=${formatCacheHitRatio(mainUsage.cache_hit_ratio)}\n`,
     );
     // a background turn that ended before the answer was printed
-    for (const bg of background) printBackground(bg);
+    if (!stream) for (const bg of background) printBackground(bg);
   }
   if (finish === 'interrupted') await engine.abort();
   else await engine.close();
-  if (flags.json) {
+  if (format == 'json') {
     process.stdout.write(
       `${JSON.stringify({ ...res, finish_reason: finish, background, usage_total: engine.getUsageSummary() }, null, 2)}\n`,
     );
