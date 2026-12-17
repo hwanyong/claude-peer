@@ -272,6 +272,21 @@ export const ENGINE_NETWORK_DEFAULTS = Object.freeze({ streamIdleTimeoutMs: 60_0
 // thread, so that thread's session should still be known then (docs/03-agent-sdk-migration.md 2.6).
 export const DEFAULT_MAX_THREADS = 256;
 
+// SDK queries one serve or tui keeps running at once, one per thread (--max-queries, src/engine-runner.mjs
+// EngineTaskRunner). Each holds a `claude` child of 176 to 187 MB (docs/03-agent-sdk-migration.md 2), so 4
+// is about 750 MB. A thread that needs a query past it closes the least recently used idle query, or,
+// with none idle, waits for one (card k76). Not the same number as --max-threads, which counts the
+// threads of the thread file.
+export const DEFAULT_MAX_QUERIES = 4;
+
+// Seconds a thread's query stays open with no turn and no background command running before its input
+// is closed (--query-idle). The next input resumes the thread's SDK session. Measured with SDK 0.3.341
+// (docs/04-improvement-plan.md 3): an idle query's child held 148 MB after 1 minute and 153 MB after 5,
+// the next turn of the same query took 655 ms to its first byte, a resumed one 868 to 971 ms. A query
+// kept longer saves about 0.3 s a turn for about 150 MB; 300 s keeps it through a conversation's pauses.
+// 0 closes it as soon as its turn ends, as before card k76.
+export const DEFAULT_QUERY_IDLE_SEC = 300;
+
 export function loadConfig(overrides = {}) {
   const env = overrides.env || process.env;
   const cwd = path.resolve(overrides.cwd || process.cwd());
@@ -366,6 +381,20 @@ export function loadConfig(overrides = {}) {
     ),
   );
 
+  const maxQueries = Math.max(
+    1,
+    Math.floor(
+      parsePositiveNumber(
+        overrides.maxQueries ?? env.CLAUDE_PEER_MAX_QUERIES ?? dotEnv.CLAUDE_PEER_MAX_QUERIES ?? userCfg.maxQueries,
+        DEFAULT_MAX_QUERIES,
+      ),
+    ),
+  );
+  const queryIdleSec = parsePositiveNumber(
+    overrides.queryIdleSec ?? env.CLAUDE_PEER_QUERY_IDLE_SEC ?? dotEnv.CLAUDE_PEER_QUERY_IDLE_SEC ?? userCfg.queryIdleSec,
+    DEFAULT_QUERY_IDLE_SEC,
+  );
+
   // The Claude Code executable the engine runs instead of the SDK's own (src/engine.mjs
   // resolveClaudeExecutable), such as one on a local disk when node_modules is on a network share.
   const claudeExecutable =
@@ -450,6 +479,8 @@ export function loadConfig(overrides = {}) {
     maxBudgetUsd,
     maxTurns,
     maxThreads,
+    maxQueries,
+    queryIdleSec,
     claudeExecutable,
     cardMaxBudgetUsd,
     cardMaxTurns,
@@ -462,7 +493,7 @@ export function loadConfig(overrides = {}) {
     sockPath,
     sockSource,
     readOnly: Boolean(overrides.readOnly ?? userCfg.readOnly ?? false),
-    // Convention context (src/engine.mjs runEngineQuery context): off by default for ask, serve and tui.
+    // Convention context (src/engine.mjs openEngineQuery context): off by default for ask, serve and tui.
     context: parseBooleanSetting(
       overrides.context ?? env.CLAUDE_PEER_CONTEXT ?? dotEnv.CLAUDE_PEER_CONTEXT ?? userCfg.context,
       false,

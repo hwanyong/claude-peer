@@ -356,8 +356,18 @@ export class PeerBridgeWorker {
     this.stopped = false;
     this._state = 'idle';
     this._lastSummary = 'Ready ($0.0000)';
-    this._workQueue = Promise.resolve();
+    // Peer tasks running now: the peer is busy while there is one. Tasks of different threads run at the
+    // same time (EngineTaskRunner keeps a query per thread); a message on a thread whose task runs is
+    // steered into it.
+    this._activeTasks = 0;
     this._configQueue = Promise.resolve();
+    // thread key -> the latest message of the thread whose outcome goes back to its sender
+    // (resolveOutcomeRoute): where the answer of a turn Claude Code ran for a background command goes.
+    this.outcomeThreads = new Map();
+    // `${turnId}\n${route target}\n${thread_id}` of the replies sent: messages steered into one turn get
+    // one reply for it.
+    this.repliedTurns = new Set();
+    this.unsubscribeBackground = null;
     // [peer handle, thread_id] -> thread keys that asked with expect_reply, one entry per reply still awaited.
     // Only peer: threads are kept: a peer never writes into a local thread ('tui', 'default').
     this.replyThreads = new Map();
@@ -437,6 +447,15 @@ export class PeerBridgeWorker {
       this._configQueue = this._configQueue.then(() => this._reportConfig(evt.settings));
     });
 
+    // The answer of a turn Claude Code ran by itself after a Bash command it moved to the background
+    // ended goes to the sender of the thread's latest message that expected an outcome (card k76, user
+    // decision A).
+    this.unsubscribeBackground = this.engine.onEvent((evt) => {
+      if (evt.type !== 'turn.end' || evt.origin !== 'background') return;
+      const envelope = this.outcomeThreads.get(evt.threadId);
+      if (envelope) this._sendBackgroundAnswer(envelope, evt).catch(() => {});
+    });
+
     // Every task of this process, a local prompt too, gets peer_send from now on.
     this.engine.setPeerSendHandler(this.sendPeerMessage);
 
@@ -502,11 +521,9 @@ export class PeerBridgeWorker {
       return;
     }
     if (payload.event === 'message' && payload.envelope) {
-      this._workQueue = this._workQueue
-        .then(() => this._processEnvelope(payload.envelope))
-        .catch((err) => {
-          this.logger?.error?.(`[claude-peer] inbound error: ${err?.message || err}`);
-        });
+      this._processEnvelope(payload.envelope).catch((err) => {
+        this.logger?.error?.(`[claude-peer] inbound error: ${err?.message || err}`);
+      });
     }
   }
 
@@ -560,8 +577,30 @@ export class PeerBridgeWorker {
     await this._reportOutcome(envelope, { text: reason, isError: true });
   }
 
+  // The answer of a background turn (see start) to the sender of envelope, as one more message on its
+  // thread. A contract task was completed with the earlier answer, so this is a plain message to its sender.
+  async _sendBackgroundAnswer(envelope, { text, isError }) {
+    const target = resolveReplyTarget(envelope);
+    if (!target || this.stopped) return;
+    try {
+      await this._rpc('message.send', {
+        to: target,
+        from: this.peerId,
+        cwd: this.cwd,
+        thread_id: envelope.thread_id,
+        kind: 'reply',
+        reply_expected: false,
+        body: `[background command ended${isError ? ', failed' : ''}] ${text || '(empty response)'}`,
+      });
+    } catch (err) {
+      this.logger?.error?.(`[claude-peer] background answer send failed: ${err?.message || err}`);
+    }
+  }
+
   // Reports the outcome to the sender: task.complete for contract tasks, otherwise a reply when expected.
-  async _reportOutcome(envelope, { text, isError }) {
+  // turnId is the turn the task went into: a reply already sent for that turn to the same sender and
+  // thread is not sent again (a message steered into another's turn gets the same answer).
+  async _reportOutcome(envelope, { text, isError, turnId = null }) {
     const route = resolveOutcomeRoute(envelope);
     if (!route) return;
     if (route.kind === 'task') {
@@ -576,6 +615,12 @@ export class PeerBridgeWorker {
         this.logger?.error?.(`[claude-peer] task.complete failed: ${err?.message || err}`);
       }
       return;
+    }
+    const sent = turnId ? `${turnId}\n${route.target}\n${envelope.thread_id}` : null;
+    if (sent && this.repliedTurns.has(sent)) return;
+    if (sent) {
+      this.repliedTurns.add(sent);
+      while (this.repliedTurns.size > REPLY_THREADS_LIMIT) this.repliedTurns.delete(this.repliedTurns.values().next().value);
     }
     try {
       await this._rpc('message.send', {
@@ -613,18 +658,27 @@ export class PeerBridgeWorker {
       hasContract: Boolean(contract?.request_id),
       preview: workSnippet,
     });
+    if (resolveOutcomeRoute(envelope)) {
+      this.outcomeThreads.delete(threadId);
+      this.outcomeThreads.set(threadId, envelope);
+      while (this.outcomeThreads.size > REPLY_THREADS_LIMIT) this.outcomeThreads.delete(this.outcomeThreads.keys().next().value);
+    }
+    this._activeTasks += 1;
     this.sessionHost?.setPeerInfo({ state: 'busy' });
-    await this._sendHeartbeat('busy', `[working] ${workSnippet}`);
+    const heartbeat = this._sendHeartbeat('busy', `[working] ${workSnippet}`);
 
     // A task's own setting can only narrow the local one (EngineTaskRunner.runTask): with the local
     // user read-only (config.json readOnly, or /readonly on in attach), every peer task is read-only too.
+    // steer: a message on a thread whose turn runs goes into that turn; with none running it starts one.
     const readOnly = !this._isWriteAllowed(senderHandle);
     let res;
     try {
-      res = await this.engine.runTask(promptText, { threadId, readOnly });
+      res = await this.engine.runTask(promptText, { threadId, readOnly, delivery: 'steer' });
     } catch (err) {
       res = { text: `Error: ${err?.message || String(err)}`, isError: true, costUsd: 0, totalCostUsd: this.engine.totalCostUsd };
     }
+    await heartbeat;
+    this._activeTasks -= 1;
 
     // The task's own cost and the total of this process, apart (O-22): an engine session's
     // total_cost_usd carries its earlier tasks, so EngineTaskRunner works the task's cost out.
@@ -636,7 +690,8 @@ export class PeerBridgeWorker {
 
     // Keep worker online (idle) after non-fatal task errors so subsequent tasks can still route to it.
     // A key the API refused fails every later task too, so the peer shows error (as 0.2.2 did on a 401).
-    const nextState = res.authFailed ? 'error' : 'idle';
+    // It stays busy while a task of another thread runs.
+    const nextState = res.authFailed ? 'error' : this._activeTasks > 0 ? 'busy' : 'idle';
     this.sessionHost?.setPeerInfo({ state: nextState });
     await this._sendHeartbeat(nextState, finalSummary);
   }
@@ -650,6 +705,8 @@ export class PeerBridgeWorker {
     }
     this.unsubscribeConfig?.();
     this.unsubscribeConfig = null;
+    this.unsubscribeBackground?.();
+    this.unsubscribeBackground = null;
     if (this.subscription) {
       this.subscription.close();
       this.subscription = null;

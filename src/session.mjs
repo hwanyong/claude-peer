@@ -202,13 +202,24 @@ export class SessionHost {
           usage: this.engine.getUsageSnapshot(),
           recentEvents: this.recentEvents,
         };
-      case 'session.prompt': {
+      // session.prompt is session.queue: with no turn running in the thread it starts one (the old tui
+      // sends it only then). steer, queue and replace say how the prompt goes into a running turn
+      // (EngineTaskRunner TASK_DELIVERIES). Each answers with the result of the turn the prompt went into.
+      case 'session.prompt':
+      case 'session.steer':
+      case 'session.queue':
+      case 'session.replace': {
         const { prompt, threadId = 'tui' } = params;
         if (typeof prompt !== 'string' || !prompt.trim()) {
           throw Object.assign(new Error('prompt is required'), { code: -32602 });
         }
+        const delivery = method === 'session.prompt' ? 'queue' : method.slice('session.'.length);
         // The local user's prompt (tui, attach) runs with the local read-only setting.
-        return await this.engine.runTask(prompt, { threadId });
+        return await this.engine.runTask(prompt, { threadId, delivery });
+      }
+      case 'session.interrupt': {
+        const { threadId = 'tui' } = params;
+        return await this.engine.interrupt(threadId);
       }
       case 'session.configure': {
         const rawPatch = params.patch && typeof params.patch === 'object' ? params.patch : {};

@@ -1,5 +1,7 @@
 export {
+  DEFAULT_MAX_QUERIES,
   DEFAULT_MAX_THREADS,
+  DEFAULT_QUERY_IDLE_SEC,
   DEFAULT_PRICING,
   EFFORT_LEVELS,
   KNOWN_MODELS,
@@ -24,6 +26,7 @@ export { listModels } from './models-api.mjs';
 export {
   claudeExecutableVersion,
   defaultEngineConfigDir,
+  openEngineQuery,
   prepareEngineConfigDir,
   projectMemoryDir,
   resolveClaudeExecutable,
@@ -42,6 +45,7 @@ export {
 } from './bridge.mjs';
 export {
   EngineTaskRunner,
+  TASK_DELIVERIES,
   ThreadSessionStore,
   createEngineRunner,
   probeEngine,

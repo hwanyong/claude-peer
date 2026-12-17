@@ -66,6 +66,8 @@ const VALUE_FLAGS = new Set([
   'max-budget-usd',
   'max-turns',
   'max-threads',
+  'max-queries',
+  'query-idle',
   'max-tokens',
   'prompt-file',
   ENV_JSON_FLAG,
@@ -173,6 +175,10 @@ Options:
   --max-turns <n>          Max turns per task (default: 12, card: 100 for the whole session)
   --max-threads <n>        (serve, tui) Threads whose SDK session the thread file keeps
                            (~/.claude-peer/threads/<name>.json); the least recently used is dropped (default: 256)
+  --max-queries <n>        (serve, tui) SDK queries (one per thread, a \`claude\` child each) running at once; past it
+                           the least recently used idle one is closed, or the task waits (default: 4)
+  --query-idle <s>         (serve, tui) Seconds a thread's query stays open with nothing running; the next
+                           prompt resumes its session (default: 300; 0 closes it when its turn ends)
   --prompt-file <path>     (card) File with the card prompt (optional with --resume)
   --${ENV_JSON_FLAG} <path>        (card) JSON object of environment variables for the session
                            (value null removes one); the file mode must be 0600 or stricter
@@ -250,6 +256,12 @@ function buildConfigOverrides(flags) {
   if (flags['max-threads'] !== undefined) {
     overrides.maxThreads = parseStrictNumberFlag('max-threads', flags['max-threads'], { min: 1, integer: true });
   }
+  if (flags['max-queries'] !== undefined) {
+    overrides.maxQueries = parseStrictNumberFlag('max-queries', flags['max-queries'], { min: 1, integer: true });
+  }
+  if (flags['query-idle'] !== undefined) {
+    overrides.queryIdleSec = parseStrictNumberFlag('query-idle', flags['query-idle'], { min: 0, integer: true });
+  }
   if (flags['max-tokens'] !== undefined) {
     overrides.maxTokens = parseStrictNumberFlag('max-tokens', flags['max-tokens'], { min: 64, integer: true });
   }
@@ -303,7 +315,7 @@ async function runDoctor(flags) {
     kept: configDir.kept,
   };
 
-  // What a query in cfg.cwd reads of the conventions (src/engine.mjs runEngineQuery).
+  // What a query in cfg.cwd reads of the conventions (src/engine.mjs openEngineQuery).
   const trusted = settingSourcesFor(cfg.cwd).includes('project');
   const context = {
     enabled: cfg.context,
@@ -354,6 +366,8 @@ async function runDoctor(flags) {
     max_budget_usd: cfg.maxBudgetUsd,
     max_turns: cfg.maxTurns,
     max_threads: cfg.maxThreads,
+    max_queries: cfg.maxQueries,
+    query_idle_sec: cfg.queryIdleSec,
     read_only: cfg.readOnly,
     allow_write: cfg.allowWrite,
     accept_from: cfg.acceptFrom,
@@ -422,22 +436,42 @@ async function runAsk(positionals, flags) {
     process.stderr.write('Error: Missing API key. Set CLAUDE_PEER_API_KEY in the environment or in ~/.config/claude-peer/.env.\n');
     return 1;
   }
-  const res = await buildEngine(cfg).runTask(prompt, { threadId: 'default' });
+  const engine = buildEngine(cfg);
+  // A Bash command the turn moved to the background (its timeout, 120 s by default) is waited for, and
+  // the answer of the turn Claude Code runs when it ends follows the task's answer (card k76, user
+  // decision A): printed as it comes, or with --json in the field background.
+  let answered = false;
+  const background = [];
+  const printBackground = (bg) => {
+    process.stdout.write(`${bg.text}\n`);
+    process.stderr.write(`[claude-peer] background turns=${bg.turns} stop=${bg.stopReason} cost=$${bg.costUsd.toFixed(6)}\n`);
+  };
+  engine.onEvent((evt) => {
+    if (evt.type !== 'turn.end' || evt.origin !== 'background') return;
+    const { type, ts, threadId, origin, ...bg } = evt;
+    background.push(bg);
+    if (answered && !flags.json) printBackground(bg);
+  });
+  const res = await engine.runTask(prompt, { threadId: 'default' });
+  answered = true;
 
   // A failed query (not a limit) ends as 0.2.2 ended when the API call threw: the error on stderr
   // and exit 1, nothing on stdout.
   if (res.isError && res.stopReason === 'error') {
     process.stderr.write(`${res.text}\n`);
+    await engine.abort();
     return 1;
   }
-  if (flags.json) {
-    process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
-  } else {
+  if (!flags.json) {
     process.stdout.write(`${res.text}\n`);
     process.stderr.write(
       `[claude-peer] turns=${res.turns} stop=${res.stopReason} cost=$${res.costUsd.toFixed(6)}\n`,
     );
+    // a background turn that ended before the answer was printed
+    for (const bg of background) printBackground(bg);
   }
+  await engine.close();
+  if (flags.json) process.stdout.write(`${JSON.stringify({ ...res, background }, null, 2)}\n`);
   return res.isError ? 1 : 0;
 }
 
@@ -643,6 +677,8 @@ async function runServe(flags) {
     } catch {
       // ignore
     }
+    // Every thread's query ends with its `claude` child.
+    await engine.abort();
     resolveExit(exitCode);
   };
 
@@ -751,6 +787,7 @@ async function runTui(flags) {
     }
     if (worker) await worker.stop().catch(() => {});
     await sessionHost.stop().catch(() => {});
+    await engine.abort();
   }
   return 0;
 }

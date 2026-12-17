@@ -1,6 +1,6 @@
-// Tasks of `claude-peer serve`, `tui` and `ask` on the Agent SDK engine (docs/03-agent-sdk-migration.md,
-// P2 and P2b). EngineTaskRunner runs one task as one runEngineQuery (src/engine.mjs): it resumes the SDK session of
-// the task's thread (ThreadSessionStore), gives the model peer_send through an SDK MCP server, turns
+// Tasks of `claude-peer serve`, `tui`, `ask` and `card` on the Agent SDK engine (docs/03-agent-sdk-migration.md,
+// P2, P2b and card k76). EngineTaskRunner keeps one query per thread (openEngineQuery, src/engine.mjs): it resumes
+// the SDK session of the task's thread (ThreadSessionStore), gives the model peer_send through an SDK MCP server, turns
 // the SDK's messages into the attach screen's events, and works out what the task cost.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod/v4';
-import { DEFAULT_MAX_THREADS, maskApiKey, normalizeEffort, resolveModel } from './config.mjs';
+import { DEFAULT_MAX_QUERIES, DEFAULT_MAX_THREADS, maskApiKey, normalizeEffort, resolveModel } from './config.mjs';
 import { listModels } from './models-api.mjs';
 import {
   buildEngineEnv,
@@ -16,7 +16,7 @@ import {
   inspectAgentsMd,
   defaultEngineConfigDir,
   prepareEngineConfigDir,
-  runEngineQuery,
+  openEngineQuery,
 } from './engine.mjs';
 
 // What claude-peer appends to Claude Code's system prompt on every query (0.2.2's src/agent.mjs).
@@ -96,7 +96,8 @@ export function threadSessionsPath(name, home = os.homedir()) {
 // peer-bridge thread key -> SDK session, in a file that outlives the serve process (O-16). limit is how
 // many threads the file keeps, the least recently used dropped first (--max-threads, src/config.mjs
 // DEFAULT_MAX_THREADS). The file is
-// read on every get and written whole on every set: a serve runs one task at a time, and a serve
+// read on every get and written whole, synchronously, on every set: the threads of one serve, which run at
+// the same time, write it one after another in the one JS thread, and a serve
 // killed between two tasks loses nothing. Each entry:
 //   { sessionId, cwd, totalCostUsd, updatedAt }
 // cwd is kept because the SDK files a session under its working folder: a serve started in another
@@ -138,11 +139,22 @@ export class ThreadSessionStore {
     const kept = Object.entries(threads)
       .sort(([, a], [, b]) => String(b.updatedAt).localeCompare(String(a.updatedAt)))
       .slice(0, this.limit);
-    const dir = path.dirname(this.file);
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    this._write(Object.fromEntries(kept));
+  }
+
+  // Drops threadKey's entry: its session did not resume.
+  forget(threadKey) {
+    const threads = this._read();
+    if (!(threadKey in threads)) return;
+    delete threads[threadKey];
+    this._write(threads);
+  }
+
+  _write(threads) {
+    fs.mkdirSync(path.dirname(this.file), { recursive: true, mode: 0o700 });
     // A rename replaces the file in one step, so a serve killed while writing leaves the old file.
     const temporary = `${this.file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-    fs.writeFileSync(temporary, `${JSON.stringify({ version: 1, threads: Object.fromEntries(kept) }, null, 2)}\n`, { mode: 0o600 });
+    fs.writeFileSync(temporary, `${JSON.stringify({ version: 1, threads }, null, 2)}\n`, { mode: 0o600 });
     fs.renameSync(temporary, this.file);
   }
 }
@@ -250,6 +262,8 @@ function usageSnapshot(usage, turns) {
 // The task's answer as the peer gets it. A query stopped by a limit has no answer text (2.5, item 3),
 // so the reason is said the way the old engine said it.
 function outcomeText(out, { maxBudgetUsd, maxTurns }) {
+  if (out.reason === 'interrupted') return 'Stopped: interrupted.';
+  if (out.reason === 'replaced') return 'Stopped: replaced by a new prompt.';
   if (out.reason === 'budget') return `Stopped: task budget limit ($${Number(maxBudgetUsd).toFixed(4)}) exceeded.`;
   if (out.reason === 'max_turns') return `Stopped: reached max_turns limit (${maxTurns}).`;
   if (!out.isError) return out.result ?? '';
@@ -259,7 +273,14 @@ function outcomeText(out, { maxBudgetUsd, maxTurns }) {
 
 // stopReason of a task result, in the old engine's words (0.2.2's src/agent.mjs runTurn): `ask` prints it and
 // the attach screen and the card read it.
-const STOP_REASONS = Object.freeze({ success: 'end_turn', budget: 'budget_exceeded', max_turns: 'max_turns', error: 'error' });
+const STOP_REASONS = Object.freeze({
+  success: 'end_turn',
+  budget: 'budget_exceeded',
+  max_turns: 'max_turns',
+  error: 'error',
+  interrupted: 'interrupted',
+  replaced: 'replaced',
+});
 
 const ZERO_USAGE = Object.freeze({
   turns: 0,
@@ -289,18 +310,25 @@ export function createEngineRunner(cfg, overrides = {}) {
     apiTimeoutMs: cfg.apiTimeoutMs,
     maxRetries: cfg.maxRetries,
     maxThreads: cfg.maxThreads,
+    maxQueries: cfg.maxQueries,
+    queryIdleSec: cfg.queryIdleSec,
     claudeExecutable: cfg.claudeExecutable,
     ...overrides,
   });
 }
 
-// The engine of one claude-peer process: `serve`, `tui` and `ask` (docs/03-agent-sdk-migration.md P2,
-// P2b). It holds the settings attach and tui change (model, effort, key, limits, read-only), runs each
-// task as one runEngineQuery in its thread's SDK session, and gives the attach screen its events.
-// Tasks run one at a time, in the order they were asked: a prompt typed in attach and a peer task
-// share the process (the old engine queued them the same way).
+// The deliveries of an input (src/engine.mjs INPUT_PRIORITY): with a turn running in the thread, steer
+// goes into it, queue runs after it, replace ends it and runs instead.
+export const TASK_DELIVERIES = Object.freeze(['steer', 'queue', 'replace']);
+
+// The engine of one claude-peer process: `serve`, `tui`, `ask` and a card (docs/03-agent-sdk-migration.md
+// P2, P2b, and its section on card k76). It holds the settings attach and tui change (model, effort,
+// key, limits, read-only), keeps one SDK query per thread (openEngineQuery) and gives the attach screen
+// its events. Threads run at the same time, up to maxQueries queries; inputs of one thread go into its
+// query as they come (TASK_DELIVERIES). A thread's query is closed after queryIdleSec with no turn and
+// no background command, and the thread's next input resumes its SDK session.
 export class EngineTaskRunner {
-  //   name            the serve's or tui's --name: names the thread file. Without one (ask) every task
+  //   name            the serve's or tui's --name: names the thread file. Without one (ask) every thread
   //                   starts a new SDK session and no thread file is written
   //   apiKey, baseUrl, model, effort, cwd, maxTokens, context   from loadConfig. An empty apiKey is
   //                   allowed (tui asks for one in Settings); a task without one fails at once
@@ -308,6 +336,10 @@ export class EngineTaskRunner {
   //   maxBudgetUsd, maxTurns   limits of one task (0 budget: no limit)
   //   streamIdleTimeoutMs, apiTimeoutMs, maxRetries   network limits of the `claude` child (src/config.mjs)
   //   maxThreads      threads the thread file keeps (--max-threads)
+  //   maxQueries      queries running at once (--max-queries, src/config.mjs DEFAULT_MAX_QUERIES)
+  //   queryIdleSec    seconds an idle query stays open (--query-idle; loadConfig gives src/config.mjs
+  //                   DEFAULT_QUERY_IDLE_SEC). 0 unless given: a runner made without loadConfig closes a
+  //                   query when its turn ends, so its `claude` child does not keep the process running
   //   claudeExecutable   the Claude Code executable to run (src/engine.mjs resolveClaudeExecutable);
   //                   null runs the SDK's own
   //   homeDir         the user's home: ~/.claude-peer and ~/.claude are read from it
@@ -328,6 +360,8 @@ export class EngineTaskRunner {
     apiTimeoutMs,
     maxRetries,
     maxThreads = DEFAULT_MAX_THREADS,
+    maxQueries = DEFAULT_MAX_QUERIES,
+    queryIdleSec = 0,
     claudeExecutable = null,
     homeDir = os.homedir(),
     includePartialMessages = true,
@@ -345,6 +379,9 @@ export class EngineTaskRunner {
     this.maxTurns = maxTurns;
     this.maxTokens = maxTokens;
     this.network = { streamIdleTimeoutMs, apiTimeoutMs, maxRetries };
+    this.maxQueries = Math.max(1, Math.floor(Number(maxQueries) || DEFAULT_MAX_QUERIES));
+    const idle = Number(queryIdleSec);
+    this.queryIdleMs = Number.isFinite(idle) && idle >= 0 ? idle * 1000 : 0;
     this.homeDir = homeDir;
     this.includePartialMessages = Boolean(includePartialMessages);
     this.logger = logger;
@@ -353,22 +390,51 @@ export class EngineTaskRunner {
     this.peerSendToolName = PEER_SEND_TOOL;
     // PeerBridgeWorker.sendPeerMessage once the process is on peer-bridge, so every task has peer_send.
     this.peerSend = null;
-    // What this process's tasks have cost, summed task by task, and their token usage.
+    // What this process's turns have cost, summed turn by turn, and their token usage.
     this.totalCostUsd = 0;
     this.usage = { ...ZERO_USAGE };
     this.configDir = null;
     this._listeners = new Set();
-    this._queue = Promise.resolve();
-    // The AbortController of the query that runs now (abort).
-    this._abortController = null;
+    // threadId -> the thread's query and what the runner knows of its SDK session (_thread)
+    this._threads = new Map();
+    // resolves of tasks waiting for a free query (_acquireQuery)
+    this._queryWaiters = [];
   }
 
-  // Ends the query that runs now: the SDK stops its `claude` child. Resolves once the tasks asked so
-  // far have ended, so a caller that exits afterwards leaves no child behind (a card stopped by
-  // `claude-peer stop`, src/card.mjs).
+  // Ends every query now: the SDK stops their `claude` children. Resolves once they have ended, so a
+  // caller that exits afterwards leaves no child behind (a card stopped by `claude-peer stop`,
+  // src/card.mjs; serve and tui on exit). The tasks waiting for them get reason 'error'.
   async abort() {
-    this._abortController?.abort();
-    await this._queue;
+    const ending = [];
+    for (const thread of this._threads.values()) {
+      clearTimeout(thread.idleTimer);
+      if (!thread.live) continue;
+      thread.live.close();
+      ending.push(thread.live.ended);
+    }
+    await Promise.all(ending);
+  }
+
+  // Closes the input of every query and resolves once they have ended: Claude Code first ends its
+  // running turns and the Bash commands it moved to the background, with the turns that answer them
+  // (`ask`, and a card that ends).
+  async close() {
+    const ending = [];
+    for (const thread of this._threads.values()) {
+      clearTimeout(thread.idleTimer);
+      if (!thread.live) continue;
+      thread.live.endInput();
+      ending.push(thread.live.ended);
+    }
+    await Promise.all(ending);
+  }
+
+  // Ends the running turn of threadId (session.interrupt). Its tasks end with stopReason 'interrupted'.
+  // Returns { interrupted }: false when no turn was running.
+  async interrupt(threadId) {
+    const live = this._threads.get(threadId)?.live;
+    if (!live) return { interrupted: false };
+    return { interrupted: await live.interrupt() };
   }
 
   // listener gets every attach event (SessionHost.recordEvent) and config.updated (PeerBridgeWorker).
@@ -411,7 +477,8 @@ export class EngineTaskRunner {
   }
 
   // A patch from attach or tui Settings (src/session.mjs session.configure). A value that does not
-  // parse is left as it was. Emits config.updated with the names changed.
+  // parse is left as it was. Emits config.updated with the names changed. A thread's query started
+  // with other values is closed and resumed at its next task that starts a turn (_liveQuery).
   updateSettings(patch = {}) {
     const p = patch && typeof patch === 'object' ? patch : {};
     const changed = [];
@@ -473,46 +540,6 @@ export class EngineTaskRunner {
     return buildEngineEnv({ apiKey, configDir: this.configDir, extra });
   }
 
-  // session is the query's sessionOptions value (src/engine.mjs).
-  async _query(prompt, { threadId, readOnly, session, onTranscriptPath }) {
-    // maxBudgetUsd is checked against what this query spends, not against total_cost_usd: a resumed
-    // query with a budget below the session's earlier total still ran (docs/03-agent-sdk-migration.md,
-    // P2 section). So it is the task's budget as it is.
-    const maxBudgetUsd = this.maxBudgetUsd > 0 ? this.maxBudgetUsd : undefined;
-    const abortController = new AbortController();
-    this._abortController = abortController;
-    try {
-      return await this._runQuery(prompt, { threadId, readOnly, session, onTranscriptPath, maxBudgetUsd, abortController });
-    } finally {
-      this._abortController = null;
-    }
-  }
-
-  _runQuery(prompt, { threadId, readOnly, session, onTranscriptPath, maxBudgetUsd, abortController }) {
-    return runEngineQuery({
-      prompt,
-      cwd: this.cwd,
-      env: this._env(),
-      tools: engineTools({ readOnly, context: this.context }),
-      ...(this.peerSend
-        ? { mcpServers: { [PEERS_MCP_SERVER]: createPeersMcpServer(this.peerSend, threadId) }, mcpTools: [PEER_SEND_TOOL] }
-        : {}),
-      maxBudgetUsd,
-      maxTurns: this.maxTurns,
-      session,
-      model: this.model,
-      effort: this.effort,
-      systemPromptAppend: DEFAULT_SYSTEM_PROMPT,
-      includePartialMessages: this.includePartialMessages,
-      onMessage: createEventMapper({ threadId, emit: (evt) => this._emit(evt), partial: this.includePartialMessages }),
-      onTranscriptPath,
-      abortController,
-      pathToClaudeCodeExecutable: this.claudeExecutable || undefined,
-      homeDir: this.homeDir,
-      context: this.context,
-    });
-  }
-
   // What a task in this runner's folder would get of the project's AGENTS.md (src/engine.mjs
   // inspectAgentsMd), for `claude-peer doctor`. No prompt is sent, so a missing key is replaced by a
   // placeholder Claude Code never sends.
@@ -526,71 +553,200 @@ export class EngineTaskRunner {
     });
   }
 
-  // Runs one task in the SDK session of threadId, after the tasks asked before it. readOnly narrows
-  // the local setting for this task (the bridge decides it from allowWrite and acceptFrom); it cannot
-  // widen it. A card (src/card.mjs) names the SDK session itself:
-  //   session                 { resume, sessionId, forkSession } (src/engine.mjs sessionOptions); the
-  //                           thread file is then neither read nor written
-  //   previousSessionCostUsd  the session's total_cost_usd before this task (the cost a resumed or
-  //                           forked session carries, docs/03-agent-sdk-migration.md 2.5 item 8)
-  //   onTranscriptPath        gets the SDK session file when the query starts
-  // Returns { text, isError, authFailed, apiError, turns, stopReason, usage, costUsd (this task),
-  // totalCostUsd (this process), sessionCostUsd (the session), sessionId, transcriptPath }.
-  runTask(prompt, { threadId, readOnly = false, session = null, previousSessionCostUsd = 0, onTranscriptPath } = {}) {
-    if (!threadId) throw new Error('runTask requires a "threadId"');
-    const run = () =>
-      this._runTask(prompt, { threadId, readOnly: readOnly === true || this.readOnly, session, previousSessionCostUsd, onTranscriptPath });
-    const next = this._queue.then(run, run);
-    this._queue = next.catch(() => {});
+  // The runner's state of one thread:
+  //   live        its query (openEngineQuery), null while none runs
+  //   key         the settings live was started with (_queryKey)
+  //   sessionId   the SDK session a result of this thread was written to: a new query resumes it
+  //   costBase    total_cost_usd of the thread's session after its last result (a resumed query's
+  //               total_cost_usd carries it, docs/03-agent-sdk-migration.md 2.5 item 8)
+  //   openCost    costBase when live was started: a query with a budget that has spent something is
+  //               not given a new turn (Claude Code counts maxBudgetUsd over the whole query)
+  //   lock        _liveQuery calls of the thread, one after another
+  _thread(threadId) {
+    let thread = this._threads.get(threadId);
+    if (thread) return thread;
+    thread = {
+      id: threadId,
+      live: null,
+      key: null,
+      sessionId: null,
+      costBase: 0,
+      openCost: 0,
+      known: null,
+      lock: Promise.resolve(),
+      idleTimer: null,
+      lastUsed: Date.now(),
+      quietWaiters: [],
+      onTranscriptPath: null,
+    };
+    this._threads.set(threadId, thread);
+    return thread;
+  }
+
+  _queryKey(readOnly) {
+    return JSON.stringify({
+      readOnly,
+      model: this.model,
+      effort: this.effort,
+      maxTurns: this.maxTurns,
+      maxBudgetUsd: this.maxBudgetUsd,
+      maxTokens: this.maxTokens,
+      apiKey: crypto.createHash('sha256').update(this.apiKey).digest('hex'),
+      baseUrl: this.baseUrl,
+      peerSend: Boolean(this.peerSend),
+    });
+  }
+
+  static _quiet(live) {
+    return !live.busy && live.backgroundTasks === 0 && !live.inputEnded;
+  }
+
+  // After a query's turn or background commands changed: wakes the tasks waiting for the thread to be
+  // quiet or for a free query, and starts or stops the idle timer.
+  _settle(thread) {
+    const live = thread.live;
+    clearTimeout(thread.idleTimer);
+    thread.idleTimer = null;
+    if (live && !live.busy && live.backgroundTasks === 0) {
+      for (const resolve of thread.quietWaiters.splice(0)) resolve();
+    }
+    if (live && EngineTaskRunner._quiet(live)) {
+      thread.idleTimer = setTimeout(() => {
+        if (thread.live !== live || !EngineTaskRunner._quiet(live)) return;
+        live.endInput();
+        this._emit({ type: 'query.closed', threadId: thread.id, reason: 'idle', idleSec: this.queryIdleMs / 1000 });
+      }, this.queryIdleMs);
+      thread.idleTimer.unref?.();
+    }
+    for (const resolve of this._queryWaiters.splice(0)) resolve();
+  }
+
+  // Waits until this process may start one more query: fewer than maxQueries run, or a quiet one of
+  // another thread (the least recently used) has been closed for it.
+  async _acquireQuery(thread) {
+    let announced = false;
+    for (;;) {
+      const running = [...this._threads.values()].filter((t) => t.live);
+      if (running.length < this.maxQueries) return;
+      const idle = running
+        .filter((t) => t !== thread && EngineTaskRunner._quiet(t.live))
+        .sort((a, b) => a.lastUsed - b.lastUsed)[0];
+      if (idle) {
+        clearTimeout(idle.idleTimer);
+        idle.live.endInput();
+        this._emit({ type: 'query.closed', threadId: idle.id, reason: 'max_queries', forThread: thread.id });
+        await idle.live.ended;
+        continue;
+      }
+      if (!announced) {
+        announced = true;
+        this._emit({ type: 'query.waiting', threadId: thread.id, maxQueries: this.maxQueries });
+      }
+      await new Promise((resolve) => this._queryWaiters.push(resolve));
+    }
+  }
+
+  // The thread's query a task goes into, started (or resumed) when there is none, or when the running one
+  // was started with other settings or, with a budget, has spent something: Claude Code counts
+  // maxBudgetUsd over its whole query, so each task with a budget gets a query of its own. That one is
+  // closed once it is quiet (no turn, no background command) and the new one resumes its session. A steer
+  // into a running turn always goes into the running query.
+  _liveQuery(thread, request) {
+    const next = thread.lock.then(() => this._ensureLive(thread, request));
+    thread.lock = next.catch(() => {});
     return next;
   }
 
-  async _runTask(prompt, { threadId, readOnly, session, previousSessionCostUsd, onTranscriptPath }) {
-    this._emit({ type: 'turn.start', threadId, prompt });
-    if (!this.apiKey) {
-      const result = {
-        text: `Error: ${MISSING_API_KEY}`,
-        isError: true,
-        authFailed: false,
-        apiError: null,
-        turns: 0,
-        stopReason: 'error',
-        usage: { ...ZERO_USAGE },
-        costUsd: 0,
-        totalCostUsd: this.totalCostUsd,
-        sessionCostUsd: 0,
-        sessionId: null,
-        transcriptPath: null,
-      };
-      this._emit({ type: 'turn.end', threadId, ...result, error: result.text });
-      return result;
+  async _ensureLive(thread, { readOnly, session, previousSessionCostUsd, delivery }) {
+    const key = this._queryKey(readOnly);
+    const live = thread.live;
+    if (live && !live.inputEnded) {
+      if (delivery === 'steer' && live.busy) return live;
+      const spent = this.maxBudgetUsd > 0 && (live.spentUsd ?? thread.openCost) > thread.openCost;
+      if (thread.key === key && !spent) return live;
+      if (live.busy || live.backgroundTasks > 0) await new Promise((resolve) => thread.quietWaiters.push(resolve));
+      live.endInput();
+      this._emit({ type: 'query.closed', threadId: thread.id, reason: spent ? 'budget' : 'settings' });
     }
-    let known = session ? null : this.store?.get(threadId, this.cwd) ?? null;
-    const threadSession = () => (known ? { resume: known.sessionId } : { sessionId: crypto.randomUUID() });
-    let out = await this._query(prompt, { threadId, readOnly, session: session ?? threadSession(), onTranscriptPath });
-    // A session file can be gone (the config folder was cleared): the resumed query then ends with
-    // error_during_execution, cost 0 and "No conversation found with session ID: <id>" (measured with
-    // Claude Code 2.1.341), and the task starts the thread again in a new session.
-    if (known && out.subtype === 'error_during_execution' && NO_CONVERSATION.test(out.thrown ?? '')) {
-      this.logger?.warn?.(`[claude-peer] session ${known.sessionId} of thread ${threadId} did not resume (${out.thrown}); starting a new session.`);
-      known = null;
-      out = await this._query(prompt, { threadId, readOnly, session: threadSession(), onTranscriptPath });
+    if (thread.live) await thread.live.ended;
+    await this._acquireQuery(thread);
+
+    // The session: the one this thread wrote to, else the caller's (a card), else the thread file's.
+    let sessionOptions;
+    if (thread.sessionId) {
+      sessionOptions = { resume: thread.sessionId };
+    } else if (session) {
+      sessionOptions = session;
+      thread.costBase = previousSessionCostUsd;
+    } else {
+      thread.known = this.store?.get(thread.id, this.cwd) ?? null;
+      sessionOptions = thread.known ? { resume: thread.known.sessionId } : { sessionId: crypto.randomUUID() };
+      thread.costBase = thread.known?.totalCostUsd ?? 0;
+    }
+    thread.resumed = Boolean(sessionOptions.resume);
+    thread.explicitSession = Boolean(session);
+    thread.openCost = thread.costBase;
+    thread.key = key;
+    // maxBudgetUsd is checked against what this query spends, not against total_cost_usd: a resumed
+    // query with a budget below the session's earlier total still ran (docs/03-agent-sdk-migration.md,
+    // P2 section). So it is the task's budget as it is.
+    const maxBudgetUsd = this.maxBudgetUsd > 0 ? this.maxBudgetUsd : undefined;
+    const opened = openEngineQuery({
+      cwd: this.cwd,
+      env: this._env(),
+      tools: engineTools({ readOnly, context: this.context }),
+      ...(this.peerSend
+        ? { mcpServers: { [PEERS_MCP_SERVER]: createPeersMcpServer(this.peerSend, thread.id) }, mcpTools: [PEER_SEND_TOOL] }
+        : {}),
+      maxBudgetUsd,
+      maxTurns: this.maxTurns,
+      session: sessionOptions,
+      model: this.model,
+      effort: this.effort,
+      systemPromptAppend: DEFAULT_SYSTEM_PROMPT,
+      includePartialMessages: this.includePartialMessages,
+      onMessage: createEventMapper({ threadId: thread.id, emit: (evt) => this._emit(evt), partial: this.includePartialMessages }),
+      onTranscriptPath: (file) => thread.onTranscriptPath?.(file),
+      onTurnStart: ({ background }) => {
+        if (background) this._emit({ type: 'turn.start', threadId: thread.id, origin: 'background', prompt: '(a background command ended)' });
+      },
+      onResult: (outcome, { background }) => this._turnResult(thread, outcome, { background }),
+      onStateChange: () => this._settle(thread),
+      pathToClaudeCodeExecutable: this.claudeExecutable || undefined,
+      homeDir: this.homeDir,
+      context: this.context,
+    });
+    thread.live = opened;
+    this._emit({ type: 'query.opened', threadId: thread.id, resumed: thread.resumed });
+    opened.ended.then(() => {
+      if (thread.live === opened) thread.live = null;
+      clearTimeout(thread.idleTimer);
+      this._settle(thread);
+    });
+    return opened;
+  }
+
+  // One result of a thread's query: its cost and usage go to the totals, its session to the thread file,
+  // and turn.end to the attach screen. Returns the task result its inputs get. background marks a turn
+  // Claude Code started for a background command (no input of a task asked for it).
+  _turnResult(thread, out, { background = false } = {}) {
+    // total_cost_usd of a resumed session carries its earlier turns (2.5, item 8): the turn's own cost
+    // is what it added to the session.
+    const costUsd = Math.max(0, out.totalCostUsd - thread.costBase);
+    thread.costBase = Math.max(thread.costBase, out.totalCostUsd);
+    this.totalCostUsd += costUsd;
+    // A query with a result message wrote its session file; one that ended without one may not have.
+    if (out.subtype && out.sessionId) {
+      thread.sessionId = out.sessionId;
+      if (this.store && !thread.explicitSession) {
+        this.store.set(thread.id, { sessionId: out.sessionId, cwd: this.cwd, totalCostUsd: thread.costBase });
+      }
     }
     // Claude Code did not say what it loaded (getContextUsage failed), so the AGENTS.md files its mod
     // might load were not added (src/engine.mjs judgeAgentsMd).
     const unknownAgentsMd = (out.agentsMd?.files ?? []).filter((f) => f.by === 'unknown').map((f) => f.path);
     if (unknownAgentsMd.length) {
       this.logger?.warn?.(`[claude-peer] Claude Code did not report its instruction files; not added: ${unknownAgentsMd.join(', ')}`);
-    }
-    // total_cost_usd of a resumed session carries its earlier tasks (2.5, item 8): the task's own
-    // cost is what it added to the session.
-    let previousCost = known && out.sessionId === known.sessionId ? known.totalCostUsd ?? 0 : 0;
-    if (session) previousCost = previousSessionCostUsd;
-    const costUsd = Math.max(0, out.totalCostUsd - previousCost);
-    this.totalCostUsd += costUsd;
-    // A query with a result message wrote its session file; one that ended without one may not have.
-    if (this.store && out.subtype && out.sessionId) {
-      this.store.set(threadId, { sessionId: out.sessionId, cwd: this.cwd, totalCostUsd: out.totalCostUsd });
     }
     const usage = usageSnapshot(out.usage, out.numTurns);
     for (const key of Object.keys(ZERO_USAGE)) this.usage[key] += usage[key];
@@ -607,14 +763,97 @@ export class EngineTaskRunner {
       sessionCostUsd: out.totalCostUsd,
       sessionId: out.sessionId,
       transcriptPath: out.transcriptPath,
+      turnId: out.userMessageUuids?.[0] ?? null,
+      background,
     };
     this._emit({
       type: 'turn.end',
-      threadId,
+      threadId: thread.id,
+      ...(background ? { origin: 'background' } : {}),
       ...result,
       ...(out.isError && out.reason === 'error' ? { error: result.text } : {}),
     });
     return result;
+  }
+
+  // Gives one task to the query of threadId. readOnly narrows the local setting for this task (the
+  // bridge decides it from allowWrite and acceptFrom); it cannot widen it.
+  //   delivery                'steer' | 'queue' | 'replace' (TASK_DELIVERIES): how the task goes into a
+  //                           turn that runs in the thread. With none running each starts a turn
+  //   session                 { resume, sessionId, forkSession } (src/engine.mjs sessionOptions) of the
+  //                           thread's first query (a card); the thread file is then neither read nor
+  //                           written
+  //   previousSessionCostUsd  that session's total_cost_usd before this task (the cost a resumed or
+  //                           forked session carries, docs/03-agent-sdk-migration.md 2.5 item 8)
+  //   onTranscriptPath        gets the SDK session file when the query starts
+  // Resolves when the turn the task went into ends, to { text, isError, authFailed, apiError, turns,
+  // stopReason, usage, costUsd (that turn), totalCostUsd (this process), sessionCostUsd (the session),
+  // sessionId, transcriptPath, turnId (the uuid of the input that started the turn), background (false),
+  // delivered ('started' | 'steered': the task went into a turn another task started) }. Tasks steered
+  // into one turn get the same result.
+  runTask(prompt, { threadId, readOnly = false, session = null, previousSessionCostUsd = 0, onTranscriptPath, delivery = 'queue' } = {}) {
+    if (!threadId) throw new Error('runTask requires a "threadId"');
+    if (!TASK_DELIVERIES.includes(delivery)) throw new Error(`runTask: unknown delivery "${delivery}"`);
+    return this._runTask(prompt, {
+      threadId,
+      readOnly: readOnly === true || this.readOnly,
+      session,
+      previousSessionCostUsd,
+      onTranscriptPath,
+      delivery,
+    });
+  }
+
+  async _runTask(prompt, { threadId, readOnly, session, previousSessionCostUsd, onTranscriptPath, delivery }) {
+    if (!this.apiKey) {
+      this._emit({ type: 'turn.start', threadId, prompt });
+      const result = {
+        text: `Error: ${MISSING_API_KEY}`,
+        isError: true,
+        authFailed: false,
+        apiError: null,
+        turns: 0,
+        stopReason: 'error',
+        usage: { ...ZERO_USAGE },
+        costUsd: 0,
+        totalCostUsd: this.totalCostUsd,
+        sessionCostUsd: 0,
+        sessionId: null,
+        transcriptPath: null,
+        turnId: null,
+        background: false,
+        delivered: 'started',
+      };
+      this._emit({ type: 'turn.end', threadId, ...result, error: result.text });
+      return result;
+    }
+    const thread = this._thread(threadId);
+    if (onTranscriptPath) thread.onTranscriptPath = onTranscriptPath;
+    for (let attempt = 0; ; attempt += 1) {
+      const live = await this._liveQuery(thread, { readOnly, session, previousSessionCostUsd, delivery });
+      thread.lastUsed = Date.now();
+      // The old attach screen shows a turn.start as a new turn: a steer into a running one is turn.input.
+      const into = delivery === 'steer' && live.busy;
+      this._emit({ type: into ? 'turn.input' : 'turn.start', threadId, prompt, delivery });
+      const { uuid, done } = live.send(prompt, delivery);
+      const out = await done;
+      // A session file can be gone (the config folder was cleared): the resumed query then ends with
+      // error_during_execution, cost 0 and "No conversation found with session ID: <id>" (measured with
+      // Claude Code 2.1.341), and the task starts the thread again in a new session.
+      const missing = [out.thrown, ...out.errors].some((text) => NO_CONVERSATION.test(text ?? ''));
+      if (attempt === 0 && thread.resumed && !thread.explicitSession && missing) {
+        this.logger?.warn?.(`[claude-peer] session ${thread.sessionId ?? thread.known?.sessionId} of thread ${threadId} did not resume; starting a new session.`);
+        live.close();
+        await live.ended;
+        thread.sessionId = null;
+        thread.known = null;
+        thread.costBase = 0;
+        this.store?.forget(threadId);
+        continue;
+      }
+      const result = out.task ?? this._turnResult(thread, out);
+      return { ...result, delivered: result.turnId && result.turnId !== uuid ? 'steered' : 'started' };
+    }
   }
 }
 
@@ -625,5 +864,6 @@ export class EngineTaskRunner {
 export async function probeEngine(cfg, { model } = {}) {
   const runner = createEngineRunner(cfg, { readOnly: true, context: false, maxTurns: 1, ...(model ? { model } : {}) });
   const res = await runner.runTask('Reply with OK.', { threadId: 'probe' });
+  await runner.close();
   return { ok: !res.isError, model: runner.model, costUsd: res.costUsd, error: res.isError ? res.text : null };
 }

@@ -606,6 +606,85 @@ steer-probe 의 첫 실행은 `cost=` 를 더하기 전이라 비용이 남지 �
 - README 의 「신뢰하지 않은 폴더에서 Claude Code 2.1.341 은 `git ls-files` · `git remote` 만 실행한다」는 2.1.341 의 측정이다. 2.1.349 에서는 `context.test.mjs` 의 첫 사례(요청에 git status 없음, 표식 파일 0개)만 확인했고, 어느 git 명령을 실행했는지는 다시 재지 않았다.
 - 2.1.327 보다 오래된 실행 파일과 `'initialize'` 의 조합은 재지 않았다.
 
+### 2.14 세션마다 오래 사는 query(카드 k76, 개선 계획 E1)
+
+2026-12-16 에 카드 k76 에서 만들고 쟀다. 조건:
+- SDK 0.3.349(실행 파일 2.1.349)를 job tmp 에 `npm ci` 로 설치하고 worktree 의 `node_modules` 는 그 설치를 가리키는 링크로 두었다.
+- 모델 요청은 127.0.0.1 의 모의 Messages API 로 보냈다. 이 서버는 대화 안의 지시 문자열로 응답을 고른다: `SCRIPT:read4` 는 요청마다 Read 호출 하나씩 네 번(응답마다 1,500 ms 지연) 뒤 text, `SCRIPT:bash:<초>` 는 Bash `sleep <초>; echo slept` 호출 하나 뒤 text, `MARK:<낱말>` 은 대화에 있으면 마지막 text 끝에 붙인다. 키는 지어낸 문자열이다.
+- 임시 `HOME` · `CLAUDE_PEER_SESSION_DIR` 는 `/private/tmp` 아래, 격리 `pbridged` 는 `PBRIDGE_HOME` = `PEER_BRIDGE_HOME` = 같은 임시 폴더로 띄웠다. 확인 스크립트(`h.mjs` · `c1.mjs` ~ `c9.mjs` · `raw.mjs` · `mock-api.mjs`)는 저장소 밖 job tmp 에 두었다.
+- 실제 API 는 확인 8 한 번(haiku)이다. 비용 $0.0017.
+
+#### SDK 실측
+
+`raw.mjs` 가 prompt 를 `AsyncIterable<SDKUserMessage>` 로 둔 `query()` 에 입력마다 `uuid` 를 주고 메시지를 기록했다.
+
+| 무엇 | 결과 |
+|---|---|
+| 턴과 입력의 대응 | result 의 `user_message_uuids` 가 그 턴이 받은 입력의 uuid 다. steer(`priority: 'next'`)는 한 result 에 두 uuid(`1a9dd723,e8460020`)로 들어갔다 |
+| 턴 시작 | 턴마다 `system` / `init` 이 먼저 온다 |
+| `total_cost_usd` | query 안에서 턴마다 누적된다(0.0000035 → 0.000007) |
+| `num_turns` | 턴마다 따로 센다(1, 1) |
+| `maxTurns` | 턴마다 적용된다. 첫 턴이 `error_max_turns` 로 끝난 뒤 다음 턴은 `success` 로 돌았다 |
+| `maxBudgetUsd` | query 전체로 적용된다. 첫 턴이 다 쓴 뒤 다음 턴은 모델 호출 없이 `error_max_budget_usd` 로 끝났다 |
+| `'now'` | 진행 중인 턴이 `subtype` `success` · 빈 `result` · `terminal_reason` `aborted_tools` 로 끝나고 새 턴이 돌았다 |
+| `interrupt()` | `{"still_queued":[]}` 로 끝나고 턴은 `error_during_execution` · `aborted_tools` 로 끝났다. 같은 query 에 다음 입력을 넣으면 새 턴이 돌았다 |
+| 에러 result 뒤 입력 닫기 | iterator 가 「Claude Code process exited with code 1」을 throw 했다 |
+| Bash 백그라운드(`BASH_DEFAULT_TIMEOUT_MS=3000`, `sleep 8`) | 3초에 `task_started` · `background_tasks_changed`(1개), 첫 result(`user_message_uuid` 있음), 명령이 끝나자 `task_notification`(`completed`) · `background_tasks_changed`(0개) · `init` · 둘째 result. 둘째 result 에는 `user_message_uuid` 가 없다 |
+| 백그라운드 명령이 도는 중 입력 닫기 | Claude Code 는 명령과 알림 턴이 끝날 때까지 기다렸다가 끝났다(첫 result 뒤 0.5초에 닫았는데 둘째 result 가 왔다) |
+
+#### 정한 것
+
+| 항목 | 정한 값 | 근거 |
+|---|---|---|
+| 입력 전달 | steer `next`, queue `later`, replace `now`, 중단만 할 때 `interrupt()`. 턴이 돌지 않으면 셋 다 턴을 시작한다 | 개선 계획 5절 · 10절 3 |
+| 턴과 입력의 대응 | 입력 uuid 를 result 의 `user_message_uuids` 와 맞춘다. 맞는 uuid 가 없는 result 는 백그라운드 명령의 알림 턴이다 | 위 실측 |
+| idle 닫기 | `--query-idle` 기본 300초. 턴도 백그라운드 명령도 없을 때부터 센다. 닫을 때는 입력만 닫는다 | 개선 계획 3절: idle 1분 148 MB · 5분 153 MB, 같은 query 의 다음 턴 첫 바이트 655 ms, resume 868 ~ 971 ms. 300초는 약 150 MB 로 턴마다 약 0.3초를 줄인다. 입력을 닫아도 백그라운드 명령이 죽지 않는다(위 실측) |
+| `loadConfig` 없이 만든 `EngineTaskRunner` | `queryIdleSec` 기본 0 | 라이브러리 호출과 `test/` 가 러너를 닫지 않는다. 300이면 `test/bridge.test.mjs` 가 305초 걸렸다(0 이면 5초) |
+| 동시 query 상한 | `--max-queries` 기본 4. 넘으면 다른 thread 의 idle query 가운데 가장 오래 쓰지 않은 것을 닫고, 없으면 기다린다(거절하지 않는다) | query 하나 176 ~ 187 MB(2절), 4개 약 750 MB. 거절하면 peer 는 그 메시지를 다시 보낼 수단이 없다 |
+| 비용 상한이 있는 작업 | 턴을 시작하는 작업이 query 가 이미 비용을 썼으면 그 query 를 닫고(턴과 백그라운드 명령이 끝난 뒤) resume 한 새 query 로 간다 | `maxBudgetUsd` 를 query 전체로 세므로(위 실측) 작업마다 상한을 주려면 query 가 작업마다 따로여야 한다. 기본 `--max-budget-usd` 0.50 인 serve · tui 는 그래서 턴마다 resume 한다. steer · queue · replace 는 진행 중인 턴에 그대로 들어간다 |
+| 설정이 바뀐 뒤 | model · effort · 한도 · 키 · base URL · read-only · peer_send 유무가 query 를 연 값과 다르면 위와 같이 닫고 resume 한다 | query 옵션은 연 뒤 바꿀 수 없다 |
+| serve | thread 마다 query. 같은 thread 의 후속 메시지는 steer(`delivery: 'steer'`), 다른 thread 는 동시에 돈다. 한 턴에 들어간 메시지들에는 같은 sender · `thread_id` 로 답을 한 번만 보낸다(contract 의 `task.complete` 는 메시지마다) | 개선 계획 6절 E1 |
+| card | 코멘트는 지금처럼 턴 사이에만 `--between-turns` 로 받는다. 작업마다 남은 한도로 query 를 새로 연다 | card 의 `--max-turns` 는 세션 전체로 세는데 Claude Code 는 턴마다 센다(위 실측). 진행 중인 턴에 넣으려면 턴 중에 `--between-turns` 명령을 돌려야 하고 그러면 uk 계약(출력 · 종료 코드 4)의 뜻이 바뀐다. card 의 세션 소켓은 H3 이다 |
+| 백그라운드 알림 턴 | 사용자 결정 A(2026-12-16, 카드 k76 코멘트 c3). 작업의 답은 그 작업 입력의 result 다. 알림 턴은 attach · tui 에 `origin: 'background'` 턴, serve 는 결과를 기다린 마지막 메시지의 보낸 쪽에게 같은 `thread_id` 로 `[background command ended] …` 메시지, `ask` 는 첫 답 뒤 이어 출력(`--json` 은 `background` 배열), card 는 비용에 더하고 그 턴이 끝난 뒤 상태를 적는다 | 0.3.1 은 마지막 result 를 답으로 냈다(개선 계획 3절) |
+
+#### 바꾼 것
+
+| 파일 | 바꾼 것 |
+|---|---|
+| `src/engine.mjs` | `openEngineQuery`(입력 스트림 query, `send` · `interrupt` · `endInput` · `close` · `ended`). `runEngineQuery` 는 그 위에서 prompt 하나를 돌리고 알림 턴을 `background` 로 따로 낸다. `endReason` 에 `interrupted` · `replaced` |
+| `src/engine-runner.mjs` | `EngineTaskRunner` 가 thread 마다 query 를 둔다. `runTask` 의 `delivery`, `interrupt(threadId)`, `close()`(입력을 닫고 끝나기를 기다림), `abort()`(모든 query 를 멈춤). 이벤트 `turn.input` · `query.opened` · `query.closed` · `query.waiting`. `ThreadSessionStore.forget`. `TASK_DELIVERIES` |
+| `src/config.mjs` | `maxQueries` · `queryIdleSec`, `DEFAULT_MAX_QUERIES` 4 · `DEFAULT_QUERY_IDLE_SEC` 300 |
+| `src/session.mjs` | `session.steer` · `session.queue` · `session.replace` · `session.interrupt`. `session.prompt` 는 `session.queue` 와 같다 |
+| `src/bridge.mjs` | `_workQueue` 를 지웠다. 메시지를 thread 마다 동시에 처리하고 `delivery: 'steer'` 로 넘긴다. 답 중복 방지(`repliedTurns`), 알림 턴 답 전달(`outcomeThreads` · `_sendBackgroundAnswer`). heartbeat 는 작업이 하나라도 돌면 `busy` |
+| `src/card.mjs` | 상태를 끝으로 적기 전에 `done` 이면 `engine.close()`, 그 밖이면 `engine.abort()`. `sessionCostUsd` 를 `turn.end` 이벤트로 갱신한다 |
+| `bin/claude-peer.mjs` | `--max-queries` · `--query-idle`, `doctor --json` 의 `max_queries` · `query_idle_sec`, `ask` 의 알림 턴 출력, serve · tui 종료 때 `engine.abort()` |
+| `src/index.mjs` | `openEngineQuery` · `TASK_DELIVERIES` · `DEFAULT_MAX_QUERIES` · `DEFAULT_QUERY_IDLE_SEC` |
+
+#### 확인
+
+확인마다 깬 판을 먼저 돌렸다. 「-」는 카드가 깬 판을 정하지 않은 확인이다.
+
+| # | 명령(job tmp `probe/`) | 정상 판 | 깬 판 |
+|---|---|---|---|
+| 1 steer | `node c1.mjs steer`: serve 의 세션 소켓에 `session.queue`(`SCRIPT:read4`), 첫 `tool.start` 에 `session.steer`(`MARK:S1`) | 두 응답 `turn=44b3cc50` 같음, `delivered=steered`, `text=ANSWER r5 [] S1`. 모의 API 요청 5개 가운데 3 · 4 · 5번째 본문에 S1 | `INPUT_PRIORITY.steer` 를 `'later'` 로: `turn=914b22e3` · `090ba306` 다름, 첫 답 `ANSWER r5 []`, S1 은 6번째 요청에만 |
+| 2 queue | `node c1.mjs queue` | 첫 답 `ANSWER r5 []`(8.2초), queue 답 `ANSWER r6 [MARK:Q1 queued] Q1`(9.7초), turnId 다름 | - |
+| 3 replace · interrupt | `node c1.mjs replace` | replace: 앞 턴 `stop=replaced`(2.0초), 새 턴 `ANSWER r6 [] N1`. interrupt: `{"interrupted":true}`, `stop=interrupted`. `claude` 자식은 idle query 1개, serve 종료 뒤 0개 | - |
+| 4 idle · resume | `node c4.mjs`: `--query-idle 3` | 턴 직후 자식 1개, 5초 뒤 0개, `query.closed(idle)`. 다음 입력 `query.opened(resumed=true)`, SDK 세션 id 같음 | idle 타이머의 `endInput()` 앞에서 return: 5초 뒤에도 자식 1개, `query.closed` 없음 |
+| 5 serve | `node c5.mjs two` · `node c5.mjs cap`(`--max-queries 1`), 격리 broker 에 `custom:sender` 를 등록해 `message.send` | two: thread A · B 의 첫 모델 요청이 12 ms 차이로 겹쳐 돌았다. A 의 후속 메시지는 `turn.input delivery=steer`, A 의 답 `ANSWER r9 [] F1`, 답 메시지 2개(A 1 · B 1). cap: `query.waiting` 뒤 B 의 첫 요청이 A 의 마지막 요청 뒤에 갔다 | - |
+| 6 Bash 백그라운드 | `node c6.mjs <cli>`(`ask`, `BASH_DEFAULT_TIMEOUT_MS=3000`, `sleep 6`) · `node c5.mjs bg`(serve) | ask: 4.4초에 `ANSWER r2 []`, 7.5초에 `ANSWER r3 []` 와 `background turns=1`. `--json` 은 `"text": "ANSWER r2 []"` 와 `background` 배열. serve: 답 `ANSWER r2 []` 뒤 `[background command ended] ANSWER r3 []` | HEAD `a1d5acb` 의 `ask`: 7.7초에 `ANSWER r3 []` 하나(앞 턴의 답이 알림 턴 답으로 바뀜) |
+| 7 옛 TUI | `node c7.mjs`: `claude-peer attach <세션>` 을 Python `pty.fork` 로 띄워 입력 | `You > hello from attach` · `ANSWER r1 [hello from attach]` 가 화면에 있고 세션 로그에 `turn.start turn.end`. HEAD `a1d5acb` 로 돌려도 같다 | - |
+| 8 실제 API | `node c8.mjs`(haiku, `--max-budget-usd 0.1`) | `text=a-word b-word c-word d-word STEERED`, `delivered=steered sameTurn=true`, Read 4번, $0.0017 | - |
+| card | `node c9.mjs <cli>`(`SCRIPT:bash:6` 카드) | `working` → 5.1초에 `costUsd` 0.0000105(첫 턴) → 8.1초에 `done` · `finished` · 0.0000175. 상태 파일 키가 HEAD 와 같다 | HEAD: 7.9초에 `done` · 0.0000175 |
+
+`npm test` 종료 코드 0, 59개 통과(사례 수 그대로).
+
+#### 남은 것
+
+- `docs/04-steer-probe.mjs` 는 다시 돌리지 않았다. 확인 1 의 깬 판이 대신 `priority` 대응을 바꾸면 결과가 달라지는 것을 보였고, 확인 8 이 실제 API 의 steer 를 한 번 보였다.
+- 모의 API 의 요청 2번째는 steer 보다 먼저 나갔다. 세션 소켓의 `tool.start` 이벤트가 오는 동안 Read 가 끝나고 다음 요청이 나갔기 때문이다. steer 는 「진행 중인 턴의 다음 모델 호출」이 아니라 「그 뒤의 모델 호출」에 들어갈 수 있다.
+- 백그라운드 명령이 도는 동안 설정 · 비용 상한 때문에 query 를 바꿔야 하는 작업은 그 명령이 끝날 때까지(Claude Code 가 30분 뒤 멈춘다) 기다린다. 두 프로세스가 같은 SDK 세션 파일에 쓰지 않게 하려는 것이다.
+- serve 가 보내는 알림 턴 답 메시지는 받는 쪽이 claude-peer 이면 그쪽에서 작업 하나가 된다(받는 쪽이 그 답을 기다리지 않았으므로).
+
 ## 3. 대응표
 
 | 기능 | 0.2.2 | 0.3.0 |

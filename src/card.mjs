@@ -621,14 +621,17 @@ function remainingLimits(state, usedTurns, spentUsd) {
 // Its own environment carries UK_SESSION_ID and UK_EXECUTOR and none of PARENT_SESSION_ENV (launchCard
 // and bin/claude-peer.mjs delete them), so Bash commands, the project's hooks and the --between-turns
 // command get the same values; the engine's `claude` child starts from it too (buildEngineEnv).
-// Each task is one SDK query in the card's own SDK session, whose id is the card's session id: the
-// first task starts it (sessionId), or for a --resume forks the earlier card's session into it
-// (resume + sessionId + forkSession), and every later task resumes it (docs/03-agent-sdk-migration.md 7,
-// card turns ①). The convention context is always on, as in 0.2.2.
+// The tasks run in one thread of the engine (EngineTaskRunner), in the card's own SDK session, whose id
+// is the card's session id: the first task starts it (sessionId), or for a --resume forks the earlier
+// card's session into it (resume + sessionId + forkSession), and a later task's query resumes it
+// (docs/03-agent-sdk-migration.md 7, card turns ①). The convention context is always on, as in 0.2.2.
 // Without betweenTurns the session ends after its first task. With it, each task that ends without a
 // limit or an error is followed by the command (runBetweenTurns): its output is the next task's
 // prompt; while it prints nothing the session is idle and runs it again every idlePollSec, up to
-// idleTimeoutSec after it became idle.
+// idleTimeoutSec after it became idle. A comment comes in only between turns, from that command (card
+// k76): the next task's limits are what the card has left, and Claude Code counts maxTurns per turn,
+// so each task starts a query with its own limits; the one before is closed once its turn and its
+// background commands have ended.
 // Returns the process exit code.
 export async function runCardWorker({ sessionId, prompt, cfg, dir = resolveCardsDir() }) {
   process.env.UK_SESSION_ID = sessionId;
@@ -690,12 +693,25 @@ export async function runCardWorker({ sessionId, prompt, cfg, dir = resolveCards
       Object.assign(state, { state: runState, status });
       writeCardState(dir, state);
     };
+    // The session's total after each turn, background turns too (below).
+    engine.onEvent((evt) => {
+      if (evt.type === 'turn.end' && evt.sessionCostUsd > 0) previousSessionCostUsd = evt.sessionCostUsd;
+    });
+    // Before the state is final the session's query is ended: done waits for the Bash commands it moved
+    // to the background and the turns Claude Code runs when they end (their cost counts), failed and
+    // blocked stop it at once.
+    const endEngine = async (ended) => {
+      if (ended.state === 'done') await engine.close();
+      else await engine.abort();
+      if (stopping) await new Promise(() => {});
+    };
     let nextPrompt = prompt;
     let usedTurns = 0;
     for (;;) {
       const limits = remainingLimits(state, usedTurns, engine.totalCostUsd);
       if (limits.blocked) {
-        finish({ ...limits.blocked, costUsd: engine.totalCostUsd });
+        await endEngine(limits.blocked);
+        finish({ ...limits.blocked, costUsd: engine.totalCostUsd, sessionCostUsd: previousSessionCostUsd });
         return 1;
       }
       engine.updateSettings({ maxTurns: limits.maxTurns, maxBudgetUsd: limits.maxBudgetUsd });
@@ -706,12 +722,12 @@ export async function runCardWorker({ sessionId, prompt, cfg, dir = resolveCards
       usedTurns += result.turns;
       // Once Claude Code took a prompt, the session file exists and the next task resumes it.
       if (result.transcriptPath) session = { resume: sessionId };
-      if (result.sessionCostUsd > 0) previousSessionCostUsd = result.sessionCostUsd;
       Object.assign(state, { costUsd: engine.totalCostUsd, sessionCostUsd: previousSessionCostUsd });
       writeCardState(dir, state);
       const ended = finalState(result);
       if (ended.state !== 'done' || !state.betweenTurns) {
-        finish({ ...ended, costUsd: engine.totalCostUsd });
+        await endEngine(ended);
+        finish({ ...ended, costUsd: engine.totalCostUsd, sessionCostUsd: previousSessionCostUsd });
         return result.isError ? 1 : 0;
       }
 
@@ -740,13 +756,15 @@ export async function runCardWorker({ sessionId, prompt, cfg, dir = resolveCards
         next = await betweenTurns();
       }
       if (next.prompt === undefined) {
-        finish({ ...next, costUsd: engine.totalCostUsd });
+        await endEngine(next);
+        finish({ ...next, costUsd: engine.totalCostUsd, sessionCostUsd: previousSessionCostUsd });
         return next.state === 'done' ? 0 : 1;
       }
       // trimmed as 0.2.2's runTurn trimmed every prompt (the command's output ends with a newline)
       nextPrompt = next.prompt.trim();
     }
   } catch (err) {
+    await engine.abort();
     finish({ state: 'failed', exitReason: 'error', detail: err?.message || String(err), costUsd: engine.totalCostUsd });
     return 1;
   }

@@ -1,5 +1,5 @@
-// The execution engine on the Claude Agent SDK (docs/03-agent-sdk-migration.md, P1). runEngineQuery
-// wraps one SDK query(): one prompt, run to its result message. prepareEngineConfigDir makes the
+// The execution engine on the Claude Agent SDK (docs/03-agent-sdk-migration.md, P1). openEngineQuery
+// keeps one SDK query() that takes input as it comes; runEngineQuery runs one prompt in one. prepareEngineConfigDir makes the
 // CLAUDE_CONFIG_DIR that claude-peer gives every query (section 7.1, choice ①: the user's global
 // CLAUDE.md, rules and skills through symbolic links, none of the user's settings.json or plugins).
 import { spawnSync } from 'node:child_process';
@@ -503,17 +503,329 @@ export function engineSettings({ context = true, memoryDir = null, trusted = tru
   return settings;
 }
 
-// Why a query ended. 'budget' and 'max_turns' are the card's exitReason values.
-function endReason(result) {
+// Why a turn ended. 'budget' and 'max_turns' are the card's exitReason values. 'interrupted' is a turn
+// stopped by interrupt(), 'replaced' one a 'now' input ended (measured with SDK 0.3.349: the replaced
+// turn ends with subtype success, no text and terminal_reason aborted_tools; the interrupted one with
+// error_during_execution).
+function endReason(result, { interrupted = false, replaced = false } = {}) {
   if (!result) return 'error';
+  if (interrupted) return 'interrupted';
+  if (replaced) return 'replaced';
   if (result.subtype === 'error_max_budget_usd') return 'budget';
   if (result.subtype === 'error_max_turns') return 'max_turns';
   if (result.is_error || result.subtype !== 'success') return 'error';
   return 'success';
 }
 
-// Runs one SDK query to its end and returns its outcome. It never throws for a failed query: an
-// Error from the SDK's iterator (it throws one after an error result, 2.2) becomes reason 'error'.
+// The priority of an input to a running query, by how it is delivered (docs/04-improvement-plan.md 5,
+// measured again with SDK 0.3.349 by card k76): steer goes into the running turn's next model call,
+// queue runs as a new turn after it, replace ends it and runs as a new turn. With no turn running all
+// three start a turn.
+const INPUT_PRIORITY = Object.freeze({ steer: 'next', queue: 'later', replace: 'now' });
+
+// The SDK options of a query (openEngineQuery), with the hooks that report back through record.
+function engineQueryOptions({
+  cwd,
+  env,
+  tools,
+  mcpServers,
+  mcpTools,
+  maxBudgetUsd,
+  maxTurns,
+  session,
+  model,
+  effort,
+  systemPromptAppend,
+  title,
+  includePartialMessages,
+  abortController,
+  pathToClaudeCodeExecutable,
+  homeDir,
+  context,
+  record,
+}) {
+  const memoryDir = context ? projectMemoryDir(cwd, homeDir) : null;
+  const settingSources = context ? settingSourcesFor(cwd, homeDir) : [];
+  const trusted = settingSources.includes('project');
+  const options = {
+    cwd,
+    env,
+    tools: [...tools],
+    allowedTools: [...tools, ...mcpTools],
+    permissionMode: ENGINE_PERMISSION_MODE,
+    settingSources,
+    systemPrompt: { type: 'preset', preset: 'claude_code', ...(systemPromptAppend ? { append: systemPromptAppend } : {}) },
+    hooks: joinHooks(
+      pathGuardHooks(createPathGuard({ cwd, homeDir, memoryDir, context })),
+      transcriptPathHooks(record.transcriptPath),
+      context && trusted
+        ? agentsMdHooks({ cwd, homeDir, contextUsage: record.contextUsage, onJudgement: record.agentsMd })
+        : {},
+    ),
+    includeHookEvents: true,
+    strictMcpConfig: true,
+    settings: engineSettings({ context, memoryDir, trusted }),
+    settingsDelivery: ENGINE_SETTINGS_DELIVERY,
+    stderr: record.stderr,
+    ...sessionOptions(session),
+  };
+  if (mcpServers) options.mcpServers = mcpServers;
+  if (maxBudgetUsd !== undefined) options.maxBudgetUsd = maxBudgetUsd;
+  if (maxTurns !== undefined) options.maxTurns = maxTurns;
+  if (model) options.model = model;
+  if (effort) options.effort = effort;
+  if (includePartialMessages) options.includePartialMessages = true;
+  if (title) options.title = title;
+  if (abortController) options.abortController = abortController;
+  if (pathToClaudeCodeExecutable) options.pathToClaudeCodeExecutable = pathToClaudeCodeExecutable;
+  return options;
+}
+
+// Starts one SDK query whose prompt is an input stream, and keeps it until its input is closed. Each
+// input is one SDK user message with its own uuid; the result message of a turn names the uuids of the
+// inputs it answered (user_message_uuids: the one that started it and the ones steered into it), so
+// every input gets the result of its own turn. A result that names none of them is a turn Claude Code
+// started by itself: after a Bash command it moved to the background (its timeout, 120 s by default)
+// ends, a task_notification comes and a turn answers it (measured with SDK 0.3.349, card k76). Such a
+// result goes to onBackgroundResult and answers no input.
+//   cwd, env, tools, mcpServers, mcpTools, model, effort, systemPromptAppend, title,
+//   includePartialMessages, pathToClaudeCodeExecutable, homeDir, context   as runEngineQuery
+//   maxBudgetUsd     Claude Code counts it over the whole query, every turn together (measured: after
+//                    one turn used it up, the next ended at once with error_max_budget_usd)
+//   maxTurns         Claude Code counts it per turn (measured: a turn that hit it did not stop the next)
+//   session          { resume, sessionId, forkSession } (sessionOptions)
+//   onMessage        every SDK message as it arrives
+//   onTranscriptPath the query's SDK session file, once, when the first turn starts
+//   onTurnStart      ({ background }) when a turn starts; background when no input waits for it
+//   onResult         (outcome, { background }) for every result before the inputs get it; what it
+//                    returns is added to the outcome as `task`
+//   onStateChange    () after anything that can change busy or backgroundTasks
+// Returns an object:
+//   send(text, delivery)   'steer' | 'queue' | 'replace' (INPUT_PRIORITY); returns { uuid, done }, done
+//                          resolving to the outcome (runEngineQuery's fields and userMessageUuids, task)
+//   interrupt()            ends the running turn; its inputs get reason 'interrupted'
+//   endInput()             no more input: Claude Code ends once its turns and background commands end
+//                          (measured: it waited for the background command and its turn)
+//   close()                stops the `claude` child now
+//   ended                  resolves to { thrown, stderr } once the query has ended. Inputs still
+//                          waiting then get reason 'error' with thrown
+//   busy, backgroundTasks, sessionId, transcriptPath, inputEnded, spentUsd (total_cost_usd of the last
+//   result: what this query has spent plus, on a resumed session, what the session carried)
+export function openEngineQuery({
+  cwd,
+  env,
+  tools = READ_ONLY_TOOLS,
+  mcpServers,
+  mcpTools = [],
+  maxBudgetUsd,
+  maxTurns,
+  session,
+  model,
+  effort,
+  systemPromptAppend,
+  title,
+  includePartialMessages = false,
+  onMessage,
+  onTranscriptPath,
+  onTurnStart,
+  onResult,
+  onStateChange,
+  abortController = new AbortController(),
+  pathToClaudeCodeExecutable,
+  homeDir = os.homedir(),
+  context = true,
+} = {}) {
+  if (!cwd) throw new Error('openEngineQuery requires "cwd"');
+  if (!env?.CLAUDE_CONFIG_DIR || !env.ANTHROPIC_API_KEY) throw new Error('openEngineQuery requires "env" from buildEngineEnv');
+  const stderrLines = [];
+  let running = null;
+  const state = {
+    transcriptPath: null,
+    agentsMd: null,
+    sessionId: session?.sessionId ?? null,
+    apiError: null,
+    turnRunning: false,
+    backgroundTurn: false,
+    backgroundTasks: 0,
+    interrupting: false,
+    replacing: null,
+    inputEnded: false,
+    spentUsd: null,
+    thrown: null,
+  };
+  const record = {
+    transcriptPath: (file) => {
+      if (state.transcriptPath === file) return;
+      state.transcriptPath = file;
+      if (onTranscriptPath) onTranscriptPath(file);
+    },
+    contextUsage: () => running.getContextUsage({ detail: 'summary' }),
+    agentsMd: (judgement) => {
+      state.agentsMd = judgement;
+    },
+    stderr: (text) => {
+      stderrLines.push(String(text));
+      if (stderrLines.length > 50) stderrLines.shift();
+    },
+  };
+  const options = engineQueryOptions({
+    cwd, env, tools, mcpServers, mcpTools, maxBudgetUsd, maxTurns, session, model, effort, systemPromptAppend,
+    title, includePartialMessages, abortController, pathToClaudeCodeExecutable, homeDir, context, record,
+  });
+
+  // The input stream: messages pushed by send, until endInput.
+  const pending = [];
+  let wake = null;
+  const input = async function* () {
+    for (;;) {
+      while (pending.length) yield pending.shift();
+      if (state.inputEnded) return;
+      await new Promise((resolve) => {
+        wake = resolve;
+      });
+    }
+  };
+  const nudge = () => {
+    wake?.();
+    wake = null;
+  };
+  // uuid -> resolve of the input's done promise
+  const waiters = new Map();
+  const changed = () => onStateChange?.();
+
+  const outcomeOf = (result, extra = {}) => ({
+    reason: endReason(result, extra),
+    result: result?.result ?? null,
+    isError: result ? Boolean(result.is_error) || Boolean(extra.interrupted) || Boolean(extra.replaced) : true,
+    subtype: result?.subtype ?? null,
+    terminalReason: result?.terminal_reason ?? null,
+    totalCostUsd: result?.total_cost_usd ?? 0,
+    numTurns: result?.num_turns ?? 0,
+    usage: result?.usage ?? null,
+    sessionId: state.sessionId,
+    transcriptPath: state.transcriptPath,
+    errors: result?.errors ?? [],
+    permissionDenials: result?.permission_denials ?? [],
+    apiError: state.apiError,
+    thrown: state.thrown ? String(state.thrown.message ?? state.thrown) : null,
+    stderr: stderrLines.join('').trim(),
+    agentsMd: state.agentsMd,
+    userMessageUuids: result?.user_message_uuids ?? (result?.user_message_uuid ? [result.user_message_uuid] : []),
+  });
+
+  const onResultMessage = (message) => {
+    state.turnRunning = false;
+    state.backgroundTurn = false;
+    if (typeof message.total_cost_usd === 'number') state.spentUsd = message.total_cost_usd;
+    const uuids = message.user_message_uuids ?? (message.user_message_uuid ? [message.user_message_uuid] : []);
+    const answered = uuids.filter((uuid) => waiters.has(uuid));
+    const interrupted = state.interrupting;
+    // A 'now' input ends the running turn: that turn's result does not name the replacing input.
+    const replaced = Boolean(state.replacing) && !uuids.includes(state.replacing);
+    state.interrupting = false;
+    if (!replaced) state.replacing = null;
+    const outcome = outcomeOf(message, { interrupted, replaced });
+    const background = answered.length === 0;
+    outcome.task = onResult?.(outcome, { background }) ?? null;
+    for (const uuid of answered) {
+      const resolve = waiters.get(uuid);
+      waiters.delete(uuid);
+      resolve(outcome);
+    }
+    state.apiError = null;
+    changed();
+  };
+
+  running = query({ prompt: input(), options });
+  const ended = (async () => {
+    try {
+      for await (const message of running) {
+        if (message.session_id) state.sessionId = message.session_id;
+        if (message.type === 'system' && message.subtype === 'init') {
+          state.turnRunning = true;
+          state.backgroundTurn = waiters.size === 0;
+          onTurnStart?.({ background: state.backgroundTurn });
+          changed();
+        }
+        if (message.type === 'system' && message.subtype === 'background_tasks_changed') {
+          state.backgroundTasks = Array.isArray(message.tasks) ? message.tasks.length : 0;
+          changed();
+        }
+        // A refused key comes as an assistant message with error 'authentication_failed' and the text
+        // "Invalid API key · Fix external API key", then a result with subtype success (measured, P2b).
+        if (message.type === 'assistant' && !message.parent_tool_use_id && message.error) state.apiError = message.error;
+        if (onMessage) onMessage(message);
+        if (message.type === 'result') onResultMessage(message);
+      }
+    } catch (error) {
+      state.thrown = error;
+    }
+    state.inputEnded = true;
+    state.turnRunning = false;
+    state.backgroundTasks = 0;
+    const left = outcomeOf(null);
+    for (const resolve of waiters.values()) resolve(left);
+    waiters.clear();
+    changed();
+    return { thrown: left.thrown, stderr: left.stderr };
+  })();
+
+  return {
+    send(text, delivery = 'queue') {
+      if (typeof text !== 'string' || !text) throw new Error('send requires a text');
+      if (state.inputEnded) throw new Error('the query takes no more input');
+      const priority = INPUT_PRIORITY[delivery];
+      if (!priority) throw new Error(`unknown delivery "${delivery}"`);
+      const uuid = crypto.randomUUID();
+      const done = new Promise((resolve) => waiters.set(uuid, resolve));
+      if (delivery === 'replace' && (state.turnRunning || waiters.size > 1)) state.replacing = uuid;
+      pending.push({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null, uuid, priority, session_id: '' });
+      nudge();
+      changed();
+      return { uuid, done };
+    },
+    async interrupt() {
+      if (!state.turnRunning) return false;
+      state.interrupting = true;
+      await running.interrupt();
+      return true;
+    },
+    endInput() {
+      state.inputEnded = true;
+      nudge();
+    },
+    close() {
+      state.inputEnded = true;
+      nudge();
+      running.close();
+    },
+    ended,
+    get busy() {
+      return state.turnRunning || waiters.size > 0;
+    },
+    get backgroundTasks() {
+      return state.backgroundTasks;
+    },
+    get sessionId() {
+      return state.sessionId;
+    },
+    get transcriptPath() {
+      return state.transcriptPath;
+    },
+    get inputEnded() {
+      return state.inputEnded;
+    },
+    get spentUsd() {
+      return state.spentUsd;
+    },
+  };
+}
+
+// Runs one prompt as one query and returns the outcome of its turn. It never throws for a failed
+// query: an Error from the SDK's iterator (it throws one after an error result, 2.2) becomes reason
+// 'error'. The query ends once Claude Code has ended, so a Bash command the turn moved to the
+// background is waited for; the turns Claude Code ran for such commands are in `background`, apart
+// from the answer (before card k76 the last of them replaced it).
 //   prompt           the user message
 //   cwd              working folder of the query
 //   env              the whole child environment (buildEngineEnv)
@@ -537,126 +849,30 @@ function endReason(result) {
 //                    are added (agentsMdHooks)
 // Returns { reason: 'success' | 'error' | 'max_turns' | 'budget', result, isError, subtype,
 //   terminalReason, totalCostUsd, numTurns, usage, sessionId, transcriptPath, errors, permissionDenials,
-//   apiError, thrown, stderr, agentsMd }. agentsMd is judgeAgentsMd's last result, null when the
+//   apiError, thrown, stderr, agentsMd, background }. agentsMd is judgeAgentsMd's last result, null when the
 //   AGENTS.md hooks were not set or never ran. transcriptPath is null when the query ended before Claude Code took
 //   the prompt. apiError is the SDK's error kind of the last failed API response
-//   ('authentication_failed' for a key the API refused), null when no response failed.
+//   ('authentication_failed' for a key the API refused), null when no response failed. background holds
+//   { result, totalCostUsd } of each turn Claude Code started for a background command.
 // totalCostUsd is the SDK's total_cost_usd: on a resumed or forked session it carries the cost the
 // session's transcript saved before this query too (sdk.d.ts SDKResultError.total_cost_usd).
-export async function runEngineQuery({
-  prompt,
-  cwd,
-  env,
-  tools = READ_ONLY_TOOLS,
-  mcpServers,
-  mcpTools = [],
-  maxBudgetUsd,
-  maxTurns,
-  session,
-  model,
-  effort,
-  systemPromptAppend,
-  title,
-  includePartialMessages = false,
-  onMessage,
-  onTranscriptPath,
-  abortController,
-  pathToClaudeCodeExecutable,
-  homeDir = os.homedir(),
-  context = true,
-} = {}) {
+export async function runEngineQuery({ prompt, ...rest } = {}) {
   if (typeof prompt !== 'string' || !prompt) throw new Error('runEngineQuery requires a "prompt"');
-  if (!cwd) throw new Error('runEngineQuery requires "cwd"');
-  if (!env?.CLAUDE_CONFIG_DIR || !env.ANTHROPIC_API_KEY) throw new Error('runEngineQuery requires "env" from buildEngineEnv');
-  const memoryDir = context ? projectMemoryDir(cwd, homeDir) : null;
-  const settingSources = context ? settingSourcesFor(cwd, homeDir) : [];
-  let transcriptPath = null;
-  const recordTranscriptPath = (file) => {
-    if (transcriptPath === file) return;
-    transcriptPath = file;
-    if (onTranscriptPath) onTranscriptPath(file);
-  };
-  let agentsMd = null;
-  let running = null;
-  const trusted = settingSources.includes('project');
-  const options = {
-    cwd,
-    env,
-    tools: [...tools],
-    allowedTools: [...tools, ...mcpTools],
-    permissionMode: ENGINE_PERMISSION_MODE,
-    settingSources,
-    systemPrompt: { type: 'preset', preset: 'claude_code', ...(systemPromptAppend ? { append: systemPromptAppend } : {}) },
-    hooks: joinHooks(
-      pathGuardHooks(createPathGuard({ cwd, homeDir, memoryDir, context })),
-      transcriptPathHooks(recordTranscriptPath),
-      context && trusted
-        ? agentsMdHooks({
-            cwd,
-            homeDir,
-            contextUsage: () => running.getContextUsage({ detail: 'summary' }),
-            onJudgement: (judgement) => {
-              agentsMd = judgement;
-            },
-          })
-        : {},
-    ),
-    includeHookEvents: true,
-    strictMcpConfig: true,
-    settings: engineSettings({ context, memoryDir, trusted }),
-    settingsDelivery: ENGINE_SETTINGS_DELIVERY,
-    ...sessionOptions(session),
-  };
-  if (mcpServers) options.mcpServers = mcpServers;
-  if (maxBudgetUsd !== undefined) options.maxBudgetUsd = maxBudgetUsd;
-  if (maxTurns !== undefined) options.maxTurns = maxTurns;
-  if (model) options.model = model;
-  if (effort) options.effort = effort;
-  if (includePartialMessages) options.includePartialMessages = true;
-  if (title) options.title = title;
-  if (abortController) options.abortController = abortController;
-  if (pathToClaudeCodeExecutable) options.pathToClaudeCodeExecutable = pathToClaudeCodeExecutable;
-  const stderrLines = [];
-  options.stderr = (text) => {
-    stderrLines.push(String(text));
-    if (stderrLines.length > 50) stderrLines.shift();
-  };
-
-  let result = null;
-  let sessionId = options.sessionId ?? null;
-  let apiError = null;
-  let thrown = null;
-  try {
-    running = query({ prompt, options });
-    for await (const message of running) {
-      if (message.session_id) sessionId = message.session_id;
-      if (message.type === 'result') result = message;
-      // A refused key comes as an assistant message with error 'authentication_failed' and the text
-      // "Invalid API key · Fix external API key", then a result with subtype success (measured, P2b).
-      if (message.type === 'assistant' && !message.parent_tool_use_id && message.error) apiError = message.error;
-      if (onMessage) onMessage(message);
-    }
-  } catch (error) {
-    thrown = error;
-  }
-  return {
-    reason: endReason(result),
-    result: result?.result ?? null,
-    isError: result ? Boolean(result.is_error) : true,
-    subtype: result?.subtype ?? null,
-    terminalReason: result?.terminal_reason ?? null,
-    totalCostUsd: result?.total_cost_usd ?? 0,
-    numTurns: result?.num_turns ?? 0,
-    usage: result?.usage ?? null,
-    sessionId,
-    transcriptPath,
-    errors: result?.errors ?? [],
-    permissionDenials: result?.permission_denials ?? [],
-    apiError,
-    thrown: thrown ? String(thrown.message ?? thrown) : null,
-    stderr: stderrLines.join('').trim(),
-    agentsMd,
-  };
+  if (!rest.cwd) throw new Error('runEngineQuery requires "cwd"');
+  if (!rest.env?.CLAUDE_CONFIG_DIR || !rest.env.ANTHROPIC_API_KEY) throw new Error('runEngineQuery requires "env" from buildEngineEnv');
+  const background = [];
+  const live = openEngineQuery({
+    ...rest,
+    onResult: (outcome, { background: unasked }) => {
+      if (unasked) background.push({ result: outcome.result, totalCostUsd: outcome.totalCostUsd });
+    },
+  });
+  const { done } = live.send(prompt);
+  live.endInput();
+  const outcome = await done;
+  const { thrown, stderr } = await live.ended;
+  const { task, userMessageUuids, ...out } = outcome;
+  return { ...out, thrown: out.thrown ?? thrown, stderr, background };
 }
 
 // What a query in cwd would get of the project's AGENTS.md, for `claude-peer doctor --context`. It

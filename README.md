@@ -173,6 +173,37 @@ claude-peer doctor --json   # read_only, allow_write, accept_from
 |---|---|---|---|---|
 | `--max-threads <n>` (at least 1) | `CLAUDE_PEER_MAX_THREADS` | `maxThreads` | `256` | `serve`, `tui` |
 
+### One query per thread (`--max-queries`, `--query-idle`)
+
+Each thread keeps one SDK query (one `claude` child) while it has work, so input can go into a turn that is running. Threads run at the same time: a peer message no longer waits for another thread's task.
+
+| Option | Env / user `.env` | `config.json` key | Default | Commands |
+|---|---|---|---|---|
+| `--max-queries <n>` (at least 1) | `CLAUDE_PEER_MAX_QUERIES` | `maxQueries` | `4` | `serve`, `tui` |
+| `--query-idle <s>` (0 or more) | `CLAUDE_PEER_QUERY_IDLE_SEC` | `queryIdleSec` | `300` | `serve`, `tui` |
+
+- `--max-queries`: queries running at once. A query's `claude` child takes 176 to 187 MB. Past the limit, the least recently used query with nothing running is closed; when every query is running, the task waits (event `query.waiting`). This is not `--max-threads`, which counts the threads of the thread file.
+- `--query-idle`: seconds a query stays open with no turn and no background command running. Then its input is closed, and the thread's next input resumes its SDK session (event `query.closed`). `0` closes it when its turn ends.
+- With a per-task budget (`--max-budget-usd` above 0), a task that starts a turn gets a query of its own: Claude Code counts the budget over a whole query. Steering into a running turn still works.
+
+How an input goes into a running turn of its thread:
+
+| Delivery | Session socket method | Peer message (`serve`) | What happens |
+|---|---|---|---|
+| steer | `session.steer` | a message on a thread whose turn runs | It goes into the running turn's next model call. Both inputs get that turn's result; the peer gets one reply |
+| queue | `session.queue` (`session.prompt` is the same) | - | It runs as a new turn after the running one |
+| replace | `session.replace` | - | The running turn stops (`stopReason` `replaced`) and the input runs instead |
+| interrupt | `session.interrupt` | - | The running turn stops (`stopReason` `interrupted`) |
+
+With no turn running, steer, queue and replace all start a turn. Each method takes `{ prompt, threadId }` (`threadId` defaults to `tui`; `session.interrupt` takes only `threadId`) and answers with the result of the turn the prompt went into, with `delivered` (`started` or `steered`) and `turnId`.
+
+**Bash commands moved to the background.** Claude Code moves a Bash command that runs past its timeout (`BASH_DEFAULT_TIMEOUT_MS`, 120000 ms by default) to the background; when it ends, Claude Code runs one more turn to answer it. That turn's answer does not replace the task's answer:
+
+- `serve`: sent to the sender of the thread's latest message that expected an outcome, as one more message on the same `thread_id`, starting with `[background command ended]`.
+- `ask`: printed after the task's answer once the command ends; `ask` waits for it. `--json` prints one object with a `background` array.
+- attach, `tui`: shown as its own turn (`turn.start` and `turn.end` with `origin: "background"`).
+- `card`: its cost is in `costUsd`; the state is written after it ends. The state file and `cards --json` fields and the exit codes are unchanged.
+
 ### Network limits
 
 The engine gives these values to its `claude` child, whose requests to the API they limit. Claude Code's own defaults (300000 ms idle wait, 10 retries) held one task for about 6 minutes per unanswered request (`docs/03-agent-sdk-migration.md` 2.4 and P2).
@@ -219,7 +250,7 @@ The result carries `thread_id`, `hop_count` and `max_hops`. peer-bridge blocks a
 
 ### Convention context (`--context`)
 
-With the context on, Claude Code reads the instructions it reads at session start: claude-peer chooses, per query, which settings sources and folders it gets (`src/engine.mjs` `runEngineQuery`), and Claude Code loads the files.
+With the context on, Claude Code reads the instructions it reads at session start: claude-peer chooses, per query, which settings sources and folders it gets (`src/engine.mjs` `openEngineQuery`), and Claude Code loads the files.
 
 | Query option | Context on, trusted folder | Context on, folder not trusted | Context off |
 |---|---|---|---|
@@ -388,10 +419,12 @@ peer-bridge (`pbridged`) is a local broker that lets multiple AI coding agents (
 | `listModels` | `src/models-api.mjs` | One `GET /v1/models` request; returns the parsed JSON response |
 | `probeEngine` | `src/engine-runner.mjs` | Runs one read-only engine query (`doctor --probe-api`, `models --probe`) |
 | `resolveClaudeExecutable`, `claudeExecutableVersion` | `src/engine.mjs` | Path and `--version` of the Claude Code executable (`doctor`) |
-| `runEngineQuery`, `inspectAgentsMd`, `settingSourcesFor`, `projectMemoryDir`, `prepareEngineConfigDir`, `defaultEngineConfigDir` | `src/engine.mjs` | One SDK query and the convention-context choices it uses |
+| `openEngineQuery`, `runEngineQuery`, `inspectAgentsMd`, `settingSourcesFor`, `projectMemoryDir`, `prepareEngineConfigDir`, `defaultEngineConfigDir` | `src/engine.mjs` | An SDK query that takes input as it comes (`openEngineQuery`), one prompt in one query (`runEngineQuery`; turns Claude Code ran for background commands are in `background`), and the convention-context choices they use |
 | `PARENT_SESSION_ENV`, `dropParentSessionEnv` | `src/child-env.mjs` | Moved from `src/tools.mjs`, unchanged |
 | `resolveSafePath` | `src/paths.mjs` | Moved from `src/tools.mjs`, unchanged |
 | `DEFAULT_MAX_THREADS` | `src/config.mjs` | Default of `--max-threads` (256) |
+| `DEFAULT_MAX_QUERIES`, `DEFAULT_QUERY_IDLE_SEC` | `src/config.mjs` | Defaults of `--max-queries` (4) and `--query-idle` (300) |
+| `TASK_DELIVERIES` | `src/engine-runner.mjs` | `['steer', 'queue', 'replace']`, the `delivery` values of `EngineTaskRunner.runTask` |
 
 ## License
 
@@ -524,6 +557,37 @@ claude-peer doctor --json   # read_only, allow_write, accept_from
 |---|---|---|---|---|
 | `--max-threads <n>`(1 이상) | `CLAUDE_PEER_MAX_THREADS` | `maxThreads` | `256` | `serve` · `tui` |
 
+### 스레드마다 query 하나(`--max-queries` · `--query-idle`)
+
+스레드마다 할 일이 있는 동안 SDK query 하나(`claude` 자식 하나)를 유지한다. 그래서 진행 중인 턴에 입력을 넣을 수 있다. 스레드는 동시에 돈다. peer 메시지가 다른 스레드의 작업이 끝나기를 기다리지 않는다.
+
+| 옵션 | 환경 변수 / 사용자 `.env` | `config.json` 키 | 기본값 | 명령 |
+|---|---|---|---|---|
+| `--max-queries <n>`(1 이상) | `CLAUDE_PEER_MAX_QUERIES` | `maxQueries` | `4` | `serve` · `tui` |
+| `--query-idle <s>`(0 이상) | `CLAUDE_PEER_QUERY_IDLE_SEC` | `queryIdleSec` | `300` | `serve` · `tui` |
+
+- `--max-queries`: 동시에 도는 query 수. query 하나의 `claude` 자식이 176 ~ 187 MB 다. 상한에 이르면 아무것도 돌지 않는 query 가운데 가장 오래 쓰지 않은 것을 닫고, 모든 query 가 돌고 있으면 작업이 기다린다(이벤트 `query.waiting`). 스레드 파일의 스레드 수인 `--max-threads` 와 다른 값이다.
+- `--query-idle`: 턴도 백그라운드 명령도 돌지 않는 query 를 열어 두는 초. 지나면 입력을 닫고, 그 스레드의 다음 입력이 SDK 세션을 resume 한다(이벤트 `query.closed`). `0` 이면 턴이 끝날 때 닫는다.
+- 작업당 비용 상한(`--max-budget-usd` 가 0 보다 큼)이 있으면 턴을 시작하는 작업마다 query 를 따로 연다. Claude Code 가 상한을 query 전체로 세기 때문이다. 진행 중인 턴에 steer 하는 것은 그대로 된다.
+
+입력이 그 스레드의 진행 중인 턴에 들어가는 방식:
+
+| 전달 | 세션 소켓 메서드 | peer 메시지(`serve`) | 결과 |
+|---|---|---|---|
+| steer | `session.steer` | 턴이 도는 스레드에 온 메시지 | 진행 중인 턴의 다음 모델 호출에 들어간다. 두 입력이 그 턴의 결과를 받고 peer 에게는 답이 하나 간다 |
+| queue | `session.queue`(`session.prompt` 와 같다) | - | 진행 중인 턴이 끝난 뒤 새 턴으로 돈다 |
+| replace | `session.replace` | - | 진행 중인 턴을 멈추고(`stopReason` `replaced`) 이 입력을 돌린다 |
+| interrupt | `session.interrupt` | - | 진행 중인 턴을 멈춘다(`stopReason` `interrupted`) |
+
+돌고 있는 턴이 없으면 steer · queue · replace 모두 턴을 시작한다. 각 메서드는 `{ prompt, threadId }` 를 받고(`threadId` 기본값 `tui`, `session.interrupt` 는 `threadId` 만), 입력이 들어간 턴의 결과를 `delivered`(`started` 또는 `steered`) · `turnId` 와 함께 돌려준다.
+
+**백그라운드로 옮겨진 Bash 명령.** Claude Code 는 시간 제한(`BASH_DEFAULT_TIMEOUT_MS`, 기본 120000 ms)을 넘긴 Bash 명령을 백그라운드로 옮기고, 그 명령이 끝나면 턴을 하나 더 돈다. 그 턴의 답은 작업의 답을 바꾸지 않는다.
+
+- `serve`: 그 스레드에서 결과를 기다린 마지막 메시지의 보낸 쪽에게 같은 `thread_id` 로 메시지를 하나 더 보낸다. 본문은 `[background command ended]` 로 시작한다.
+- `ask`: 명령이 끝나면 작업의 답 뒤에 출력한다. `ask` 는 그때까지 기다린다. `--json` 은 객체 하나에 `background` 배열을 넣어 출력한다.
+- attach · `tui`: 따로 된 턴으로 보인다(`origin: "background"` 인 `turn.start` · `turn.end`).
+- `card`: 그 비용이 `costUsd` 에 들어가고, 상태는 그 턴이 끝난 뒤 적는다. 상태 파일 · `cards --json` 의 필드와 종료 코드는 그대로다.
+
 ### 네트워크 제한
 
 엔진은 아래 값을 `claude` 자식 프로세스에 주고, 그 값이 API 요청을 제한한다. Claude Code 의 기본값(idle 대기 300000 ms, 재시도 10회)에서는 응답이 없는 요청 하나가 태스크를 약 6분 붙잡았다(`docs/03-agent-sdk-migration.md` 2.4 · P2).
@@ -570,7 +634,7 @@ contract 작업은 이 두 줄 뒤에 `[peer-bridge task …]` 줄이 그대로 
 
 ### 규약 문맥(`--context`)
 
-문맥을 켜면 Claude Code 가 세션을 시작할 때 읽는 지시문을 읽는다. claude-peer 는 query 마다 Claude Code 에 줄 설정 출처와 폴더를 정하고(`src/engine.mjs` `runEngineQuery`), 파일은 Claude Code 가 읽는다.
+문맥을 켜면 Claude Code 가 세션을 시작할 때 읽는 지시문을 읽는다. claude-peer 는 query 마다 Claude Code 에 줄 설정 출처와 폴더를 정하고(`src/engine.mjs` `openEngineQuery`), 파일은 Claude Code 가 읽는다.
 
 | query 옵션 | 문맥 켬, 신뢰한 폴더 | 문맥 켬, 신뢰하지 않은 폴더 | 문맥 끔 |
 |---|---|---|---|
@@ -715,10 +779,12 @@ claude-peer stop <sessionId|shortId>
 | `listModels` | `src/models-api.mjs` | `GET /v1/models` 요청 한 번. JSON 응답을 파싱해 반환한다 |
 | `probeEngine` | `src/engine-runner.mjs` | 읽기 전용 엔진 query 하나를 실행한다(`doctor --probe-api` · `models --probe`) |
 | `resolveClaudeExecutable` · `claudeExecutableVersion` | `src/engine.mjs` | Claude Code 실행 파일의 경로와 `--version`(`doctor`) |
-| `runEngineQuery` · `inspectAgentsMd` · `settingSourcesFor` · `projectMemoryDir` · `prepareEngineConfigDir` · `defaultEngineConfigDir` | `src/engine.mjs` | SDK query 하나와 그 query 가 쓰는 규약 문맥 값 |
+| `openEngineQuery` · `runEngineQuery` · `inspectAgentsMd` · `settingSourcesFor` · `projectMemoryDir` · `prepareEngineConfigDir` · `defaultEngineConfigDir` | `src/engine.mjs` | 입력을 오는 대로 받는 SDK query(`openEngineQuery`), prompt 하나를 query 하나로 돌리기(`runEngineQuery`, 백그라운드 명령 때문에 Claude Code 가 돈 턴은 `background` 에), 그 query 들이 쓰는 규약 문맥 값 |
 | `PARENT_SESSION_ENV` · `dropParentSessionEnv` | `src/child-env.mjs` | `src/tools.mjs` 에서 그대로 옮겼다 |
 | `resolveSafePath` | `src/paths.mjs` | `src/tools.mjs` 에서 그대로 옮겼다 |
 | `DEFAULT_MAX_THREADS` | `src/config.mjs` | `--max-threads` 기본값(256) |
+| `DEFAULT_MAX_QUERIES` · `DEFAULT_QUERY_IDLE_SEC` | `src/config.mjs` | `--max-queries` 기본값(4) · `--query-idle` 기본값(300) |
+| `TASK_DELIVERIES` | `src/engine-runner.mjs` | `['steer', 'queue', 'replace']`. `EngineTaskRunner.runTask` 의 `delivery` 값 |
 
 ### 라이선스
 
