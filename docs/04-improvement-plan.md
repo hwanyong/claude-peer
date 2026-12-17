@@ -1,6 +1,6 @@
 # claude-peer 개선 계획: 헤드리스 · Agent SDK · 새 TUI
 
-작성 · 결정 2026-12-16. 기준은 claude-peer 0.3.0(main `c66a553`), `@anthropic-ai/claude-agent-sdk` 0.3.341, 그 SDK 가 가져오는 Claude Code 엔진 2.1.341 이다. 이 문서는 계획이고, 코드는 아직 바꾸지 않았다. 결정은 10절에 있다.
+작성 · 결정 2026-12-16. 작성 기준은 claude-peer 0.3.0(main `c66a553`), `@anthropic-ai/claude-agent-sdk` 0.3.341, 그 SDK 가 가져오는 Claude Code 엔진 2.1.341 이다. 지금 상태(2026-12-16, main `8142908`, claude-peer 0.3.1, SDK 0.3.349 · 엔진 2.1.349): P0 ~ P2 와 P3a(k81)를 구현해 main 에 합쳤고(k81 은 사용자 터미널 확인 대기), P3b(k82)는 진행 중이며, P4 · P5 는 아직이다(1절 「진행 상황」 표). 결정은 10절에 있다.
 
 사용자 지시(2026-12-16): Claude API 전용 워커 역할을 유지하면서 헤드리스 모드 · Agent SDK 사용 · TUI 의 완성도를 높인다. Cline 같은 오픈소스 CLI 코딩 에이전트를 벤치마킹해 개선안을 낸다. TUI 는 지금 것을 고치지 않고 처음부터 다시 만든다.
 
@@ -25,6 +25,19 @@
 | 조사용 소스 clone 9개(`du -sh` 합 약 1.8 GB) | job 임시 폴더에 있다. 이 계획이 확정되면 지운다 |
 | 옛 TUI(`src/tui.mjs` 325줄 · `test/tui-session.test.mjs` 466줄) | T4 에서 지운다 |
 
+### 진행 상황
+
+2026-12-16 main `8142908` 기준(`git log --oneline` · 칸반 카드 대조):
+
+| 단계 | 상태 | 카드 · 커밋(main) |
+|---|---|---|
+| P0 | 완료 | k71(`535bd75` · `3a0706d` · `6b04821`, 3절 측정 · E2 9개 범위), k72(`d2bf34a` · `6c8d135` · `02f2de2`, T0 시제품 · 7.10절) |
+| P1 | 완료 | k75(`a1d5acb`, SDK 0.3.349 고정 · E2), k76(`79d5d64` · `0675c17`, E1), k77(`59c4904`, E3 · H2) |
+| P2 | 완료 | k78(`e6b6efe`, H1), k79(`4983d78` · `42701f7`, H3 · k87 검토 결함 수정), k80(`07c5365` · `d776a3b`, H4), k85(`ea385cf`, k84 검토 결함 수정) |
+| P3 | 진행 중 | P3a 완료: k81(`386f8d0` · `d23bf96` · `67f3deb` · `9403ddf` · `8142908`, 새 TUI 대화 화면 · k86 결함 수정 · `session.context`, 사용자 터미널 확인 대기) · P3b 진행 중: k82(k81 뒤) |
+| P4 | 예정 | 카드 없음 |
+| P5 | 예정 | 카드 없음 |
+
 ## 2. 유지할 역할
 
 | 역할 | 지금 구현 | 바꾸지 않는 것 |
@@ -41,7 +54,7 @@
 |---|---|---|
 | 패키지 | 파일 16개, 압축 90.7 kB, 풀면 295.3 kB, `dependencies` 2개 | `npm pack --dry-run` |
 | SDK 사용 | task 하나가 문자열 prompt 의 `query()` 한 번이다. `Query` 의 `streamInput` · `interrupt()` · `setModel()` · `getContextUsage()` · `rewindFiles()` 와 옵션 `canUseTool` · `sandbox` · `outputFormat` · `enableFileCheckpointing` 을 쓰지 않는다 | `src/engine.mjs` · `sdk.d.ts` 를 읽었다 |
-| SDK 판 | 설치 0.3.341, npm 최신 0.3.349 | `npm view @anthropic-ai/claude-agent-sdk version` |
+| SDK 판 | 측정 당시 설치 0.3.341, npm 최신 0.3.349. 뒤에 바뀜(k75, `a1d5acb`): `package.json` 에 `@anthropic-ai/claude-agent-sdk` 0.3.349(엔진 2.1.349) 고정 | `npm view @anthropic-ai/claude-agent-sdk version`, `package.json` |
 | 헤드리스 출력 | `ask --json` 은 끝난 뒤 JSON 객체 하나(`text` · `isError` · `usage` · `costUsd` · `sessionId` · `transcriptPath` 등)를 낸다. 진행 이벤트 출력과 stdin 입력 스트림이 없다 | `bin/claude-peer.mjs` `runAsk` |
 | serve 의 메시지 처리 | 모든 peer 메시지를 `_workQueue` 하나로 차례대로 처리한다(`src/bridge.mjs:505`). 작업 중에 온 메시지는 thread 가 달라도 앞 작업이 끝날 때까지 기다린다 | 코드를 읽었다 |
 | card | 세션 소켓이 없어 attach 할 수 없다. 코멘트는 턴 사이의 `--between-turns` 로만 받는다. `exitReason` 은 `finished` · `idle_timeout` · `budget` · `turns` · `stopped` · `error` 6가지 | `src/card.mjs` |
@@ -121,6 +134,7 @@ Agent SDK 의 입력 `priority` 를 2026-12-16 에 실측했다(SDK 0.3.341, hai
 - 문제: task 하나가 `query()` 한 번이라 진행 중인 턴에 입력을 넣을 수 없다. serve 는 같은 thread 의 후속 메시지도, 다른 thread 의 메시지도 앞 작업이 끝날 때까지 기다린다. TUI 는 작업 중에 입력을 받지 못한다.
 - 해결: 세션(TUI 세션 · serve 의 thread · card)마다 `AsyncIterable<SDKUserMessage>` 를 prompt 로 둔 `query()` 하나를 유지한다. 입력 전달은 세 가지로 정한다: steer 는 `priority: 'next'`, queue 는 `'later'`, 중단 후 교체는 `'now'`. 중단만 할 때는 `interrupt()` 를 부른다. 세션이 idle 로 정한 시간을 넘기면 `query()` 를 닫고, 다음 입력에서 지금처럼 thread 파일의 SDK 세션 id 로 `resume` 한다. serve 는 thread 마다 `query()` 를 두어, 같은 thread 의 후속 메시지는 steer 로 넣고 다른 thread 는 따로 돈다(동시 실행 수 상한을 둔다).
 - 결과: TUI 의 작업 중 입력, serve 의 후속 메시지, card 코멘트가 모두 진행 중인 턴에 반영된다.
+- 구현: k76(`79d5d64` · `0675c17`). 계획과 다르게 정한 것: Claude Code 가 `maxBudgetUsd` 를 query 전체로 세므로 작업당 예산 상한이 있으면(serve · tui 기본 `--max-budget-usd 0.50`) 턴을 시작하는 작업마다 query 를 `resume` 으로 새로 연다(진행 중 턴의 steer · queue · replace 는 그대로 들어감; `--query-idle` 기본 300초, `--max-queries` 기본 4). `steer` 는 설정(`readOnly` · 모델 · 한도 등)이 같은 진행 중 query 에만 넣고 다르면 앞 턴이 끝난 뒤 새 query 로 연다(`replace` 는 중단 뒤 새 query). card 의 `--between-turns` 는 지금처럼 턴 사이에만 돌리고, 백그라운드 명령 알림 턴은 serve 는 원 발신자에게 같은 `thread_id` 로, ask 는 이어 출력(`--json` 은 `background` 배열), attach · tui 는 `origin: "background"` 턴으로 처리한다(k76 c5 · c9).
 
 ### E2 Bash 도구의 비대화형 env
 
@@ -129,36 +143,42 @@ Agent SDK 의 입력 `priority` 를 2026-12-16 에 실측했다(SDK 0.3.341, hai
 - 넣지 않는 것: `GIT_ASKPASS=` · `SSH_ASKPASS=` 는 `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1` 이 값과 관계없이 지워 Bash 자식에 보이지 않았다. `GIT_EDITOR=false` 는 Claude Code 가 `true` 로 덮어 값이 바뀌지 않았다(메시지 없는 `git commit` 은 이미 「Aborting commit due to empty commit message.」로 끝난다). 셋 다 효과가 없는 값이라 넣지 않는다.
 - 결과: git 자격 증명 오류가 「terminal prompts disabled」로 원인을 말하고, GCM 이 있는 Mac 에서 GUI 창을 띄우지 않는다.
 - 결정: 2026-12-16 카드 k71 의 질문(c4)에 메인 세션이 이 범위(9개)로 답했다(c5).
+- 구현: k75(`a1d5acb`). 9개 변수를 `buildEngineEnv` 에 넣고 SDK `0.3.349` 고정과 `settingsDelivery: 'initialize'` 를 함께 적용했다. 계획에 없던 우선순위 규칙: `base`(사용자 env · card `--env-json` 포함) < 비대화형 9개 < `extra` < 키 · `CLAUDE_CONFIG_DIR` · `SCRUB` 순으로 덮어 사용자 `EDITOR` · `PAGER` 등이 9개를 가리지 않게 했다(k75 c4).
 
 ### E3 묻기 권한 모드와 거부 사유
 
 - 문제: 지금 권한은 두 가지(읽기 전용 · 쓰기)이고 `tools` 목록으로만 정한다. TUI 에서 쓰기 도구를 한 번씩 승인할 방법이 없다.
 - 해결: TUI 에 세 번째 모드 「묻기」를 둔다. 쓰기 도구를 `tools` 에 넣고 `allowedTools` 에서는 빼서, 요청이 `canUseTool` 로 오게 한다. TUI 는 승인 대화를 띄우고(7.6절), 헤드리스(serve · card · ask)는 묻기 모드를 쓰지 않는다. 경로 검사 hook 이 거부한 것은 거부 사유를 모델에 돌려주고, 거부 수를 result 에 적는다.
 - 결과: TUI 사용자가 쓰기를 한 번씩 허용할 수 있고, 헤드리스는 지금처럼 기다리지 않는다.
+- 구현: k77(`59c4904`, `docs/executor-contract.md` 3 · 4절). 계획과 다르게 정한 것: 「이 세션에서 같은 요청 허용」(`allow_session`)은 `canUseTool` 의 `suggestions` 를 돌려주지 않고, 스레드마다 `(도구 이름, 대상)` 정확 일치 목록으로 `canUseTool` 안에서 판정한다(3절 `canUseTool` 행이 그 이유다: `suggestions` 가 세션 전체 모드 변경 `setMode acceptEdits` 하나였고, `addRules` 도 형식 불일치 · glob 패턴 문제가 있었다). 목록은 query 를 닫고 `resume` 해도 유지하고, 프로세스 종료 · 새 SDK 세션 시작 때 비운다. 묻기 모드 query 에서는 `allowedTools` 를 `[]` 로 두고 읽기 전용 도구 · MCP 도구(`peer_send`)를 콜백이 바로 허용해 `CLAUDE_SDK_CAN_USE_TOOL_SHADOWED` 경고를 없앴다. 경로 검사 hook 의 거부 사유는 이미 모델에 가고 있어 이번에 더한 것은 턴별 거부 수(`denials`)와 `session.permission` · `permission.request` / `permission.resolved` 다(k77 c4).
 
 ### H1 이벤트 스키마 한 곳과 `ask --output-format stream-json`
 
 - 문제: 세션 소켓 이벤트(`turn.start` · `text.delta` · `tool.start` · `tool.end` · `turn.end` · `peer.inbound` · `peer.rejected` · `config.updated`)의 모양이 `src/engine-runner.mjs` 와 `src/tui.mjs` 에 나뉘어 있다. `ask` 는 진행을 내지 않는다.
 - 해결: 이벤트 이름 · 필드를 모듈 하나(`src/events.mjs`)에 정의하고, 세션 소켓 · card 소켓(H3) · `ask --output-format stream-json` 이 같은 정의를 쓴다. 마지막 줄은 `result` 이벤트(`finish_reason` · `usage` · `cost_usd` · `session_id`)다. 이벤트에 `protocol` 판 번호를 둔다. SDK 메시지를 그대로 내보내지 않는다: SDK 판마다 모양이 바뀌고, TUI 가 이미 읽는 이벤트와 두 벌이 된다.
 - 결과: TUI 와 헤드리스 호출자가 같은 이벤트를 읽는다. `ask --json` 은 그대로 둔다.
+- 구현: k78(`e6b6efe`) · k85(`ea385cf`, k84 검토 결함 수정), `docs/executor-contract.md` 6 · 7절. `src/events.mjs`(`SESSION_PROTOCOL` 2 · `SESSION_EVENT_METHOD` `'session.event'` · `EVENTS` 15종 · `EVENT_FIELDS` · `TURN_EVENTS` · `makeEvent` · `resultEvent`)와 `ask --output-format text|json|stream-json` 을 구현했다. 계획과 다르게 정한 것: `stream-json` 은 `TURN_EVENTS` 만 내고(`query.*` · `config.updated` · `peer.*` 제외) `turn.end` 마다 `result` 를 내며, API 키 없음(1) · 사용법 오류(2) · 두 번째 신호(130)는 `result` 없이 끝난다(k78 c3). k85 에서 파이프 출력 잘림(`exitAfterFlush`), `result` 의 `ts`, `EVENT_FIELDS` 동결 · `Object.hasOwn` 검사, 백그라운드 대기 · 알림 턴 중 첫 신호(SIGINT · SIGTERM) 즉시 종료(130 · `origin: "background"` `result`)를 고쳤다(k85 c4).
 
 ### H2 종료 이유 · 종료 코드 표
 
 - 문제: card 는 `exitReason` 6가지를 상태 파일에 적지만 `ask` 의 종료 코드는 성공 · 실패 두 가지다.
 - 해결: `finish_reason` 을 card 의 `exitReason` 과 같은 값으로 두고 `ask` 에 `interrupted` · `denied` 를 더한다. `ask` 의 종료 코드를 이유별로 나눈다. 값은 P1 에서 정해 `docs/executor-contract.md` 에 적는다.
 - 결과: 호출자가 stderr 를 읽지 않고 종료 코드로 원인을 가른다.
+- 구현: k77(`59c4904`, `docs/executor-contract.md` 1 · 2절). `finishReason`(`src/engine-runner.mjs`) 한 곳에서 7가지(`finished` · `denied` · `budget` · `turns` · `interrupted` · `rate_limited` · `error`)를 정하고 card 의 `finalState` 도 같은 함수를 쓴다(card 는 `denied` → `done`/`finished`, `interrupted` → `failed`/`error` 로 바꿔 기존 계약을 유지한다). `ask` 종료 코드는 `finished` 0 · `error` 1 · 사용법 2 · `budget` 3 · `turns` 4 · `rate_limited` 5 · `denied` 6 · `interrupted` 130 이다. 계획과 다르게 정한 것: `finish_reason` 에 `rate_limited` 를 더했고(card `exitReason` 과 같은 낱말), 턴 한도는 `max_turns` 가 아니라 `turns` 로 맞췄다(k77 c4; 백그라운드 대기 · 알림 턴 중 첫 신호의 130 처리는 k85 `ea385cf` 에서 보완).
 
 ### H3 card 세션에 세션 소켓
 
 - 문제: card 는 세션 소켓이 없어 attach 할 수 없고, 진행을 보려면 transcript 파일을 읽어야 한다.
 - 해결: card worker 가 serve · tui 처럼 `SessionHost` 를 띄운다. 새 TUI 의 세션 목록(T3)이 card 를 보이고 attach · steer 한다. card 코멘트는 지금처럼 `--between-turns` 로도 받는다.
 - 결과: card 세션을 TUI 에서 보고, 작업 중에 지시를 넣는다.
+- 구현: k79(`4983d78` · `42701f7` k87 검토 결함 수정, `docs/executor-contract.md` 8절). 카드 worker 가 `SessionHost` 를 열고 상태 파일에 `sockPath` 를 적는다(종료 · `stop` SIGKILL 정리 시 `null`, 소켓 열기 실패 시 키 생략, `cards --json` 기존 22개 필드는 변경 없음). 계획에 없던 세부 동작: 진행 중 턴이 받지 않은 steer 는 `openEngineQuery` 의 `recallLateSteers`(`interrupt({ cancelQueued: true })`)로 거둬들여(`delivered: "recalled"`) 카드 대기열 맨 앞으로 돌려 다음 작업으로 실행한다. 대기열 · 거둬들인 steer 는 다음 작업 시작 전에 남은 `maxTurns` · `maxBudgetUsd` 를 검사해 한도를 넘으면 `card session <shortId> is blocked: <turns|budget>`(-32000) 오류로, 종료가 정해지면 `ended`(-32000) 오류로 끝낸다. `session.replace`(-32602) · `session.configure`(-32601)는 거절한다(k79 c3 · c6).
 
 ### H4 usage 보고
 
 - 문제: `cards --json` 은 비용만 낸다. 캐시 적중 여부와 컨텍스트 사용량을 볼 수 없다.
 - 해결: card 상태 파일과 `cards --json` 에 누계 `input_tokens` · `output_tokens` · `cache_read_input_tokens` · `cache_creation_input_tokens` 와 `cache_hit_ratio` 를 더한다. TUI 상태 줄은 `getContextUsage({ detail: 'summary' })` 로 컨텍스트 사용률을 보인다. uk 카드에 이 값을 적는 것은 uhd-kanban 변경이라 이 계획에 넣지 않는다.
 - 결과: 카드마다 캐시 적중률을 수로 본다.
+- 구현: k80(`07c5365` · `d776a3b`, `docs/executor-contract.md` 5절). 공통 함수 `summarizeUsage`(`src/engine-runner.mjs`)로 카드 상태 파일과 `cards --json` 끝에 `usage`(`input_tokens` · `output_tokens` · `cache_read_input_tokens` · `cache_creation_input_tokens` · `cache_hit_ratio`, 분모 0 이면 `null`, `usage` 키가 없는 옛 상태 파일은 `usage: null`)를 더하고 stderr 요약 줄 끝에 `cache=<비율>` 을 붙였다. 계획과 다르게 정한 것: `ask --json` 의 기존 `usage`(그 턴 값, `turns` 포함)와 `background[].usage` 는 그대로 두고 실행 전체 누계를 새 키 `usage_total` 로 분리했다(`stream-json` 의 `result` 는 턴별 `usage` 만 낸다). TUI 상태 줄의 `getContextUsage({ detail: 'summary' })` 연동은 P3a(k81, `session.context`) 몫으로 남겼다(k80 c4 · c8).
 
 ### 채택하지 않는 것
 
@@ -175,7 +195,9 @@ Agent SDK 의 입력 `priority` 를 2026-12-16 에 실측했다(SDK 0.3.341, hai
 ### 7.1 구조
 
 - TUI 는 세션 소켓의 클라이언트다. `tui` 는 같은 프로세스에서 `SessionHost` 를 띄우고 자기 소켓에 붙는다. `attach` 는 serve · card 의 소켓에 붙는다. 이 나눔은 지금과 같고 Codex(app-server) · OpenCode(serve) · Crush(server) 와 같다.
-- 세션 소켓 프로토콜을 판 2 로 넓힌다. 더하는 RPC: `session.prompt{text, delivery: steer|queue|replace}` · `session.interrupt` · `session.permission.respond{requestId, decision}` · `session.context` · `session.resume{sdkSessionId}`. 더하는 이벤트: `permission.request` · `queue.changed` · `usage.updated` · `turn.end{finish_reason}`. 옛 TUI 가 유일한 클라이언트이므로 같은 판에서 함께 바꾼다.
+- 세션 소켓 프로토콜은 판 2(`SESSION_PROTOCOL` 2, JSON-RPC 알림 메서드 `session.event`, `src/events.mjs`, k78 `e6b6efe`)다.
+  - RPC(`src/session.mjs`): 기존 `session.snapshot` · `session.prompt`(`session.queue` 와 같음) · `session.configure` · `session.models` 에, 판 2 에서 `session.steer` · `session.queue` · `session.replace`(`{prompt, threadId}`) · `session.interrupt` · `session.permission`(`{requestId, decision, message}`, k76 · k77)과 `session.context`(k81 `386f8d0`)를 더했다. 아직 없는 RPC(`session.resume` 등)는 P4 로 둔다.
+  - 이벤트(`src/events.mjs` `EVENTS` 15종): 기존 `turn.start` · `text.delta` · `tool.start` · `tool.end` · `turn.end`(`finish_reason` 추가) · `config.updated` · `peer.inbound` · `peer.rejected` 에, 판 2 에서 `turn.input` · `permission.request` · `permission.resolved` · `query.opened` · `query.closed` · `query.waiting` · `result`(`ask --output-format stream-json` 전용)을 더했고, 모든 이벤트와 `session.snapshot` 에 `protocol: 2` 를 싣는다(k76 · k77 · k78). 처음 계획의 `queue.changed` · `usage.updated` 이벤트는 만들지 않았다(k78 c3 · k81 c6 2절).
 - 옛 `src/tui.mjs` 의 코드는 옮기지 않는다.
 
 ### 7.2 화면 두 가지
@@ -187,7 +209,7 @@ Agent SDK 의 입력 `priority` 를 2026-12-16 에 실측했다(SDK 0.3.341, hai
 
 대화 화면을 inline 으로 두면 터미널의 검색 · 복사 · scrollback 을 그대로 쓴다. 옛 TUI 는 alternate screen 이라 종료하면 대화가 화면에서 사라진다. 예외가 두 가지 있다. 터미널 크기가 바뀔 때와 화면 위의 줄이 바뀔 때 pi-tui 1.10.0 은 `CSI 3 J` 로 scrollback 을 지우고 대화 전체를 다시 출력한다(7.10절 「다른 점」 1).
 
-사용자 메시지(보냄 · steer · queue)는 배경색 블록으로 그려 답변과 구분한다. pi-tui `Box`(paddingX 1 · paddingY 1)에 256색 배경 238(#444444) · 글자색 255(#eeeeee)를 쓴다. 글자색까지 정하므로 어두운 · 밝은 배경 터미널에서 대비가 같고, 256색이라 truecolor 를 받지 않는 터미널(macOS Terminal.app)에서도 같은 색이다. 블록 안 마크다운이 내는 `CSI 0 m` 뒤마다 두 색을 다시 건다. 2026-12-16 사용자 요구이고, 시제품 판(`docs/04-t0/prototype.mjs`, 커밋 `3330430`)을 사용자가 실제 터미널에서 보기 전이다.
+사용자 메시지(보냄 · steer · queue)는 배경색 블록으로 그려 답변과 구분한다. pi-tui `Box`(paddingX 1 · paddingY 1)에 256색 배경 238(#444444) · 글자색 255(#eeeeee)를 쓴다. 글자색까지 정하므로 어두운 · 밝은 배경 터미널에서 대비가 같고, 256색이라 truecolor 를 받지 않는 터미널(macOS Terminal.app)에서도 같은 색이다. 블록 안 마크다운이 내는 `CSI 0 m` 뒤마다 두 색을 다시 건다. 2026-12-16 사용자 요구이고, 시제품 판(`docs/04-t0/prototype.mjs`, main `6c8d135`, 원래 `3330430`)을 2026-12-16 사용자가 실제 터미널에서 보고 P3 에 넣기로 했다(k70 c1).
 
 ### 7.3 렌더링 규칙
 
@@ -229,11 +251,11 @@ Agent SDK 의 입력 `priority` 를 2026-12-16 에 실측했다(SDK 0.3.341, hai
 
 ### 7.6 승인 대화(E3)
 
-묻기 모드에서 `canUseTool` 요청이 오면 목록을 띄운다: 이번만 허용 · 이 세션에서 같은 요청 허용(`canUseTool` 의 `suggestions` 를 `updatedPermissions` 로 돌려준다) · 거부 · 거부하고 지시 입력. 항목마다 숫자 단축키를 둔다(Codex `approval_overlay.rs`). 승인 대화 중 한국어 입력도 같은 편집기를 쓴다(Claude Code 2.1.339 가 고친 문제).
+묻기 모드에서 `canUseTool` 요청(`permission.request`)이 오면 네 선택지 목록을 띄우고 `session.permission` 으로 답한다: 이번만 허용(`allow_once`) · 이 세션에서 같은 요청 허용(`allow_session`: `canUseTool` 의 `suggestions` 를 `updatedPermissions` 로 돌려주지 않고 E3 과 같이 스레드마다 `(도구 이름, 대상)` 정확 일치 목록으로 판정한다, k77 `59c4904`) · 거부(`deny`) · 거부하고 지시 입력(`deny_with_instruction`). 항목마다 숫자 단축키를 둔다(Codex `approval_overlay.rs`). 승인 대화 중 한국어 입력도 같은 편집기를 쓴다(Claude Code 2.1.339 가 고친 문제). 대화가 뜬 직후 편집기에 치던 입력이 그대로 승인으로 눌리는 것을 막기 위해, 대화가 뜬 뒤 잠깐(400 ms) 키(숫자 · Enter · `↑`/`↓`)를 받지 않고 처음에는 아무 항목도 고르지 않은 상태로 시작한다(첫 `↑`/`↓` 는 `deny` 를 고르고, Enter 는 방향키로 고른 뒤에만 답하며, 비-Kitty 터미널에서 `Ctrl+J`(`\n`)가 Enter 로 판정되지 않도록 확정은 CR 만 받는다, k81 c6 2절 · c11 · k86 c4 결함 2 · 3, `9403ddf`).
 
 ### 7.7 상태 줄
 
-모델 · effort · 권한 모드 · 컨텍스트 사용률(`getContextUsage`) · 세션 비용과 한도 · peer-bridge 핸들 · queue 에 쌓인 입력 수.
+모델 · effort · 권한 모드 · 컨텍스트 사용률(`session.context` 로 `getContextUsage({ detail: 'summary' })` 호출, k81) · 세션 비용(`session.snapshot` `usage` 시작 + `turn.end` `costUsd` 합)과 작업당 한도(`maxBudgetUsd`) · peer-bridge 핸들 · queue 에 쌓인 입력 수. queue 수는 `queue.changed` 이벤트 대신 클라이언트가 자기 `session.queue` 요청 가운데 아직 시작하지 않은 것을 세어 보인다(같은 스레드의 `turn.end` 마다 앞의 것 하나를 시작으로 본다; SDK 가 queue 입력 여러 개를 한 턴에 묶으면 그 턴 동안 1 크게 보일 수 있음, 측정 안 함, k81 c6 2절).
 
 ### 7.8 렌더링 기반
 
@@ -301,7 +323,7 @@ native prebuild(pi-tui 패키지 안에 들어 있고 빌드하지 않는다):
 | `T0_USER_BLOCK=0` | 0/40 | 0 | 27 · 27 |
 | 깬 판(`CSI 0 m` 뒤 색을 다시 걸지 않는 `bgFn`) | 4/40 | - | - |
 
-연달아 보낸 steer · queue 블록은 위아래 padding 줄끼리 붙어 한 덩어리로 보인다. 사용자는 이 판을 아직 실제 터미널에서 보지 않았다.
+연달아 보낸 steer · queue 블록은 위아래 padding 줄끼리 붙어 한 덩어리로 보인다. 2026-12-16 사용자가 실제 터미널에서 보고 P3 에 넣기로 했다(k70 c1).
 
 #### 사용자 확인 목록
 
@@ -333,9 +355,10 @@ D="$TMPDIR/claude-peer-t0" && rm -rf "$D" && mkdir -p "$D" && cp ~/LOCAL/01-01_P
 | P0 | 측정만 한다: SDK 0.3.349 변경 내용, `Options.env` 의 변수가 Bash 도구 env 에 보이는지, `BASH_DEFAULT_TIMEOUT_MS` · `BASH_MAX_OUTPUT_LENGTH` 의 동작, `sandbox` 옵션의 macOS 동작, idle 인 `query()` 의 메모리와 닫고 `resume` 하는 시간. T0: pi-tui 로 대화 화면 시제품 | 이 문서 3절에 값을 더한다 | - |
 | P1 | E1 · E2 · E3 · H2 | TUI 없이 세션 소켓으로 steer · queue · 중단을 보낸다. Bash 에서 `git push`(자격 증명 없는 원격)가 바로 실패한다 | `priority` 대응을 바꾸면 `docs/04-steer-probe.mjs` 의 `verdict` 가 달라지는지 본다 |
 | P2 | H1 · H3 · H4 | `ask --output-format stream-json` 의 마지막 줄이 `result`. `attach <card>` 로 붙고 steer 를 보낸다. `cards --json` 에 캐시 필드 | card 소켓을 끄면 attach 가 실패를 낸다 |
-| P3 | 새 TUI 대화 화면(7.2 ~ 7.7, 세션 목록 제외) | 7.9절 | hardware cursor 이동을 끈다 |
-| P4 | 세션 목록 화면 · attach · peek · `/resume` | serve · card 세션이 목록에 보이고 attach 된다 | - |
-| P5 | 옛 TUI 지움(`src/tui.mjs` · `test/tui-session.test.mjs`), README, 0.4.0 | `git grep` 으로 옛 export 를 부르는 곳이 0건 | - |
+| P3a | 새 TUI 대화 화면 · 상태 줄 · 승인 대화 · `session.context`(7.2 ~ 7.7, 세션 목록 · 슬래시 명령 제외, k81). 새 TUI 는 `claude-peer tui`, 옛 TUI 는 P5 까지 `tui --classic`(`attach` 는 P4 까지 옛 TUI) | 7.9절 | hardware cursor 이동을 끈다 |
+| P3b | 슬래시 명령(`/model` · `/effort` · `/resume` · `/config`) · 히스토리(Ctrl+R) · 외부 편집기(Ctrl+G) · `@`/`/` 자동완성 · 10줄 넘는 붙여넣기 접기 · 붙여넣은 원문 보존(7.4 · 7.5, k82, k81 뒤) | 7.9절 | 붙여넣기 접기 · 키 가림 · 원문 보존을 끈다 |
+| P4 | 세션 목록 화면 · attach · peek · `/sessions` · `session.resume`(아직 없는 RPC) | serve · card 세션이 목록에 보이고 attach 된다 | - |
+| P5 | 옛 TUI 지움(`src/tui.mjs` · `test/tui-session.test.mjs`, `tui --classic` 제거), README, 0.4.0 | `git grep` 으로 옛 export 를 부르는 곳이 0건 | - |
 
 ## 9. 위험
 
@@ -357,3 +380,10 @@ D="$TMPDIR/claude-peer-t0" && rm -rf "$D" && mkdir -p "$D" && cp ~/LOCAL/01-01_P
 2. 대화 화면 모드: inline. 터미널 scrollback · 검색 · 복사를 그대로 쓴다.
 3. 작업 중 Enter: steer. 진행 중인 턴의 다음 모델 호출에 반영된다. queue 는 Tab 에 둔다.
 4. 구현 진행: claude-peer 칸반 카드로 나눠 claude-peer 세션이 진행한다.
+
+결정 뒤에 정한 것:
+
+- 2026-12-16(k71 c5 · c8, k75 c5): SDK 는 `@anthropic-ai/claude-agent-sdk` `0.3.349` 정확한 판으로 고정(`settingsDelivery: 'initialize'`)하고, E2 는 Bash 자식에 보이는 9개 변수로 좁혔다.
+- 2026-12-16(k70 c1): T0 시제품의 사용자 메시지 배경색 블록(256색 238 배경 · 255 글자, `6c8d135`)을 사용자가 실제 터미널에서 보고 P3 에 그대로 넣기로 했다.
+- 2026-12-16(k70 c2, k76 c10): 작업당 예산 상한(serve · tui 기본 `--max-budget-usd 0.50`)이 있으면 `maxBudgetUsd` 가 query 전체로 세어져 턴마다 `resume` 으로 새 query 를 열므로 기본값에서는 턴 사이 query 유지 이득이 없다. 이 관계는 P3 에서 다시 본다.
+- 2026-12-16(k70 c3, k77 c5): 7.1 RPC 는 k76 · k77 이 만든 이름(`session.steer` · `session.queue` · `session.replace` · `session.permission`)을 쓰고, 7.6 「이 세션에서 같은 요청 허용」은 k77 의 스레드별 `(도구, 대상)` 정확 일치 목록(`allow_session`)으로 한다. P3 은 P3a(k81) · P3b(k82)로 나누고, 새 TUI 는 `claude-peer tui`, 옛 TUI 는 P5 까지 `tui --classic` 으로 둔다. P2 ~ P5 는 Claude Code 와 agy 에 나눠 구현 · 교차 검토하고, 메인 세션이 검토 결과를 확인한 뒤 `uk merge` · push 한다(npm 배포는 따로 묻는다).
