@@ -118,9 +118,9 @@ claude-peer doctor         # config, API key, broker
 |---|---|---|
 | `@anthropic-ai/claude-agent-sdk` | 0.3.349 | The engine: `query()` runs each task in Claude Code 2.1.349. npm installs the Claude Code executable for the platform as an optional dependency (`@anthropic-ai/claude-agent-sdk-<platform>-<arch>`) |
 | `zod` | 4.6.7 | The input schema of the `peer_send` tool (`createSdkMcpServer`) |
-| `@earendil-works/pi-tui` | 1.10.0 | The conversation screen of `tui` (`src/chat-tui.mjs`): main-screen rendering, the editor, markdown. It brings `marked`, `marked-cjk-friendly` and `get-east-asian-width` |
+| `@earendil-works/pi-tui` | 1.10.0 | The screens of `tui` and `attach`: the conversation screen (`src/chat-tui.mjs`: main-screen rendering, the editor, markdown) and the session list and peek (`src/sessions-tui.mjs`: alternate screen). It brings `marked`, `marked-cjk-friendly` and `get-east-asian-width` |
 
-Measured on macOS arm64 for 0.4.0 (2026-12-17): `npm install` of the `npm pack` file in an empty folder added 110 packages, and `du -sh node_modules` printed 401M. Of that, `@anthropic-ai/claude-agent-sdk-darwin-arm64` (the Claude Code executable) is 329M, `@anthropic-ai/sdk` 32M, `zod` 8.1M, `@modelcontextprotocol` 6.1M, `@anthropic-ai/claude-agent-sdk` 5.2M and `@earendil-works/pi-tui` 2.9M. The claude-peer package itself is 24 files, 171.7 kB packed and 568.5 kB unpacked (`npm pack --dry-run`).
+Measured on macOS arm64 for 0.4.0 (2026-12-17): `npm install` of the `npm pack` file in an empty folder added 110 packages. `/usr/bin/du -sAh node_modules` (apparent size, the sum of the file sizes) printed 365M, the same in two installs into separate folders. Of that, `@anthropic-ai/claude-agent-sdk-darwin-arm64` (the Claude Code executable, a 329,482,240-byte file) is 314M, `@anthropic-ai/sdk` 22M, `zod` 6.1M, `@anthropic-ai/claude-agent-sdk` 5.2M, `@modelcontextprotocol` 4.5M and `@earendil-works/pi-tui` 2.5M. `du -sh` without `-A` counts disk blocks and gave 387M, with 315M and 314M for the executable's package in the two installs, so it is not used here. The claude-peer package itself is 24 files, 172.9 kB packed and 571.8 kB unpacked (`npm pack --dry-run`).
 
 claude-peer runs the executable of the platform package. To run another one, set its path:
 
@@ -509,7 +509,7 @@ peer-bridge (`pbridged`) is a local broker that lets multiple AI coding agents (
 | `listModels` | `src/models-api.mjs` | One `GET /v1/models` request; returns the parsed JSON response |
 | `probeEngine` | `src/engine-runner.mjs` | Runs one read-only engine query (`doctor --probe-api`, `models --probe`) |
 | `resolveClaudeExecutable`, `claudeExecutableVersion` | `src/engine.mjs` | Path and `--version` of the Claude Code executable (`doctor`) |
-| `openEngineQuery`, `runEngineQuery`, `inspectAgentsMd`, `settingSourcesFor`, `projectMemoryDir`, `prepareEngineConfigDir`, `defaultEngineConfigDir` | `src/engine.mjs` | An SDK query that takes input as it comes (`openEngineQuery`), one prompt in one query (`runEngineQuery`; turns Claude Code ran for background commands are in `background`), and the convention-context choices they use |
+| `openEngineQuery`, `runEngineQuery`, `settingSourcesFor`, `projectMemoryDir`, `prepareEngineConfigDir`, `defaultEngineConfigDir` | `src/engine.mjs` | An SDK query that takes input as it comes (`openEngineQuery`), one prompt in one query (`runEngineQuery`; turns Claude Code ran for background commands are in `background`), and the convention-context choices they use |
 | `PARENT_SESSION_ENV`, `dropParentSessionEnv` | `src/child-env.mjs` | Moved from `src/tools.mjs`, unchanged |
 | `resolveSafePath` | `src/paths.mjs` | Moved from `src/tools.mjs`, unchanged |
 | `DEFAULT_MAX_THREADS` | `src/config.mjs` | Default of `--max-threads` (256) |
@@ -521,6 +521,13 @@ peer-bridge (`pbridged`) is a local broker that lets multiple AI coding agents (
 | `runSessionNavigator`, `runSessionsTui` | `src/sessions-tui.mjs` | The TUI of `tui` and `attach` (conversation screen and session list), and the session list alone |
 | `runChatTui` | `src/chat-tui.mjs` | The conversation screen on one session socket client |
 | `peekSession`, `formatPeekText` | `src/session-peek.mjs` | A session's recent output (`claude-peer peek`) and its text form |
+
+The other exports of `src/index.mjs`:
+
+- `src/config.mjs`: `DEFAULT_PRICING`, `EFFORT_LEVELS`, `KNOWN_MODELS`, `MODEL_ALIASES`, `MODEL_PRICING`, `calculateUsageCostUsd`, `getModelPricing`, `loadConfig`, `maskApiKey`, `normalizeEffort`, `parseDotEnv`, `readDotEnvFile`, `readUserConfigFile`, `resolveBrokerSockPath`, `resolveModel`, `saveEnvConfig`, `saveUserConfig`
+- `src/bridge.mjs`: `BROKER_PROTOCOL_VERSIONS`, `BrokerRpcError`, `PeerBridgeWorker`, `callBrokerRpc`, `checkBrokerProtocol`, `createLineSplitter`, `encodeFrame`, `subscribeBrokerChannel`
+- `src/engine-runner.mjs`: `EngineTaskRunner`, `ThreadSessionStore`, `createEngineRunner`, `threadSessionsPath`
+- `src/session.mjs`: `SessionHost`, `connectSessionClient`, `listActiveSessions`, `makeSessionId`, `resolveActiveSession`, `resolveSessionDir`
 
 ## License
 
@@ -608,9 +615,9 @@ claude-peer tui            # 터미널 main screen 의 대화 화면
 |---|---|---|
 | `@anthropic-ai/claude-agent-sdk` | 0.3.349 | 엔진. `query()` 가 태스크마다 Claude Code 2.1.349 를 실행한다. npm 은 플랫폼의 Claude Code 실행 파일을 optional dependency(`@anthropic-ai/claude-agent-sdk-<platform>-<arch>`)로 설치한다 |
 | `zod` | 4.6.7 | `peer_send` 도구의 입력 스키마(`createSdkMcpServer`) |
-| `@earendil-works/pi-tui` | 1.10.0 | `tui` 의 대화 화면(`src/chat-tui.mjs`): main screen 렌더링 · 편집기 · 마크다운. `marked` · `marked-cjk-friendly` · `get-east-asian-width` 를 함께 설치한다 |
+| `@earendil-works/pi-tui` | 1.10.0 | `tui` · `attach` 의 화면: 대화 화면(`src/chat-tui.mjs`: main screen 렌더링 · 편집기 · 마크다운)과 세션 목록 · peek(`src/sessions-tui.mjs`: alternate screen). `marked` · `marked-cjk-friendly` · `get-east-asian-width` 를 함께 설치한다 |
 
-macOS arm64 에서 0.4.0 을 잰 값(2026-12-17): 빈 폴더에 `npm pack` 파일을 `npm install` 하면 패키지 110개가 추가되고 `du -sh node_modules` 는 401M 이다. 그중 `@anthropic-ai/claude-agent-sdk-darwin-arm64`(Claude Code 실행 파일) 329M, `@anthropic-ai/sdk` 32M, `zod` 8.1M, `@modelcontextprotocol` 6.1M, `@anthropic-ai/claude-agent-sdk` 5.2M, `@earendil-works/pi-tui` 2.9M 이다. claude-peer 패키지 자체는 파일 24개, 압축 171.7 kB, 풀면 568.5 kB 다(`npm pack --dry-run`).
+macOS arm64 에서 0.4.0 을 잰 값(2026-12-17): 빈 폴더에 `npm pack` 파일을 `npm install` 하면 패키지 110개가 추가된다. `/usr/bin/du -sAh node_modules`(겉보기 크기, 파일 크기의 합)는 365M 이고, 다른 폴더 두 곳에 따로 설치해 두 번 같은 값이 나왔다. 그중 `@anthropic-ai/claude-agent-sdk-darwin-arm64`(Claude Code 실행 파일, 329,482,240 B 파일 하나) 314M, `@anthropic-ai/sdk` 22M, `zod` 6.1M, `@anthropic-ai/claude-agent-sdk` 5.2M, `@modelcontextprotocol` 4.5M, `@earendil-works/pi-tui` 2.5M 이다. `-A` 없는 `du -sh` 는 디스크 블록을 세어 387M 이었고 실행 파일 패키지가 두 설치에서 315M · 314M 으로 달라서 쓰지 않는다. claude-peer 패키지 자체는 파일 24개, 압축 172.9 kB, 풀면 571.8 kB 다(`npm pack --dry-run`).
 
 claude-peer 는 플랫폼 패키지의 실행 파일을 실행한다. 다른 실행 파일을 쓰려면 경로를 준다.
 
@@ -969,17 +976,25 @@ claude-peer stop <sessionId|shortId>
 | `listModels` | `src/models-api.mjs` | `GET /v1/models` 요청 한 번. JSON 응답을 파싱해 반환한다 |
 | `probeEngine` | `src/engine-runner.mjs` | 읽기 전용 엔진 query 하나를 실행한다(`doctor --probe-api` · `models --probe`) |
 | `resolveClaudeExecutable` · `claudeExecutableVersion` | `src/engine.mjs` | Claude Code 실행 파일의 경로와 `--version`(`doctor`) |
-| `openEngineQuery` · `runEngineQuery` · `inspectAgentsMd` · `settingSourcesFor` · `projectMemoryDir` · `prepareEngineConfigDir` · `defaultEngineConfigDir` | `src/engine.mjs` | 입력을 오는 대로 받는 SDK query(`openEngineQuery`), prompt 하나를 query 하나로 돌리기(`runEngineQuery`, 백그라운드 명령 때문에 Claude Code 가 돈 턴은 `background` 에), 그 query 들이 쓰는 규약 문맥 값 |
+| `openEngineQuery` · `runEngineQuery` · `settingSourcesFor` · `projectMemoryDir` · `prepareEngineConfigDir` · `defaultEngineConfigDir` | `src/engine.mjs` | 입력을 오는 대로 받는 SDK query(`openEngineQuery`), prompt 하나를 query 하나로 돌리기(`runEngineQuery`, 백그라운드 명령 때문에 Claude Code 가 돈 턴은 `background` 에), 그 query 들이 쓰는 규약 문맥 값 |
 | `PARENT_SESSION_ENV` · `dropParentSessionEnv` | `src/child-env.mjs` | `src/tools.mjs` 에서 그대로 옮겼다 |
 | `resolveSafePath` | `src/paths.mjs` | `src/tools.mjs` 에서 그대로 옮겼다 |
 | `DEFAULT_MAX_THREADS` | `src/config.mjs` | `--max-threads` 기본값(256) |
 | `DEFAULT_MAX_QUERIES` · `DEFAULT_QUERY_IDLE_SEC` | `src/config.mjs` | `--max-queries` 기본값(4) · `--query-idle` 기본값(300) |
 | `TASK_DELIVERIES` | `src/engine-runner.mjs` | `['steer', 'queue', 'replace']`. `EngineTaskRunner.runTask` 의 `delivery` 값 |
 | `finishReason` | `src/engine-runner.mjs` | 작업 결과의 종료 이유(`ask` 의 `finish_reason`, 카드의 `exitReason`. [docs/executor-contract.md](docs/executor-contract.md)) |
+| `summarizeUsage` · `formatCacheHitRatio` | `src/engine-runner.mjs` | 턴들의 Anthropic 토큰 usage 필드를 더하고 `cache_hit_ratio` 를 계산한다. 요약 줄의 `cache=<비율>` 형식을 만든다([docs/executor-contract.md](docs/executor-contract.md)) |
 | `EVENTS` · `EVENT_FIELDS` · `SESSION_PROTOCOL` · `SESSION_EVENT_METHOD` | `src/events.mjs` | 세션 소켓 이벤트의 이름 · 필드, 프로토콜 판, 이벤트를 싣는 알림 메서드([docs/executor-contract.md](docs/executor-contract.md) 6절) |
 | `runSessionNavigator` · `runSessionsTui` | `src/sessions-tui.mjs` | `tui` · `attach` 의 TUI(대화 화면과 세션 목록), 세션 목록만 띄우기 |
 | `runChatTui` | `src/chat-tui.mjs` | 세션 소켓 클라이언트 하나의 대화 화면 |
 | `peekSession` · `formatPeekText` | `src/session-peek.mjs` | 세션의 최근 출력(`claude-peer peek`)과 그 텍스트 형식 |
+
+`src/index.mjs` 의 나머지 export:
+
+- `src/config.mjs`: `DEFAULT_PRICING` · `EFFORT_LEVELS` · `KNOWN_MODELS` · `MODEL_ALIASES` · `MODEL_PRICING` · `calculateUsageCostUsd` · `getModelPricing` · `loadConfig` · `maskApiKey` · `normalizeEffort` · `parseDotEnv` · `readDotEnvFile` · `readUserConfigFile` · `resolveBrokerSockPath` · `resolveModel` · `saveEnvConfig` · `saveUserConfig`
+- `src/bridge.mjs`: `BROKER_PROTOCOL_VERSIONS` · `BrokerRpcError` · `PeerBridgeWorker` · `callBrokerRpc` · `checkBrokerProtocol` · `createLineSplitter` · `encodeFrame` · `subscribeBrokerChannel`
+- `src/engine-runner.mjs`: `EngineTaskRunner` · `ThreadSessionStore` · `createEngineRunner` · `threadSessionsPath`
+- `src/session.mjs`: `SessionHost` · `connectSessionClient` · `listActiveSessions` · `makeSessionId` · `resolveActiveSession` · `resolveSessionDir`
 
 ### 라이선스
 
