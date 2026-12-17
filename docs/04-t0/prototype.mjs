@@ -12,9 +12,10 @@
 //   T0_FLOOD=<N>         시작할 때 메시지 N개를 더한다
 //   T0_BREAK_CURSOR=1    렌더 뒤 hardware cursor 를 옮기지 않는다(일부러 깬 판)
 //   T0_CHUNK_MS=<ms>     가짜 스트리밍 조각 간격(기본 40)
+//   T0_USER_BLOCK=0      사용자 메시지를 배경색 블록 없이 그린다(블록과 비교하는 판)
 import fs from 'node:fs';
 import {
-  Container, Editor, Markdown, ProcessTerminal, TuiMainScreen, isKeyRelease, matchesKey, truncateToWidth,
+  Box, Container, Editor, Markdown, ProcessTerminal, TuiMainScreen, isKeyRelease, matchesKey, truncateToWidth,
 } from '@earendil-works/pi-tui';
 
 const ESC = '\x1b[';
@@ -28,6 +29,13 @@ const markdownTheme = {
   heading: bold, link: cyan, linkUrl: dim, code: yellow, codeBlock: (s) => s, codeBlockBorder: dim,
   quote: dim, quoteBorder: dim, hr: dim, listBullet: cyan, bold, italic: c(3), strikethrough: c(9), underline: c(4),
 };
+// 사용자 메시지 블록: 256색 배경 238(#444444) 위에 글자색 255(#eeeeee). 글자색까지 정해 두므로 터미널 기본
+// 글자색(어두운 배경의 흰색 · 밝은 배경의 검은색)과 상관없이 대비가 같다. truecolor 가 아니라 256색을 고른 것은
+// truecolor 를 받지 않는 터미널(macOS Terminal.app)에서도 같은 색으로 그려지기 때문이다.
+// 블록 안 마크다운의 전체 reset(CSI 0 m)이 배경을 끊으므로, reset 뒤마다 배경 · 글자색을 다시 건다.
+const USER_BLOCK_STYLE = `${ESC}48;5;238m${ESC}38;5;255m`;
+const userBlockBg = (s) => `${USER_BLOCK_STYLE}${s.replaceAll(`${ESC}0m`, `${ESC}0m${USER_BLOCK_STYLE}`)}${ESC}0m`;
+const userBlockEnabled = process.env.T0_USER_BLOCK !== '0';
 const editorTheme = {
   borderColor: dim,
   selectList: { selectedPrefix: cyan, selectedText: inverse, description: dim, scrollInfo: dim, noMatch: dim },
@@ -82,6 +90,15 @@ function addMessage(text) {
   state.messages += 1;
 }
 
+// 사용자가 보낸 메시지(보냄 · steer · queue). 블록 폭은 터미널 폭이고, 마크다운은 블록 안 폭에서 접힌다.
+function addUserMessage(text) {
+  if (!userBlockEnabled) return addMessage(text);
+  const box = new Box(1, 1, userBlockBg);
+  box.addChild(new Markdown(text, 0, 0, markdownTheme));
+  history.addChild(box);
+  state.messages += 1;
+}
+
 function startStream() {
   if (state.working) return;
   state.working = true;
@@ -109,7 +126,7 @@ function finishStream(reason) {
   log({ type: 'turn.end', reason });
   if (reason === 'interrupt') addMessage(dim('_(중단됨)_'));
   const next = state.queued.shift();
-  if (next !== undefined) { addMessage(`**queue → 보냄** ${next}`); startStream(); }
+  if (next !== undefined) { addUserMessage(`**queue → 보냄** ${next}`); startStream(); }
   updateStatus();
   tui.requestRender();
 }
@@ -135,8 +152,8 @@ editor.onSubmit = (text) => {
   if (t === '/stream') return startStream();
   if (!t) return;
   editor.addToHistory(text);
-  if (state.working) { addMessage(`**[steer]** ${text}`); updateStatus(); tui.requestRender(); return; }
-  addMessage(`**나:** ${text}`);
+  if (state.working) { addUserMessage(`**[steer]** ${text}`); updateStatus(); tui.requestRender(); return; }
+  addUserMessage(`**나:** ${text}`);
   startStream();
 };
 
@@ -158,7 +175,7 @@ tui.addInputListener((data) => {
     const text = editor.getText();
     state.queued.push(text);
     log({ type: 'queue', text });
-    addMessage(`**[queue]** ${text}`);
+    addUserMessage(`**[queue]** ${text}`);
     editor.setText('');
     updateStatus();
     tui.requestRender();
