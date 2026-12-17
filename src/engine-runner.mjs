@@ -3,9 +3,11 @@
 // the SDK session of the task's thread (ThreadSessionStore), gives the model peer_send through an SDK MCP server, turns
 // the SDK's messages into the attach screen's events, and works out what the task cost.
 import crypto from 'node:crypto';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { Worker } from 'node:worker_threads';
 import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk';
 import * as z from 'zod/v4';
 import { DEFAULT_MAX_QUERIES, DEFAULT_MAX_THREADS, maskApiKey, normalizeEffort, resolveModel } from './config.mjs';
@@ -79,6 +81,9 @@ async function callPeerSend(handler, args = {}, localThread = null) {
 export const PEERS_MCP_SERVER = 'peers';
 export const PEER_SEND_TOOL = `mcp__${PEERS_MCP_SERVER}__${PEER_SEND_DEF.name}`;
 
+// An SDK session id (a UUID), as listSessions gives it.
+const SDK_SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 // What Claude Code reports when `resume` names a session it has no file for.
 const NO_CONVERSATION = /No conversation found with session ID/;
 
@@ -141,6 +146,11 @@ export class ThreadSessionStore {
       .sort(([, a], [, b]) => String(b.updatedAt).localeCompare(String(a.updatedAt)))
       .slice(0, this.limit);
     this._write(Object.fromEntries(kept));
+  }
+
+  // The entry of any thread that wrote sessionId in cwd, null when none did.
+  find(sessionId, cwd) {
+    return Object.values(this._read()).find((e) => e?.sessionId === sessionId && e.cwd === cwd) ?? null;
   }
 
   // Drops threadKey's entry: its session did not resume.
@@ -722,6 +732,53 @@ export class EngineTaskRunner {
     return listModels({ apiKey: this.apiKey, baseUrl: this.baseUrl || undefined, limit });
   }
 
+  // The SDK sessions of this runner's folder that a thread can resume (tui /resume), newest first:
+  // [{ sessionId, summary, lastModified }]. The SDK's listSessions reads the sessions under
+  // process.env.CLAUDE_CONFIG_DIR, and this runner's are under its own config folder (_env), so it runs
+  // in a worker thread given that folder: this process's environment is not changed.
+  async resumableSessions({ limit = 20 } = {}) {
+    const env = this._env();
+    const worker = new Worker(new URL('./engine-sessions-worker.mjs', import.meta.url), {
+      workerData: { dir: this.cwd, limit: Math.max(1, Math.min(100, Math.floor(Number(limit) || 20))) },
+      env: { ...process.env, CLAUDE_CONFIG_DIR: env.CLAUDE_CONFIG_DIR },
+    });
+    const [sessions] = await once(worker, 'message');
+    await worker.terminate();
+    if (sessions?.error) throw new Error(`listSessions: ${sessions.error}`);
+    return sessions;
+  }
+
+  // The thread's next turn resumes the SDK session sdkSessionId (tui /resume) instead of its own. A quiet
+  // query of the thread is closed; while one works the switch is refused. The thread file (--name)
+  // records it, so the next tui of that name resumes it too. Returns { threadId, sessionId }.
+  resumeSession(threadId, sdkSessionId) {
+    if (typeof sdkSessionId !== 'string' || !SDK_SESSION_ID.test(sdkSessionId)) {
+      throw Object.assign(new Error('sdkSessionId must be a session UUID'), { code: -32602 });
+    }
+    const thread = this._thread(threadId);
+    const next = thread.lock.then(async () => {
+      const live = thread.live;
+      if (live && !live.inputEnded) {
+        if (live.busy || live.backgroundTasks > 0) {
+          throw Object.assign(new Error(`thread ${threadId} is working: wait for its turn to end, or stop it (Esc)`), { code: -32000 });
+        }
+        live.endInput();
+        this._emit(makeEvent(EVENTS.QUERY_CLOSED, { threadId, reason: 'resume' }));
+      }
+      if (thread.live) await thread.live.ended;
+      thread.sessionId = sdkSessionId;
+      // total_cost_usd of the resumed session carries its earlier turns (_turnResult): known only when
+      // a thread of this name wrote it
+      thread.costBase = this.store?.find(sdkSessionId, this.cwd)?.totalCostUsd ?? 0;
+      thread.known = null;
+      thread.allowed = new Set();
+      this.store?.set(thread.id, { sessionId: sdkSessionId, cwd: this.cwd, totalCostUsd: thread.costBase });
+      return { threadId, sessionId: sdkSessionId };
+    });
+    thread.lock = next.catch(() => {});
+    return next;
+  }
+
   // apiKey is this runner's key unless given: doctor's inspectAgentsMd starts Claude Code without one.
   _env(apiKey = this.apiKey) {
     if (!this.configDir) {
@@ -782,6 +839,9 @@ export class EngineTaskRunner {
       quietWaiters: [],
       onTranscriptPath: null,
       allowed: new Set(),
+      // the model and effort live runs with (_applyModel)
+      model: null,
+      effort: null,
     };
     this._threads.set(threadId, thread);
     return thread;
@@ -793,11 +853,11 @@ export class EngineTaskRunner {
     return this.ask ? 'ask' : 'write';
   }
 
+  // The settings a query is opened with. model and effort are not in it: a running query takes them
+  // (_applyModel), so /model and /effort keep its `claude` child.
   _queryKey(readOnly) {
     return JSON.stringify({
       mode: this._mode(readOnly),
-      model: this.model,
-      effort: this.effort,
       maxTurns: this.maxTurns,
       maxBudgetUsd: this.maxBudgetUsd,
       maxTokens: this.maxTokens,
@@ -805,6 +865,20 @@ export class EngineTaskRunner {
       baseUrl: this.baseUrl,
       peerSend: Boolean(this.peerSend),
     });
+  }
+
+  // The runner's model and effort, given to the thread's running query when they changed since it opened
+  // or last took them (SDK setModel, applyFlagSettings). Returns live.
+  async _applyModel(thread, live) {
+    if (thread.model !== this.model) {
+      await live.setModel(this.model);
+      thread.model = this.model;
+    }
+    if (thread.effort !== this.effort) {
+      await live.setEffort(this.effort);
+      thread.effort = this.effort;
+    }
+    return live;
   }
 
   static _quiet(live) {
@@ -887,9 +961,9 @@ export class EngineTaskRunner {
     if (live && !live.inputEnded) {
       // A steer goes into the running turn only when the query was opened with this task's settings: a
       // read-only task never runs in a query opened with the write tools.
-      if (delivery === 'steer' && live.busy && thread.key === key) return live;
+      if (delivery === 'steer' && live.busy && thread.key === key) return this._applyModel(thread, live);
       const spent = this.maxBudgetUsd > 0 && (live.spentUsd ?? thread.openCost) > thread.openCost;
-      if (thread.key === key && !spent) return live;
+      if (thread.key === key && !spent) return this._applyModel(thread, live);
       // A replace stops the running turn (its inputs get stopReason 'interrupted'); steer and queue wait
       // for it. The task then runs in a query opened with its own settings, resuming the session.
       if (delivery === 'replace' && live.busy) await live.interrupt();
@@ -916,6 +990,8 @@ export class EngineTaskRunner {
     thread.explicitSession = Boolean(session);
     thread.openCost = thread.costBase;
     thread.key = key;
+    thread.model = this.model;
+    thread.effort = this.effort;
     // maxBudgetUsd is checked against what this query spends, not against total_cost_usd: a resumed
     // query with a budget below the session's earlier total still ran (docs/03-agent-sdk-migration.md,
     // P2 section). So it is the task's budget as it is.

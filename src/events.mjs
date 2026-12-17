@@ -80,7 +80,7 @@ export const EVENT_FIELDS = Object.freeze({
   ]),
   [EVENTS.PERMISSION_RESOLVED]: Object.freeze(['threadId', 'requestId', 'decision']),
   [EVENTS.QUERY_OPENED]: Object.freeze(['threadId', 'resumed']),
-  // reason 'idle' | 'max_queries' | 'budget' | 'settings'
+  // reason 'idle' | 'max_queries' | 'budget' | 'settings' | 'resume' (tui /resume, session.resume)
   [EVENTS.QUERY_CLOSED]: Object.freeze(['threadId', 'reason', 'idleSec', 'forThread']),
   [EVENTS.QUERY_WAITING]: Object.freeze(['threadId', 'maxQueries']),
   [EVENTS.CONFIG_UPDATED]: Object.freeze(['changed', 'settings']),

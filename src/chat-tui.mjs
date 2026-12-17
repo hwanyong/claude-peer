@@ -3,11 +3,19 @@
 // same process and connects to it, as the old TUI (src/tui.mjs, `tui --classic`) does. The screen is
 // the terminal's main screen (TuiMainScreen): a finished message is written once and then stays in the
 // terminal's scrollback; only the lines below the last finished one are drawn again (the answer being
-// streamed, the permission prompt, the editor and the status lines).
+// streamed, the permission prompt, the editor and the status lines). Card k82 added the slash commands
+// (/model, /effort, /resume, /config), the history search (Ctrl+R), the external editor (Ctrl+G) and
+// the `/` and `@` completions (src/chat-complete.mjs) (7.4, 7.5).
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
   Box,
+  CURSOR_MARKER,
   Container,
   Editor,
+  Input,
   Markdown,
   ProcessTerminal,
   Text,
@@ -17,7 +25,9 @@ import {
   truncateToWidth,
   wrapTextWithAnsi,
 } from '@earendil-works/pi-tui';
-import { displayText } from './display-text.mjs';
+import { ChatCompletions } from './chat-complete.mjs';
+import { EFFORT_LEVELS, KNOWN_MODELS } from './config.mjs';
+import { composedText, displayText } from './display-text.mjs';
 import { EVENTS } from './events.mjs';
 import { settledMarkdown } from './markdown-stream.mjs';
 
@@ -118,7 +128,51 @@ const TOOL_LINES_MAX = 200;
 // outside (kill -INT).
 const QUIT_SIGNALS = Object.freeze(['SIGTERM', 'SIGHUP', 'SIGINT']);
 
-const KEY_HINT = 'Enter send/steer · Tab queue · Esc stop · Shift+Tab mode · Ctrl+O tools · Ctrl+L redraw · Ctrl+C clear/exit';
+const KEY_HINT = 'Enter send/steer · Tab queue · Esc stop · Shift+Tab mode · Ctrl+R history · Ctrl+G editor · Ctrl+O tools · / commands · @ files · Ctrl+C clear/exit';
+
+// Lines a list (a picker, the history search's matches) shows at once.
+const LIST_ROWS = 8;
+
+// The /config form's fields (the old TUI's Settings form, src/tui.mjs, without model, effort and
+// read-only: /model, /effort and Shift+Tab set those) and where each action saves (session.configure
+// persist: the user .env or the user config.json, as the old form).
+const CONFIG_FIELDS = Object.freeze([
+  { key: 'apiKey', label: 'API key', secret: true },
+  { key: 'baseUrl', label: 'Base URL' },
+  { key: 'maxBudgetUsd', label: 'Max budget (USD/task)' },
+  { key: 'maxTurns', label: 'Max turns' },
+  { key: 'maxTokens', label: 'Max tokens' },
+]);
+const CONFIG_ACTIONS = Object.freeze([
+  { persist: 'none', label: 'Apply to this session' },
+  { persist: 'dotenv', label: 'Apply and save to the user .env' },
+  { persist: 'user', label: 'Apply and save to the user config.json' },
+]);
+
+// The editor: it keeps the text as typed or pasted, which is what is sent, and draws it composed (NFC,
+// composedText). Its autocomplete list is drawn by it too, so a file name read from disk (NFD on macOS)
+// is drawn composed and put in the editor as it is on disk.
+class ChatEditor extends Editor {
+  render(width) {
+    return super.render(width).map(composedText);
+  }
+}
+
+// A one-line input of a panel (the history search, a /config field), composed when drawn as the editor.
+class ChatInput extends Input {
+  render(width) {
+    return super.render(width).map(composedText);
+  }
+}
+
+// The API key field of /config: one * per character (at most 40), never the key. The caret stays at
+// the end of the stars.
+class SecretInput extends Input {
+  render(width) {
+    const stars = '*'.repeat(Math.min(this.getValue().length, 40));
+    return [truncateToWidth(`> ${stars}${this.focused ? CURSOR_MARKER : ''}`, width)];
+  }
+}
 
 // What a tool call is about, on one line: the file, the command or the pattern it was given.
 function toolTarget(input) {
@@ -193,15 +247,21 @@ class PermissionPrompt {
     const request = this.view.permissions[0];
     if (!request) return [];
     const more = this.view.permissions.length > 1 ? dim(` (${this.view.permissions.length - 1} more waiting)`) : '';
-    const lines = [dim('─'.repeat(width)), truncateToWidth(` ${bold(displayText(request.toolName))} asks for permission${more}`, width)];
+    // What Claude asks to run is shown with every invisible and bidirectional character as U+XXXX: the
+    // user judges it from what is drawn (displayText strict)
+    const shown = (text) => displayText(text, { strict: true });
+    // a thread other than the user's own (a peer's message runs in its own thread, and the ask mode
+    // asks for it too): its name comes first, so a peer's request is not taken for the user's
+    const thread = request.threadId && request.threadId != THREAD ? `${yellow(`[${shown(request.threadId)}]`)} ` : '';
+    const lines = [dim('─'.repeat(width)), truncateToWidth(` ${thread}${bold(shown(request.toolName))} asks for permission${more}`, width)];
     const target = toolTarget(request.input);
-    if (target) lines.push(...wrapTextWithAnsi(`   ${displayText(target)}`, width));
+    if (target) lines.push(...wrapTextWithAnsi(`   ${shown(target)}`, width));
     // Claude Code's description of a Write is the file's own path again, of a Bash call what it does
     const described = request.description && !target.endsWith(request.description) ? request.description : null;
     const reason = request.decisionReason || request.title || described;
-    if (reason) lines.push(...wrapTextWithAnsi(dim(`   ${displayText(reason)}`), width));
+    if (reason) lines.push(...wrapTextWithAnsi(dim(`   ${shown(reason)}`), width));
     request.decisions.forEach((decision, i) => {
-      const label = ` ${i + 1}. ${DECISION_LABELS[decision] ?? displayText(decision)}`;
+      const label = ` ${i + 1}. ${DECISION_LABELS[decision] ?? shown(decision)}`;
       lines.push(truncateToWidth(this.view.choiceMoved && i == this.view.choice ? inverse(label) : label, width));
     });
     if (this.view.instructing) lines.push(...wrapTextWithAnsi(cyan(' Type what Claude should do instead and press Enter. Esc goes back.'), width));
@@ -209,6 +269,32 @@ class PermissionPrompt {
   }
 
   invalidate() {}
+}
+
+// What a slash command, Ctrl+R or /config shows over the editor (view.panel): { render(width), key(data)
+// -> taken, typing() -> its input takes the other keys }.
+class Panel {
+  constructor(view) {
+    this.view = view;
+  }
+
+  render(width) {
+    const panel = this.view.panel;
+    return panel ? [dim('─'.repeat(width)), ...panel.render(width)] : [];
+  }
+
+  invalidate() {}
+}
+
+// The rows of a list with the chosen one inverted, at most LIST_ROWS around it.
+function listRows(items, index, width) {
+  const first = Math.max(0, Math.min(index - Math.floor(LIST_ROWS / 2), items.length - LIST_ROWS));
+  const rows = items.slice(first, first + LIST_ROWS).map((item, i) => {
+    const row = ` ${item.label}${item.description ? `  ${dim(item.description)}` : ''}`;
+    return truncateToWidth(first + i == index ? inverse(` ${item.label}`) + (item.description ? `  ${dim(item.description)}` : '') : row, width);
+  });
+  if (items.length > LIST_ROWS) rows.push(dim(` (${index + 1}/${items.length})`));
+  return rows;
 }
 
 // The two lines under the editor: the session's state (7.7), then a notice or the key hint.
@@ -246,7 +332,7 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
   const snapshot = await clientConn.request('session.snapshot');
   const tui = new TuiMainScreen(terminal);
   const history = new Container();
-  const editor = new Editor(tui, EDITOR_THEME);
+  const editor = new ChatEditor(tui, EDITOR_THEME);
 
   const view = {
     settings: { ...(snapshot.settings || {}) },
@@ -281,13 +367,19 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
     expanded: false,
     notice: '',
     ctrlC: 0,
+    // what a slash command, Ctrl+R or /config shows over the editor (Panel), null when nothing
+    panel: null,
+    // the inputs this client sent, as sent (raw), oldest first: Ctrl+R searches them
+    sent: [],
     working: () => view.inflight.size > 0 || view.backgroundTurns > 0,
   };
 
   const permissionPrompt = new PermissionPrompt(view);
+  const panel = new Panel(view);
   const status = new StatusLines(view);
   tui.addChild(history);
   tui.addChild(permissionPrompt);
+  tui.addChild(panel);
   tui.addChild(editor);
   tui.addChild(status);
   tui.setFocus(editor);
@@ -400,6 +492,303 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
     answerPermission(request.requestId, decision);
   };
 
+  // An input sent: ↑/↓ (the editor's history) and Ctrl+R (view.sent) find it again.
+  const remember = (text) => {
+    editor.addToHistory(text);
+    view.sent = [...view.sent.filter((t) => t != text), text];
+  };
+
+  // Closes the panel; the editor takes the keys again.
+  const closePanel = () => {
+    view.panel = null;
+    tui.setFocus(editor);
+    render();
+  };
+  // input: a ChatInput or SecretInput the panel types into (it takes the keys and the hardware cursor,
+  // so a Korean letter being composed is drawn at its caret, 7.4)
+  const openPanel = (next, input = null) => {
+    view.panel = next;
+    tui.setFocus(input ?? editor);
+    render();
+  };
+
+  const configure = async (patch, persist = 'none') => {
+    try {
+      const res = await clientConn.request('session.configure', { patch, persist });
+      if (res?.settings) view.settings = { ...res.settings };
+      render();
+      return res;
+    } catch (err) {
+      addLine(red(`[error] session.configure: ${displayText(err.message)}`));
+      return null;
+    }
+  };
+
+  // A list to choose from (up/down, Enter, Esc). onPick gets the chosen item.
+  const openPicker = (title, items, onPick, index = 0) => {
+    if (!items.length) {
+      notify(`${title}: nothing to choose`);
+      return;
+    }
+    const picker = {
+      index: Math.max(0, Math.min(index, items.length - 1)),
+      render: (width) => [truncateToWidth(` ${bold(title)} ${dim('↑/↓ choose · Enter take · Esc close')}`, width), ...listRows(items, picker.index, width)],
+      key: (data) => {
+        if (matchesKey(data, 'up') || matchesKey(data, 'down')) {
+          picker.index = (picker.index + (matchesKey(data, 'up') ? -1 : 1) + items.length) % items.length;
+          render();
+          return true;
+        }
+        if (matchesKey(data, 'enter') && data != '\n') {
+          closePanel();
+          onPick(items[picker.index]);
+          return true;
+        }
+        return false;
+      },
+    };
+    openPanel(picker);
+  };
+
+  const modelItems = async () => {
+    const ids = KNOWN_MODELS.map((m) => ({ value: m.id, label: m.id, description: m.label }));
+    try {
+      const res = await clientConn.request('session.models', { limit: 50 });
+      for (const m of res?.models?.data ?? []) {
+        if (typeof m?.id == 'string' && !ids.some((i) => i.value == m.id)) ids.push({ value: m.id, label: displayText(m.id), description: displayText(m.display_name || '') });
+      }
+    } catch {
+      // the Models API is not reachable (no key, another base URL): the known models only
+    }
+    return ids;
+  };
+  const effortItems = () => [{ value: 'default', label: 'default', description: "the model's own" }, ...EFFORT_LEVELS.map((e) => ({ value: e, label: e }))];
+
+  const setModel = async (model) => {
+    const res = await configure({ model });
+    if (res) notify(`model ${displayText(res.settings.model)}: the next model call uses it`);
+  };
+  const setEffort = async (level) => {
+    if (level != 'default' && !EFFORT_LEVELS.includes(level)) {
+      notify(`/effort takes default, ${EFFORT_LEVELS.join(', ')}`);
+      return;
+    }
+    const res = await configure({ effort: level == 'default' ? null : level });
+    if (res) notify(`effort ${res.settings.effort ?? 'default'}`);
+  };
+
+  const resume = async (sdkSessionId, summary = '') => {
+    try {
+      await clientConn.request('session.resume', { sdkSessionId, threadId: THREAD });
+      addLine(dim(`(resumed session ${displayText(sdkSessionId)}${summary ? `: ${displayText(summary)}` : ''}; the next message continues it)`));
+    } catch (err) {
+      addLine(red(`[error] session.resume: ${displayText(err.message)}`));
+    }
+  };
+  const pickSession = async () => {
+    let sessions;
+    try {
+      sessions = (await clientConn.request('session.resumable', { limit: 30 }))?.sessions ?? [];
+    } catch (err) {
+      addLine(red(`[error] session.resumable: ${displayText(err.message)}`));
+      return;
+    }
+    const items = sessions.map((x) => ({
+      value: x.sessionId,
+      label: displayText(String(x.summary || '(no title)').replace(/\s+/g, ' ')),
+      description: `${new Date(x.lastModified).toLocaleString()} · ${x.sessionId.slice(0, 8)}`,
+    }));
+    openPicker('Resume a session', items, (item) => resume(item.value, item.label));
+  };
+
+  // /config: the key, the base URL and the limits; an action applies them and saves them as the old
+  // Settings form did (session.configure persist). The key is typed into a SecretInput and shown as
+  // stars, the session's own key only as apiKeyMasked.
+  const openConfig = () => {
+    const rows = [...CONFIG_FIELDS, ...CONFIG_ACTIONS];
+    const form = { index: 0, draft: {}, field: null, input: null };
+    const value = (f) => {
+      if (f.secret) return form.draft.apiKey !== undefined ? '*'.repeat(Math.min(form.draft.apiKey.length, 40)) : displayText(view.settings.apiKeyMasked || '(not set)');
+      const v = form.draft[f.key] ?? view.settings[f.key];
+      return v === undefined || v === null || v === '' ? dim('-') : displayText(String(v));
+    };
+    form.render = (width) => {
+      const lines = [truncateToWidth(` ${bold('Settings')} ${dim('↑/↓ choose · Enter edit or apply · Esc close')}`, width)];
+      rows.forEach((row, i) => {
+        const text = row.persist ? ` [ ${row.label} ]` : ` ${row.label.padEnd(22)} ${value(row)}`;
+        lines.push(truncateToWidth(i == form.index ? inverse(text) : text, width));
+      });
+      if (form.field) {
+        lines.push(truncateToWidth(cyan(` ${form.field.label}: Enter keeps it, Esc leaves it as it was`), width));
+        lines.push(...form.input.render(width));
+      }
+      return lines;
+    };
+    form.typing = () => Boolean(form.field);
+    form.key = (data) => {
+      if (form.field) {
+        if (matchesKey(data, 'escape')) {
+          form.field = null;
+          tui.setFocus(editor);
+          render();
+          return true;
+        }
+        if (matchesKey(data, 'enter') && data != '\n') {
+          const text = form.input.getValue().trim();
+          if (text) form.draft[form.field.key] = text;
+          form.field = null;
+          tui.setFocus(editor);
+          render();
+          return true;
+        }
+        // the input takes the rest
+        return false;
+      }
+      if (matchesKey(data, 'up') || matchesKey(data, 'down')) {
+        form.index = (form.index + (matchesKey(data, 'up') ? -1 : 1) + rows.length) % rows.length;
+        render();
+        return true;
+      }
+      if (matchesKey(data, 'enter') && data != '\n') {
+        const row = rows[form.index];
+        if (row.persist) {
+          const patch = { ...form.draft };
+          closePanel();
+          configure(patch, row.persist).then((res) => {
+            if (res) notify(`settings applied${row.persist == 'none' ? '' : ` and saved (${row.persist == 'dotenv' ? 'user .env' : 'user config.json'})`}`);
+          });
+          return true;
+        }
+        form.field = row;
+        form.input = row.secret ? new SecretInput() : new ChatInput();
+        if (!row.secret) form.input.setValue(String(form.draft[row.key] ?? view.settings[row.key] ?? ''));
+        tui.setFocus(form.input);
+        render();
+        return true;
+      }
+      return false;
+    };
+    openPanel(form);
+  };
+
+  // Ctrl+R: the inputs sent before that hold what is typed, newest first; Ctrl+R again goes to the
+  // older one, Enter puts it in the editor.
+  const openSearch = () => {
+    const input = new ChatInput({ prompt: 'search: ' });
+    const search = { skip: 0, query: '' };
+    const matches = () => {
+      const want = input.getValue().normalize('NFC').toLowerCase();
+      return [...view.sent].reverse().filter((t) => t.normalize('NFC').toLowerCase().includes(want));
+    };
+    search.render = (width) => {
+      if (input.getValue() != search.query) {
+        search.query = input.getValue();
+        search.skip = 0;
+      }
+      const found = matches();
+      const match = found[Math.min(search.skip, found.length - 1)];
+      return [
+        truncateToWidth(` ${bold('History search')} ${dim('Ctrl+R older · Enter use · Esc close')}`, width),
+        ...input.render(width),
+        truncateToWidth(match === undefined ? dim(' (no match)') : ` ${displayText(match.replace(/\s*\n\s*/g, ' ⏎ '))} ${dim(`(${Math.min(search.skip, found.length - 1) + 1}/${found.length})`)}`, width),
+      ];
+    };
+    search.typing = () => true;
+    search.key = (data) => {
+      if (matchesKey(data, 'ctrl+r')) {
+        search.skip = Math.min(search.skip + 1, Math.max(0, matches().length - 1));
+        render();
+        return true;
+      }
+      if (matchesKey(data, 'enter') && data != '\n') {
+        const found = matches();
+        const match = found[Math.min(search.skip, found.length - 1)];
+        closePanel();
+        if (match !== undefined) editor.setText(match);
+        render();
+        return true;
+      }
+      return false;
+    };
+    openPanel(search, input);
+  };
+
+  // Ctrl+G: the editor's text (pastes expanded) in $VISUAL or $EDITOR; what the file holds when the
+  // editor exits replaces it. The screen stops while the editor owns the terminal and draws again from
+  // where it was afterwards (the editor of a terminal draws on the alternate screen).
+  const editExternally = () => {
+    const command = process.env.VISUAL || process.env.EDITOR;
+    if (!command) {
+      notify('Set $VISUAL or $EDITOR to edit the input in an editor (Ctrl+G)');
+      return;
+    }
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-peer-edit-'));
+    const file = path.join(dir, 'prompt.md');
+    try {
+      fs.writeFileSync(file, editor.getExpandedText(), { mode: 0o600 });
+      tui.stop({ preserveScreen: true });
+      // through sh, as git runs $EDITOR: the value can carry arguments (code --wait)
+      const run = spawnSync('/bin/sh', ['-c', `${command} "$1"`, 'sh', file], { stdio: 'inherit' });
+      tui.start();
+      if (run.error || run.status !== 0) {
+        notify(`The editor ended with ${run.error ? displayText(run.error.message) : `status ${run.status ?? run.signal}`}; the input is as it was`);
+        return;
+      }
+      editor.setText(fs.readFileSync(file, 'utf8').replace(/\n$/, ''));
+      render();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  // The slash commands (7.5): name -> { run(argument), description, argumentHint, args(prefix) }.
+  // An input that starts with / but names none of them is sent as it is (a path: /Users/...).
+  const COMMANDS = {
+    model: {
+      description: 'change the model; the running query keeps its claude process',
+      argumentHint: '[name]',
+      run: async (arg) => (arg ? setModel(arg) : openPicker('Model', await modelItems(), (item) => setModel(item.value), 0)),
+      args: async (prefix) => (await modelItems()).filter((m) => m.value.startsWith(prefix)),
+    },
+    effort: {
+      description: 'change the effort',
+      argumentHint: '[level]',
+      run: (arg) => (arg ? setEffort(arg) : openPicker('Effort', effortItems(), (item) => setEffort(item.value))),
+      args: (prefix) => effortItems().filter((e) => e.value.startsWith(prefix)),
+    },
+    resume: {
+      description: 'continue an earlier session of this folder',
+      run: () => pickSession(),
+    },
+    config: {
+      description: 'API key, base URL and limits',
+      run: () => openConfig(),
+    },
+    sessions: {
+      description: 'the session list (not in this version yet)',
+      run: () => notify('The session list (/sessions, Ctrl+T) is not in this version yet.'),
+    },
+  };
+  editor.setAutocompleteProvider(
+    new ChatCompletions({
+      cwd: snapshot.cwd || process.cwd(),
+      commands: Object.entries(COMMANDS).map(([name, c]) => ({ name, description: c.description, argumentHint: c.argumentHint, args: c.args })),
+    }),
+  );
+
+  // Runs text as a slash command when it names one: true. A command is not sent to the model.
+  const runCommand = (text) => {
+    const m = /^\/([a-z]+)(?:\s+([\s\S]*))?$/.exec(text.trim());
+    const command = m && Object.hasOwn(COMMANDS, m[1]) ? COMMANDS[m[1]] : null;
+    if (!command) return false;
+    if (view.working() && m[1] == 'resume') {
+      notify('/resume waits for the turn to end (or Esc to stop it)');
+      return true;
+    }
+    Promise.resolve(command.run((m[2] ?? '').trim())).catch((err) => addLine(red(`[error] /${m[1]}: ${displayText(err.message)}`)));
+    return true;
+  };
+
   // Stops the screen and ends runChatTui: with err, runChatTui rejects with it.
   const quit = (err = null) => {
     if (stopped) return;
@@ -426,7 +815,8 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
       return;
     }
     if (!text.trim()) return;
-    editor.addToHistory(text);
+    remember(text);
+    if (runCommand(text)) return;
     const steer = view.working();
     sendPrompt(steer ? 'session.steer' : 'session.prompt', text, { label: steer ? 'steer' : null });
   };
@@ -500,6 +890,8 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
       }
       case EVENTS.PERMISSION_REQUEST:
         view.permissions.push(evt);
+        // the prompt takes the keys: a panel's input would otherwise get its numbers
+        if (view.panel) closePanel();
         if (view.permissions.length == 1) showPrompt();
         render();
         return;
@@ -530,6 +922,10 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
   tui.addInputListener((data) => {
     if (isKeyRelease(data)) return undefined;
     if (matchesKey(data, 'ctrl+c')) {
+      if (view.panel) {
+        closePanel();
+        return { consume: true };
+      }
       if (editor.getText().length > 0) {
         editor.setText('');
         view.ctrlC = 0;
@@ -550,6 +946,16 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
     }
     view.ctrlC = 0;
     if (view.notice) view.notice = '';
+
+    if (view.panel) {
+      if (matchesKey(data, 'escape')) {
+        if (!view.panel.key(data)) closePanel();
+        return { consume: true };
+      }
+      if (view.panel.key(data)) return { consume: true };
+      // the panel's input (focused) takes the rest; a panel without one takes no other key
+      return view.panel.typing?.() ? undefined : { consume: true };
+    }
 
     const request = view.permissions[0];
     if (request && !view.instructing) {
@@ -587,11 +993,12 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
       clientConn.request('session.interrupt', { threadId: THREAD }).catch((err) => addLine(red(`[error] session.interrupt: ${displayText(err.message)}`)));
       return { consume: true };
     }
-    if (matchesKey(data, 'tab') && view.working() && !view.instructing && editor.getText().trim()) {
+    // Tab chooses from the completion list when there is one (the editor's), else queues while working
+    if (matchesKey(data, 'tab') && view.working() && !view.instructing && !editor.isShowingAutocomplete() && editor.getText().trim()) {
       // expanded: a pasted text shows as a marker in getText; a paste of blank lines sends nothing
       const text = editor.getExpandedText();
       if (!text.trim()) return { consume: true };
-      editor.addToHistory(text);
+      remember(text);
       editor.setText('');
       sendPrompt('session.queue', text, { queued: true, label: 'queue' });
       return { consume: true };
@@ -622,14 +1029,22 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal() 
       notify('The session list (Ctrl+T) is not in this version yet.');
       return { consume: true };
     }
-    // A paste or typed text in NFD (a file name copied on macOS) goes into the editor composed (7.3).
-    const composed = data.normalize('NFC');
-    return composed == data ? undefined : { data: composed };
+    if (matchesKey(data, 'ctrl+r') && !request && !view.instructing) {
+      openSearch();
+      return { consume: true };
+    }
+    if (matchesKey(data, 'ctrl+g') && !request) {
+      editExternally();
+      return { consume: true };
+    }
+    // Typed and pasted text goes into the editor as it came (NFD stays NFD) and is sent so; ChatEditor
+    // draws it composed (7.3).
+    return undefined;
   });
 
   addLine(`${bold('claude-peer')} ${dim(displayText(snapshot.cwd || process.cwd()))}`);
   if (!view.settings.hasApiKey) {
-    addLine(red('No API key: set CLAUDE_PEER_API_KEY or ~/.config/claude-peer/.env, or enter one with `claude-peer tui --classic` (Settings).'));
+    addLine(red('No API key: set CLAUDE_PEER_API_KEY or ~/.config/claude-peer/.env, or enter one with /config.'));
   }
   clientConn.setOnEvent?.(onEvent);
   clientConn.setOnDisconnect?.(() => {

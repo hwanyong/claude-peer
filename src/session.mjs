@@ -281,6 +281,20 @@ export class SessionHost {
         // an engine without contextUsage (src/engine-runner.mjs has it) answers null, as with no query
         return { context: (await this.engine.contextUsage?.(threadId)) ?? null };
       }
+      // The SDK sessions of the session's folder a thread can resume (tui /resume): { sessions:
+      // [{ sessionId, summary, lastModified }] }, newest first.
+      case 'session.resumable': {
+        const { limit = 20 } = params;
+        return { sessions: await this.engine.resumableSessions({ limit }) };
+      }
+      // A thread's next turn resumes the SDK session sdkSessionId (EngineTaskRunner resumeSession).
+      case 'session.resume': {
+        const { sdkSessionId, threadId = this.threadId } = params;
+        if (!this.configurable) {
+          throw Object.assign(new Error('session.resume is not taken by this session: its session comes from its command line'), { code: -32601 });
+        }
+        return await this.engine.resumeSession(threadId, sdkSessionId);
+      }
       case 'session.configure': {
         if (!this.configurable) {
           throw Object.assign(new Error('session.configure is not taken by this session: its settings come from its command line'), { code: -32601 });

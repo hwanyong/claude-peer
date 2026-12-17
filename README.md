@@ -66,15 +66,28 @@ The conversation screen draws in the terminal's main screen: finished answers an
 | Key | Action |
 |---|---|
 | Enter | Send. While Claude works: steer, the text goes into the running turn |
-| Tab | While Claude works: queue, the text runs as its own turn after the running one |
+| Tab | Choose from the completion list when one is shown. Otherwise, while Claude works: queue, the text runs as its own turn after the running one |
 | Shift+Enter (terminals with the Kitty keyboard protocol), Ctrl+J | New line |
 | Esc | Stop the running turn |
 | Ctrl+C | Clear the input. Twice on an empty input: exit |
 | Shift+Tab | Permission mode: read-only, ask, write |
 | Ctrl+O | Show or hide the input and output of tool calls |
+| Ctrl+R | Search the inputs sent before (Ctrl+R again: older, Enter: put it in the input, Esc: close) |
+| Ctrl+G | Edit the input in `$VISUAL` or `$EDITOR`; the file's text replaces the input when the editor exits |
+| ↑/↓ | The inputs sent before, on the first or last line of the input |
 | Ctrl+L | Redraw |
 
-In the ask mode a tool call that writes waits for a permission prompt with number keys: 1 allow once, 2 allow the same request (the same tool on the same file or command) for the rest of the session, 3 deny, 4 deny and type what Claude should do instead. Keys typed in the first 0.4 s after the prompt appears (numbers, ↑/↓, Enter) are ignored, and Enter answers only after ↑/↓ chose an answer, so a key typed for the editor does not answer it; the first ↑/↓ chooses deny. The Enter that answers is CR: without the Kitty protocol Ctrl+J (LF) is not an answer. Text from the model, tools and peers is drawn with its control characters (ESC and the other C0 and C1 codes, except newline and tab) shown as `U+XXXX`. The status line shows the model, effort, permission mode, queued prompts, context window use, the session's cost and the per-task limit, and the peer-bridge handle. Slash commands and the settings modal are in `tui --classic` for now.
+| Command | Action |
+|---|---|
+| `/model [name]` | Change the model. Without a name, choose from the known models and the Models API's list. The running query takes it for its next model call (SDK `setModel`), so its `claude` process stays |
+| `/effort [level]` | Change the effort (`default`, `low`, `medium`, `high`, `xhigh`, `max`), the same way |
+| `/resume` | Choose an earlier session of this folder (SDK `listSessions`); the next message continues it. Not while a turn runs |
+| `/config` | API key, base URL, budget per task, max turns, max tokens. Apply to the session, or apply and save to the user `.env` or `config.json` (as the classic Settings modal). The key is typed as `*` and shown only masked |
+| `/sessions` | The session list: not in this version yet |
+
+`/` at the start of the input lists the commands and `@` lists the files and folders in the working folder (not outside it: `../`, `~/`, `/` and links that point outside list nothing). A paste of more than 10 lines shows as `[paste #1 +50 lines]` and the whole text is sent. What you type or paste is sent as it came: a file name in NFD (as macOS writes them) stays NFD, and only the screen shows it composed (NFC).
+
+In the ask mode a tool call that writes waits for a permission prompt with number keys: 1 allow once, 2 allow the same request (the same tool on the same file or command) for the rest of the session, 3 deny, 4 deny and type what Claude should do instead. Keys typed in the first 0.4 s after the prompt appears (numbers, ↑/↓, Enter) are ignored, and Enter answers only after ↑/↓ chose an answer, so a key typed for the editor does not answer it; the first ↑/↓ chooses deny. The Enter that answers is CR: without the Kitty protocol Ctrl+J (LF) is not an answer. A request from a thread other than your own (a peer's message) shows that thread's name first, as `[peer-x] Bash asks for permission`. Text from the model, tools and peers is drawn with its control characters (ESC and the other C0 and C1 codes, except newline and tab) and its bidirectional formatting characters (U+061C, U+200E, U+200F, U+202A ~ U+202E, U+2066 ~ U+2069) shown as `U+XXXX`; in the permission prompt the invisible characters (U+200B ~ U+200D, U+2060 ~ U+2064, U+FEFF) are shown so too, so what is shown is what will run. The status line shows the model, effort, permission mode, queued prompts, context window use, the session's cost and the per-task limit, and the peer-bridge handle.
 
 `tui --classic` and `attach`:
 
@@ -217,6 +230,8 @@ How an input goes into a running turn of its thread:
 With no turn running, steer, queue and replace all start a turn. A steer goes into a running turn only if the turn's query was opened with the same settings (read-only, model, limits); otherwise it waits for the turn to end and runs in a new query with its own settings, and a replace stops the running turn (`stopReason` `interrupted`) first. Each method takes `{ prompt, threadId }` (`threadId` defaults to `tui`; `session.interrupt` takes only `threadId`) and answers with the result of the turn the prompt went into, with `delivered` (`started` or `steered`) and `turnId`.
 
 `session.context` takes `{ threadId }` (default `tui`) and answers `{ context }`: the context window use of the thread's query, `{ percentage, totalTokens, maxTokens, model }` from Claude Code's `getContextUsage` with detail `summary`, which counts from the last response's usage and sends no token-count request. `context` is `null` while the thread has no open query. The status line of `tui` shows `percentage`.
+
+`session.resumable` takes `{ limit }` (default 20) and answers `{ sessions: [{ sessionId, summary, lastModified }] }`: the SDK sessions of the session's folder, newest first (SDK `listSessions`, run in a worker thread given the engine's config folder). `session.resume` takes `{ sdkSessionId, threadId }` (default `tui`): the thread's next turn resumes that SDK session, and the thread file of `--name` records it. It is refused while the thread works, and by a session whose settings come from its command line (a card). A quiet query of the thread is closed with `query.closed` reason `resume`.
 
 **Bash commands moved to the background.** Claude Code moves a Bash command that runs past its timeout (`BASH_DEFAULT_TIMEOUT_MS`, 120000 ms by default) to the background; when it ends, Claude Code runs one more turn to answer it. That turn's answer does not replace the task's answer:
 
@@ -442,7 +457,7 @@ Yes, three: `@anthropic-ai/claude-agent-sdk` 0.3.349, which installs the Claude 
 All models exposed by the Anthropic `/v1/models` endpoint (14 as of 2026), including the aliases `fable`, `opus`, `sonnet` and `haiku`. Any other value is passed on as a model ID; a bare word with no hyphen or digit is rejected as an unknown model.
 
 **Can claude-peer run without an API key configured up front?**
-Yes. Running `claude-peer tui --classic` without a key opens the settings modal, where you can enter the key, pick a model, and save to `~/.config/claude-peer/.env` or `~/.config/claude-peer/config.json`.
+Yes. In `claude-peer tui`, `/config` takes the key; running `claude-peer tui --classic` without a key opens the settings modal, where you can enter the key, pick a model, and save to `~/.config/claude-peer/.env` or `~/.config/claude-peer/config.json`.
 
 **How do I keep claude-peer from modifying files?**
 `serve` is read-only unless started with `--allow-write`. For `tui` and `ask`, start with `--read-only` (or press Shift+Tab until the status line shows `read-only` in `tui`; `/readonly on` in `tui --classic` and `attach`). Tasks from peers are read-only unless `--allow-write` is set and the sender is listed in `--accept-from`. Only `Read`, `Glob`, `Grep`, `Skill` (with the convention context on) and (when registered on peer-bridge) `peer_send` remain available.
@@ -532,15 +547,28 @@ claude-peer tui --classic  # 설정 모달이 있는 옛 전체 화면 TUI
 | 키 | 동작 |
 |---|---|
 | Enter | 보낸다. Claude 가 작업 중이면 steer: 입력이 진행 중인 턴에 들어간다 |
-| Tab | Claude 가 작업 중일 때 queue: 진행 중인 턴이 끝난 뒤 따로 된 턴으로 돈다 |
+| Tab | 자동완성 목록이 있으면 고른다. 없고 Claude 가 작업 중이면 queue: 진행 중인 턴이 끝난 뒤 따로 된 턴으로 돈다 |
 | Shift+Enter(Kitty 키보드 프로토콜 터미널), Ctrl+J | 줄바꿈 |
 | Esc | 진행 중인 턴을 멈춘다 |
 | Ctrl+C | 입력을 비운다. 빈 입력에서 두 번이면 종료 |
 | Shift+Tab | 권한 모드: 읽기 전용 · 묻기 · 쓰기 |
 | Ctrl+O | 도구 호출의 입력 · 출력을 펼치거나 접는다 |
+| Ctrl+R | 앞서 보낸 입력을 찾는다(다시 Ctrl+R: 더 앞의 것, Enter: 입력에 넣는다, Esc: 닫는다) |
+| Ctrl+G | 입력을 `$VISUAL` · `$EDITOR` 로 편집한다. 편집기가 끝나면 파일의 글이 입력을 바꾼다 |
+| ↑/↓ | 입력의 첫 줄 · 끝 줄에서 앞서 보낸 입력 |
 | Ctrl+L | 다시 그린다 |
 
-묻기 모드에서는 쓰기 도구 호출마다 승인 대화가 뜨고 숫자 키로 답한다. 1 이번만 허용, 2 같은 요청(같은 도구 · 같은 파일이나 명령)을 세션 끝까지 허용, 3 거부, 4 거부하고 Claude 가 대신 할 일을 입력. 대화가 뜬 뒤 0.4초 동안의 키(숫자 · ↑/↓ · Enter)는 무시하고, Enter 는 ↑/↓ 로 답을 고른 뒤에만 답한다. 처음 누른 ↑/↓ 는 거부를 고른다. 답을 정하는 Enter 는 CR 이고, Kitty 프로토콜이 없는 터미널의 Ctrl+J(LF)는 답이 아니다. 모델 · 도구 · peer 가 보낸 글의 제어 문자(줄바꿈 · 탭 밖의 C0 · C1, ESC 포함)는 `U+XXXX` 로 보인다. 상태 줄은 모델 · effort · 권한 모드 · queue 수 · 컨텍스트 창 사용률 · 세션 비용과 작업당 한도 · peer-bridge handle 을 보인다. 슬래시 명령과 설정 모달은 지금은 `tui --classic` 에 있다.
+| 명령 | 동작 |
+|---|---|
+| `/model [이름]` | 모델을 바꾼다. 이름이 없으면 알려진 모델과 Models API 목록에서 고른다. 열린 query 가 다음 모델 호출부터 쓴다(SDK `setModel`). `claude` 프로세스는 그대로다 |
+| `/effort [단계]` | effort(`default` · `low` · `medium` · `high` · `xhigh` · `max`)를 같은 방식으로 바꾼다 |
+| `/resume` | 이 폴더의 앞선 세션을 고른다(SDK `listSessions`). 다음 메시지가 그 세션을 이어 간다. 턴이 도는 동안은 받지 않는다 |
+| `/config` | API 키 · base URL · 작업당 한도 · 최대 턴 · 최대 토큰. 세션에 적용하거나, 적용하고 사용자 `.env` · `config.json` 에 저장한다(옛 설정 모달과 같다). 키는 `*` 로 입력되고 가린 형태로만 보인다 |
+| `/sessions` | 세션 목록: 이 판에는 아직 없다 |
+
+입력 첫머리의 `/` 는 명령을, `@` 는 작업 폴더 안의 파일 · 폴더를 목록으로 보인다(`../` · `~/` · `/` 와 밖을 가리키는 링크는 목록이 비어 있다). 10줄 넘는 붙여넣기는 `[paste #1 +50 lines]` 로 보이고 보낼 때는 전체를 보낸다. 친 글과 붙여넣은 글은 온 그대로 보낸다. NFD 파일 이름(macOS 가 쓰는 형태)은 NFD 그대로 가고, 화면에서만 NFC 로 합쳐 보인다.
+
+묻기 모드에서는 쓰기 도구 호출마다 승인 대화가 뜨고 숫자 키로 답한다. 1 이번만 허용, 2 같은 요청(같은 도구 · 같은 파일이나 명령)을 세션 끝까지 허용, 3 거부, 4 거부하고 Claude 가 대신 할 일을 입력. 대화가 뜬 뒤 0.4초 동안의 키(숫자 · ↑/↓ · Enter)는 무시하고, Enter 는 ↑/↓ 로 답을 고른 뒤에만 답한다. 처음 누른 ↑/↓ 는 거부를 고른다. 답을 정하는 Enter 는 CR 이고, Kitty 프로토콜이 없는 터미널의 Ctrl+J(LF)는 답이 아니다. 자기 스레드가 아닌 스레드(peer 메시지)의 요청은 머리 줄 앞에 그 스레드 이름을 붙인다(`[peer-x] Bash asks for permission`). 모델 · 도구 · peer 가 보낸 글의 제어 문자(줄바꿈 · 탭 밖의 C0 · C1, ESC 포함)와 양방향 서식 문자(U+061C · U+200E · U+200F · U+202A ~ U+202E · U+2066 ~ U+2069)는 `U+XXXX` 로 보인다. 승인 대화에서는 보이지 않는 문자(U+200B ~ U+200D · U+2060 ~ U+2064 · U+FEFF)도 `U+XXXX` 로 보여, 보이는 것이 실행될 것과 같다. 상태 줄은 모델 · effort · 권한 모드 · queue 수 · 컨텍스트 창 사용률 · 세션 비용과 작업당 한도 · peer-bridge handle 을 보인다.
 
 `tui --classic` 과 `attach`:
 
@@ -659,6 +687,8 @@ claude-peer doctor --json   # read_only, allow_write, accept_from
 돌고 있는 턴이 없으면 steer · queue · replace 모두 턴을 시작한다. steer 는 진행 중인 턴의 query 가 같은 설정(read-only · 모델 · 한도)으로 열렸을 때만 그 턴에 들어간다. 설정이 다르면 그 턴이 끝나기를 기다려 자기 설정의 새 query 에서 돌고, replace 는 진행 중인 턴을 먼저 멈춘다(`stopReason` `interrupted`). 각 메서드는 `{ prompt, threadId }` 를 받고(`threadId` 기본값 `tui`, `session.interrupt` 는 `threadId` 만), 입력이 들어간 턴의 결과를 `delivered`(`started` 또는 `steered`) · `turnId` 와 함께 돌려준다.
 
 `session.context` 는 `{ threadId }`(기본값 `tui`)를 받고 `{ context }` 를 돌려준다. 그 스레드 query 의 컨텍스트 창 사용량 `{ percentage, totalTokens, maxTokens, model }` 이고, Claude Code 의 `getContextUsage`(detail `summary`)가 마지막 응답의 usage 로 세며 토큰 계산 요청을 보내지 않는다. 스레드에 열린 query 가 없으면 `context` 가 `null` 이다. `tui` 의 상태 줄이 `percentage` 를 보인다.
+
+`session.resumable` 은 `{ limit }`(기본값 20)를 받고 `{ sessions: [{ sessionId, summary, lastModified }] }` 를 돌려준다. 세션 폴더의 SDK 세션이고 최근 것이 먼저다(SDK `listSessions`, 엔진 config 폴더를 준 worker thread 에서 부른다). `session.resume` 은 `{ sdkSessionId, threadId }`(기본값 `tui`)를 받는다. 그 스레드의 다음 턴이 그 SDK 세션을 이어 가고, `--name` 의 스레드 파일에 적는다. 스레드가 작업 중이거나 설정이 명령줄에서 오는 세션(card)이면 거절한다. 스레드의 쉬는 query 는 `query.closed` reason `resume` 으로 닫는다.
 
 **백그라운드로 옮겨진 Bash 명령.** Claude Code 는 시간 제한(`BASH_DEFAULT_TIMEOUT_MS`, 기본 120000 ms)을 넘긴 Bash 명령을 백그라운드로 옮기고, 그 명령이 끝나면 턴을 하나 더 돈다. 그 턴의 답은 작업의 답을 바꾸지 않는다.
 

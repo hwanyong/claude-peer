@@ -41,12 +41,36 @@ function codePointLabel(ch) {
 // or the status line; they are shown as U+XXXX instead. Line separators end a line in some terminals.
 const CONTROL = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029]/gu;
 
+// Bidirectional formatting characters: ALM, LRM, RLM, the embeddings and overrides LRE ~ RLO and the
+// isolates LRI ~ PDI. One in a command or a path reorders the letters drawn after it, so what is shown
+// is not what runs (Trojan Source, CVE-2021-42574). They are shown as U+XXXX everywhere.
+const BIDI = /[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
+
+// Characters drawn as nothing: zero width space, ZWNJ, ZWJ, word joiner, the invisible operators and
+// the BOM. Shown as U+XXXX only where what Claude asks to run is shown (the permission prompt): in the
+// conversation ZWJ joins an emoji sequence (👨‍👩‍👧) and ZWNJ is part of some scripts' spelling.
+const INVISIBLE = /[\u200b-\u200d\u2060-\u2064\ufeff]/gu;
+
 // Text from outside (events, tool input and output, settings) as it is drawn. The new TUI's own styles
 // are added after it: a styled string must not go through it, as its ESC would be shown as U+001B.
-export function displayText(text) {
-  return String(text ?? '')
+//   strict   also show the invisible characters as U+XXXX: the permission prompt, where the user
+//            judges what will run
+export function displayText(text, { strict = false } = {}) {
+  const shown = String(text ?? '')
     .replace(/\r\n/g, '\n')
     .replace(CONTROL, codePointLabel)
+    .replace(BIDI, codePointLabel);
+  return (strict ? shown.replace(INVISIBLE, codePointLabel) : shown)
     .normalize('NFC')
     .replace(CONJOINING_JAMO, (ch) => COMPATIBILITY_JAMO.get(ch) ?? codePointLabel(ch));
+}
+
+// Text the user typed or pasted, as the editor draws it: composed (NFC) so a terminal that draws each
+// conjoining jamo in its own cells takes the columns pi-tui measured. The editor keeps the text as it
+// came, and that is what is sent: on macOS a file name copied from Finder is NFD, and on an SMB share
+// the NFC spelling of an existing Korean file name does not open it (measured 2026-12-09, 0 of 15).
+// Only composition: a line of the editor is already styled, and jamo that do not compose keep the
+// width pi-tui measured.
+export function composedText(text) {
+  return String(text ?? '').normalize('NFC');
 }

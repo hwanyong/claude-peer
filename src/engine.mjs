@@ -651,6 +651,8 @@ function engineQueryOptions({
 //                          turn that answers a background command ends without a turn.end
 //   contextUsage()         Claude Code's getContextUsage({ detail: 'summary' }): the context window use
 //                          from the last response's usage, without a token-count request
+//   setModel(name), setEffort(level)   the model and the effort of the next model calls, in the same
+//                          `claude` child (SDK setModel, applyFlagSettings({ effortLevel }))
 //   endInput()             no more input: Claude Code ends once its turns and background commands end
 //                          (measured: it waited for the background command and its turn)
 //   close()                stops the `claude` child now
@@ -881,6 +883,15 @@ export function openEngineQuery({
     },
     contextUsage() {
       return record.contextUsage();
+    },
+    // The model and effort of the turns after this one, in the running `claude` child (SDK setModel,
+    // applyFlagSettings effortLevel): the query is not closed and resumed. null effort is the model's
+    // default.
+    setModel(name) {
+      return running.setModel(name);
+    },
+    setEffort(level) {
+      return running.applyFlagSettings({ effortLevel: level ?? null });
     },
     endInput() {
       state.inputEnded = true;
