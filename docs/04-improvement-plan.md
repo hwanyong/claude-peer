@@ -1,6 +1,6 @@
 # claude-peer 개선 계획: 헤드리스 · Agent SDK · 새 TUI
 
-작성 · 결정 2026-12-16. 작성 기준은 claude-peer 0.3.0(main `c66a553`), `@anthropic-ai/claude-agent-sdk` 0.3.341, 그 SDK 가 가져오는 Claude Code 엔진 2.1.341 이다. 지금 상태(2026-12-17, main `f77af61`, claude-peer 0.3.1, SDK 0.3.349 · 엔진 2.1.349): P0 ~ P2 와 P3a(k81) · P3b(k82) 합침(k81 · k82 는 사용자 터미널 확인 대기), P4 합침(main `f77af61`), P5(k92) 구현, 합치기 전이다(옛 TUI 지움 · README · 0.4.0, 1절 「진행 상황」 표). 결정은 10절에 있다.
+작성 · 결정 2026-12-16. 작성 기준은 claude-peer 0.3.0(main `c66a553`), `@anthropic-ai/claude-agent-sdk` 0.3.341, 그 SDK 가 가져오는 Claude Code 엔진 2.1.341 이다. 지금 상태(2026-12-17, main `8d79dfd`, claude-peer 0.4.0, SDK 0.3.349 · 엔진 2.1.349): P0 ~ P5 합침, 0.4.0 을 npm 에 배포했고 태그 `v0.4.0`(`8d79dfd`)을 push 했다. P3a(k81) · P3b(k82) 는 사용자가 실제 터미널 확인을 마쳤다(1절 「진행 상황」 표). 결정은 10절에 있다.
 
 사용자 지시(2026-12-16): Claude API 전용 워커 역할을 유지하면서 헤드리스 모드 · Agent SDK 사용 · TUI 의 완성도를 높인다. Cline 같은 오픈소스 CLI 코딩 에이전트를 벤치마킹해 개선안을 낸다. TUI 는 지금 것을 고치지 않고 처음부터 다시 만든다.
 
@@ -27,16 +27,16 @@
 
 ### 진행 상황
 
-2026-12-17 main `f77af61` 기준(`git log --oneline` · 칸반 카드 대조):
+2026-12-17 main `8d79dfd` 기준(`git log --oneline` · 칸반 카드 대조):
 
 | 단계 | 상태 | 카드 · 커밋(main) |
 |---|---|---|
 | P0 | 완료 | k71(`535bd75` · `3a0706d` · `6b04821`, 3절 측정 · E2 9개 범위), k72(`d2bf34a` · `6c8d135` · `02f2de2`, T0 시제품 · 7.10절) |
 | P1 | 완료 | k75(`a1d5acb`, SDK 0.3.349 고정 · E2), k76(`79d5d64` · `0675c17`, E1), k77(`59c4904`, E3 · H2) |
 | P2 | 완료 | k78(`e6b6efe`, H1), k79(`4983d78` · `42701f7`, H3 · k87 검토 결함 수정), k80(`07c5365` · `d776a3b`, H4), k85(`ea385cf`, k84 검토 결함 수정) |
-| P3 | 완료 | P3a 합침: k81(`386f8d0` · `d23bf96` · `67f3deb` · `9403ddf` · `8142908`, 새 TUI 대화 화면 · k86 결함 수정 · `session.context`, 사용자 터미널 확인 대기) · P3b 합침(main `7c267b5`, k82 새 TUI 슬래시 명령 · 히스토리 · 외부 편집기 · 자동완성 · k89 검토 결함 수정) |
+| P3 | 완료 | P3a 합침: k81(`386f8d0` · `d23bf96` · `67f3deb` · `9403ddf` · `8142908`, 새 TUI 대화 화면 · k86 결함 수정 · `session.context`) · 사용자 터미널 확인 완료(2026-12-17) · P3b 합침(main `7c267b5`, k82 새 TUI 슬래시 명령 · 히스토리 · 외부 편집기 · 자동완성 · k89 검토 결함 수정) |
 | P4 | 완료 | P4 합침(main `f77af61`): k90(`3bfb6a3`, 세션 목록 · peek · attach · `/sessions`) · k91 검토 결함 수정(`f77af61`) |
-| P5 | 구현, 합치기 전 | P5(k92) 구현, 합치기 전(옛 TUI 지움 · README · 0.4.0) |
+| P5 | 완료 | P5 합침(main `8d79dfd`, 0.4.0 npm 배포 · 태그 `v0.4.0`): k92(`6ecd8cb` 옛 TUI · `--classic` 지움 · README · 0.4.0, `edc495d` `/sessions` · Ctrl+G 복귀 뒤 그리기 멈춤 수정, `8d79dfd` README export 목록 · 설치 크기) · k93 검토(배포를 막는 결함 0건, 고칠 것 네 가지를 k92 가 고쳤다) |
 
 ## 2. 유지할 역할
 
@@ -374,7 +374,7 @@ D="$TMPDIR/claude-peer-t0" && rm -rf "$D" && mkdir -p "$D" && cp ~/LOCAL/01-01_P
 | P3a | 새 TUI 대화 화면 · 상태 줄 · 승인 대화 · `session.context`(7.2 ~ 7.7, 세션 목록 · 슬래시 명령 제외, k81). 새 TUI 는 `claude-peer tui`, 옛 TUI 는 P5 까지 `tui --classic`(`attach` 는 P4 까지 옛 TUI) | 7.9절 | hardware cursor 이동을 끈다 |
 | P3b | 슬래시 명령(`/model` · `/effort` · `/resume` · `/config`) · 히스토리(Ctrl+R) · 외부 편집기(Ctrl+G) · `@`/`/` 자동완성 · 10줄 넘는 붙여넣기 접기 · 붙여넣은 원문 보존(7.4 · 7.5, k82, k81 뒤). P3b 합침(main `7c267b5`) | 7.9절 | 붙여넣기 접기 · 키 가림 · 원문 보존을 끈다 |
 | P4 | 세션 목록 화면(`src/sessions-tui.mjs`, `TuiAltScreen`) · live peek(Space) · CLI `claude-peer peek <name\|id> [--json]`(`src/session-peek.mjs`, 텍스트 `displayText` + strict) · 새 TUI `attach` · `/sessions` · Ctrl+T · 빈 입력 `←`(scrollback 중복 없음) · `session.snapshot` 확장 및 `{ summary: true }` 요약 폴링 · 「응답 없음」 행 유지 · `src/turn-state.mjs` 공통 턴 상태(2 MiB 바이트 한도) · `projects/<project>/<sessionId>.jsonl` + `O_NOFOLLOW` 검사 · README 갱신(`session.resume` 은 P3b 에서 만들었다). P4 합침(main `f77af61`) | serve · tui · card(실행 중 · 끝남) 4묶음, peek steer/prompt/승인, 같은 프로세스 attach 왕복(scrollback 1벌)·종료 복구, `peek --json` 일치·`od -c` ESC 0개·>64 KB 파이프, 2M자 요약 폴링, `kill -STOP` 응답 없음 행, forged transcript 차단, 30x6 화면, IME hardware cursor | snapshot 읽기를 끄면 상태·모델이 틀림 |
-| P5 | 옛 TUI 지움(`src/tui.mjs` · `test/tui-session.test.mjs`, `tui --classic` 제거), README, 0.4.0. P5(k92) 구현, 합치기 전. `test/tui-session.test.mjs` 는 옛 TUI 묶음만 지우고 파일은 남겼다(나머지 시험 15개가 옛 TUI 를 보지 않는다) | `git grep` 으로 옛 export 를 부르는 곳이 0건 | - |
+| P5 | 옛 TUI 지움(`src/tui.mjs` · `test/tui-session.test.mjs`, `tui --classic` 제거), README, 0.4.0. P5 합침(main `8d79dfd`, 0.4.0 배포). `test/tui-session.test.mjs` 는 옛 TUI 묶음만 지우고 파일은 남겼다(나머지 시험 15개가 옛 TUI 를 보지 않는다) | `git grep` 으로 옛 export 를 부르는 곳이 0건 | - |
 
 ## 9. 위험
 
