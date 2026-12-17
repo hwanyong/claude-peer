@@ -48,6 +48,7 @@ export {
   TASK_DELIVERIES,
   ThreadSessionStore,
   createEngineRunner,
+  finishReason,
   probeEngine,
   threadSessionsPath,
 } from './engine-runner.mjs';

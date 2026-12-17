@@ -14,7 +14,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createEngineRunner } from './engine-runner.mjs';
+import { createEngineRunner, finishReason } from './engine-runner.mjs';
 import { dropParentSessionEnv } from './child-env.mjs';
 
 export const CARD_EXECUTOR = 'claude-peer';
@@ -494,19 +494,18 @@ export async function launchCard({
   };
 }
 
-// The state a task result ends the session with, from the engine's end reason (stopReason) and the
-// SDK's error kind of the last failed API response (apiError 'rate_limit' after Claude Code's retries).
+// The state a task result ends the session with, from its finish reason (src/engine-runner.mjs
+// finishReason). The contract's exitReason has no interrupted and no denied (uk reads it): a stopped
+// turn is a failed task, as before, and a turn with a refused tool call is finished.
 function finalState(result) {
-  if (result.stopReason === 'budget_exceeded') return { state: 'blocked', exitReason: 'budget' };
-  if (result.stopReason === 'max_turns') return { state: 'blocked', exitReason: 'turns' };
-  if (result.isError) {
-    return {
-      state: 'failed',
-      exitReason: result.apiError === 'rate_limit' ? 'rate_limited' : 'error',
-      detail: result.text || result.stopReason || null,
-    };
-  }
-  return { state: 'done', exitReason: 'finished' };
+  const reason = finishReason(result);
+  if (reason === 'budget' || reason === 'turns') return { state: 'blocked', exitReason: reason };
+  if (reason === 'finished' || reason === 'denied') return { state: 'done', exitReason: 'finished' };
+  return {
+    state: 'failed',
+    exitReason: reason === 'rate_limited' ? 'rate_limited' : 'error',
+    detail: result.text || result.stopReason || null,
+  };
 }
 
 // The command leads its own process group, so a signal reaches what it started too. Windows has no

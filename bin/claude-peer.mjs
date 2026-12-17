@@ -13,6 +13,7 @@ import {
   connectSessionClient,
   createEngineRunner,
   defaultEngineConfigDir,
+  finishReason,
   dropParentSessionEnv,
   getModelPricing,
   listActiveSessions,
@@ -270,10 +271,23 @@ function buildConfigOverrides(flags) {
 
 // The engine of serve, tui and ask (src/engine-runner.mjs). name names the thread file of serve and
 // tui (~/.claude-peer/threads/<name>.json); ask has none, so each ask starts a new SDK session.
-// readOnly is the local user's setting.
-function buildEngine(cfg, { name = null, readOnly = cfg.readOnly } = {}) {
-  return createEngineRunner(cfg, { name, readOnly });
+// readOnly is the local user's setting. askAllowed lets the session turn on the ask mode: only tui has
+// a local user to answer its permission requests (docs/04-improvement-plan.md E3).
+function buildEngine(cfg, { name = null, readOnly = cfg.readOnly, askAllowed = false } = {}) {
+  return createEngineRunner(cfg, { name, readOnly, askAllowed });
 }
+
+// The exit code of `ask` for each finish_reason (src/engine-runner.mjs finishReason), as
+// docs/executor-contract.md lists them. 2 is a usage error, before any task.
+const ASK_EXIT_CODES = Object.freeze({
+  finished: 0,
+  error: 1,
+  budget: 3,
+  turns: 4,
+  rate_limited: 5,
+  denied: 6,
+  interrupted: 130,
+});
 
 async function runDoctor(flags) {
   const cfg = loadConfig(buildConfigOverrides(flags));
@@ -452,27 +466,40 @@ async function runAsk(positionals, flags) {
     background.push(bg);
     if (answered && !flags.json) printBackground(bg);
   });
+  // SIGINT or SIGTERM stops the turn (finish_reason interrupted); a second one exits at once. Before
+  // a turn runs there is nothing to interrupt, so the query is closed.
+  let signalled = false;
+  const onSignal = async () => {
+    if (signalled) process.exit(ASK_EXIT_CODES.interrupted);
+    signalled = true;
+    const { interrupted } = await engine.interrupt('default');
+    if (!interrupted) await engine.abort();
+  };
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
   const res = await engine.runTask(prompt, { threadId: 'default' });
   answered = true;
+  const finish = signalled ? 'interrupted' : finishReason(res);
 
   // A failed query (not a limit) ends as 0.2.2 ended when the API call threw: the error on stderr
-  // and exit 1, nothing on stdout.
-  if (res.isError && res.stopReason === 'error') {
+  // and nothing on stdout.
+  if (finish === 'error' || finish === 'rate_limited') {
     process.stderr.write(`${res.text}\n`);
     await engine.abort();
-    return 1;
+    return ASK_EXIT_CODES[finish];
   }
   if (!flags.json) {
     process.stdout.write(`${res.text}\n`);
     process.stderr.write(
-      `[claude-peer] turns=${res.turns} stop=${res.stopReason} cost=$${res.costUsd.toFixed(6)}\n`,
+      `[claude-peer] turns=${res.turns} stop=${res.stopReason} cost=$${res.costUsd.toFixed(6)} finish=${finish} denials=${res.denials}\n`,
     );
     // a background turn that ended before the answer was printed
     for (const bg of background) printBackground(bg);
   }
-  await engine.close();
-  if (flags.json) process.stdout.write(`${JSON.stringify({ ...res, background }, null, 2)}\n`);
-  return res.isError ? 1 : 0;
+  if (finish === 'interrupted') await engine.abort();
+  else await engine.close();
+  if (flags.json) process.stdout.write(`${JSON.stringify({ ...res, finish_reason: finish, background }, null, 2)}\n`);
+  return ASK_EXIT_CODES[finish];
 }
 
 function readStdin() {
@@ -738,7 +765,7 @@ async function runTui(flags) {
   // Empty API key is allowed: the TUI opens the Settings modal so the user can enter one.
   const sessionId = makeSessionId();
   const name = typeof flags.name === 'string' && flags.name.trim() ? flags.name.trim() : 'tui';
-  const engine = buildEngine(cfg, { name });
+  const engine = buildEngine(cfg, { name, askAllowed: true });
   const sessionHost = new SessionHost({ sessionId, name, engine, cwd: cfg.cwd });
   await sessionHost.start();
 

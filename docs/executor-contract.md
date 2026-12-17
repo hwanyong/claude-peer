@@ -1,0 +1,46 @@
+# claude-peer 실행 계약: `ask` 의 종료 이유와 종료 코드
+
+이 문서는 claude-peer 가 원본을 갖는 명령 계약을 적는다. 카드 세션의 상태 계약(실행기 상태 계약 1 v1: `cards --json` 의 필드, `state` · `exitReason`, between-turns 명령의 종료 코드)의 원본은 skill-kanban 저장소의 `docs/executor-contract.md` 이고 이 문서는 그것을 바꾸지 않는다. 2026-12-16 카드 k77 이 `docs/04-improvement-plan.md` 6절 H2 로 정했다.
+
+## 1. `finish_reason`
+
+`ask` 가 작업 하나를 끝낸 이유다. 값은 카드의 `exitReason` 과 같은 낱말을 쓰고, 카드에 없는 두 가지(`interrupted` · `denied`)를 더했다. 판정은 `src/engine-runner.mjs` 의 `finishReason` 한 곳에서 하고, 카드의 `finalState`(`src/card.mjs`)도 같은 함수를 쓴다.
+
+| `finish_reason` | 언제 | `stopReason` | 카드의 `state` · `exitReason` |
+|---|---|---|---|
+| `finished` | 모델이 턴을 끝냈고 거부된 도구 호출이 없다 | `end_turn` | `done` · `finished` |
+| `denied` | 모델이 턴을 끝냈고, 그 턴에서 경로 검사 hook 또는 사용자가 도구 호출을 1번 이상 거부했다(`denials` 가 1 이상) | `end_turn` | `done` · `finished` |
+| `budget` | `--max-budget-usd` 를 넘었다 | `budget_exceeded` | `blocked` · `budget` |
+| `turns` | `--max-turns` 에 이르렀다 | `max_turns` | `blocked` · `turns` |
+| `interrupted` | SIGINT 또는 SIGTERM 으로 멈췄다. 세션 소켓의 `session.interrupt` · `session.replace` 로 멈춘 턴도 이 값이다 | `interrupted` · `replaced` | `failed` · `error` |
+| `rate_limited` | Claude Code 가 재시도한 뒤에도 API 가 429 로 거절했다(SDK 의 `error` 가 `rate_limit`) | `error` | `failed` · `rate_limited` |
+| `error` | 그 밖의 실패: API 오류, query 가 결과 없이 끝남, API 키 없음 | `error` | `failed` · `error` |
+
+카드의 `exitReason` 에는 `interrupted` · `denied` 가 없다. uk 가 그 필드를 읽으므로 카드는 두 값을 위 표의 오른쪽 열로 바꿔 적는다. 카드의 상태 파일 · `cards --json` 의 필드와 종료 코드는 k77 전과 같다.
+
+## 2. `ask` 의 종료 코드
+
+| 종료 코드 | `finish_reason` | stdout | stderr |
+|---|---|---|---|
+| 0 | `finished` | 답 | 요약 줄 |
+| 1 | `error` | 없음 | 오류 메시지 |
+| 2 | 사용법 오류(작업을 시작하기 전): prompt 없음, 모르는 옵션, 옵션 값 오류 | 없음 | 오류 메시지 |
+| 3 | `budget` | `Stopped: task budget limit ($<상한>) exceeded.` | 요약 줄 |
+| 4 | `turns` | `Stopped: reached max_turns limit (<n>).` | 요약 줄 |
+| 5 | `rate_limited` | 없음 | 오류 메시지 |
+| 6 | `denied` | 답 | 요약 줄 |
+| 130 | `interrupted` | `Stopped: interrupted.` | 요약 줄 |
+
+- 요약 줄은 `[claude-peer] turns=<n> stop=<stopReason> cost=$<비용> finish=<finish_reason> denials=<n>` 이다.
+- `--json` 이면 stdout 은 결과 객체 하나이고 `finish_reason` 과 `denials`(그 턴에서 거부된 도구 호출 수)를 갖는다. 종료 코드는 `--json` 이 없을 때와 같다. 1 · 5 에서는 지금처럼 stdout 에 아무것도 내지 않는다.
+- SIGINT · SIGTERM 을 받으면 진행 중인 턴을 멈추고 종료 코드 130 으로 끝난다. 턴이 아직 시작되지 않았으면 query 를 닫는다. 두 번째 신호를 받으면 기다리지 않고 130 으로 끝난다.
+- 130 은 SIGINT 의 셸 관례(128 + 2)이고 `serve` 가 SIGINT 에서 쓰는 값과 같다. 3 ~ 6 은 이 표에서만 쓰는 값이다.
+- k77 전에는 `finished` · `denied` 가 0, 나머지가 1 이었고, SIGINT 는 처리하지 않아 프로세스가 신호로 끝났다.
+
+## 3. 거부 수(`denials`)
+
+`denials` 는 그 턴의 SDK result 의 `permission_denials` 개수다. 2026-12-16 SDK 0.3.349 로 잰 결과, 경로 검사 hook(PreToolUse)의 거부와 `canUseTool` 의 거부가 둘 다 이 목록에 들어갔고, 오래 사는 query 에서도 턴마다 따로 셌다(앞 턴의 거부가 다음 턴의 수에 더해지지 않았다). 거부 사유는 모델이 tool_result(`is_error: true`)로 받는다. 경로 검사 hook 의 사유는 Claude Code 가 앞에 `PreToolUse:<도구> hook error: ` 를 붙여 보낸다.
+
+## 4. 묻기 모드(E3)
+
+`tui` 의 세션만 켤 수 있다(`session.configure` 의 `ask: true`). `serve` · `card` · `ask` 는 묻기 모드를 쓰지 않으므로 위 표의 종료 이유가 사용자 응답을 기다리는 일로 늦어지지 않는다. 이벤트와 응답 메서드는 `README.md` 의 「Ask mode」 절에 있다.

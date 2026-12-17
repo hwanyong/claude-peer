@@ -314,6 +314,33 @@ function agentsMdHooks({ cwd, homeDir, contextUsage, onJudgement }) {
   };
 }
 
+// The ask mode's canUseTool (docs/04-improvement-plan.md E3). The query gets no allowedTools, so every
+// call Claude Code would ask about comes here: a bare allowedTools name approves the whole tool before
+// canUseTool is consulted, and SDK 0.3.349 writes one CLAUDE_SDK_CAN_USE_TOOL_SHADOWED warning per
+// query naming them (measured, card k77). The read-only tools of `tools` and the MCP tools are
+// approved here as allowedTools approved them in the other two modes; every other tool goes to
+// askPermission. The path guard's PreToolUse hook runs first, and its deny is final. Measured with SDK
+// 0.3.349: with no allowedTools, Read inside cwd and `echo` in Bash were not asked about at all.
+function askingCanUseTool({ tools, mcpTools, askPermission }) {
+  const approved = new Set([...tools.filter((name) => READ_ONLY_TOOLS.includes(name)), ...mcpTools]);
+  return async (toolName, input, options) => {
+    if (approved.has(toolName)) return { behavior: 'allow' };
+    return askPermission(
+      {
+        toolName,
+        input,
+        title: options.title ?? null,
+        description: options.description ?? null,
+        decisionReason: options.decisionReason ?? null,
+        blockedPath: options.blockedPath ?? null,
+        // the ask must not offer "allow the same request in this session"
+        oneTimeOnly: Boolean(options.suppressAlwaysAllowRule),
+      },
+      options.signal,
+    );
+  };
+}
+
 // 'default': a tool outside allowedTools asks for permission, and with no canUseTool to answer, the
 // SDK refuses it (a permission_denials entry). 'dontAsk' is not used: with CLAUDE_CODE_SUBPROCESS_ENV_SCRUB
 // set, Claude Code 2.1.341 runs it as 'default' anyway and writes "Permission mode forced to default"
@@ -542,6 +569,7 @@ function engineQueryOptions({
   pathToClaudeCodeExecutable,
   homeDir,
   context,
+  askPermission,
   record,
 }) {
   const memoryDir = context ? projectMemoryDir(cwd, homeDir) : null;
@@ -551,7 +579,8 @@ function engineQueryOptions({
     cwd,
     env,
     tools: [...tools],
-    allowedTools: [...tools, ...mcpTools],
+    allowedTools: askPermission ? [] : [...tools, ...mcpTools],
+    ...(askPermission ? { canUseTool: askingCanUseTool({ tools, mcpTools, askPermission }) } : {}),
     permissionMode: ENGINE_PERMISSION_MODE,
     settingSources,
     systemPrompt: { type: 'preset', preset: 'claude_code', ...(systemPromptAppend ? { append: systemPromptAppend } : {}) },
@@ -600,6 +629,12 @@ function engineQueryOptions({
 //   onResult         (outcome, { background }) for every result before the inputs get it; what it
 //                    returns is added to the outcome as `task`
 //   onStateChange    () after anything that can change busy or backgroundTasks
+//   askPermission    the ask mode (docs/04-improvement-plan.md E3): (request, signal) resolving to the
+//                    SDK's PermissionResult, { behavior: 'allow' } or { behavior: 'deny', message }, for
+//                    each tool call Claude Code asks about that is not a read-only tool of `tools` or an
+//                    MCP tool (askingCanUseTool). request is { toolName, input, title, description,
+//                    decisionReason, blockedPath, oneTimeOnly }; signal aborts when the turn is stopped.
+//                    Without it the tools of `tools` run without asking (allowedTools)
 // Returns an object:
 //   send(text, delivery)   'steer' | 'queue' | 'replace' (INPUT_PRIORITY); returns { uuid, done }, done
 //                          resolving to the outcome (runEngineQuery's fields and userMessageUuids, task)
@@ -634,6 +669,7 @@ export function openEngineQuery({
   pathToClaudeCodeExecutable,
   homeDir = os.homedir(),
   context = true,
+  askPermission,
 } = {}) {
   if (!cwd) throw new Error('openEngineQuery requires "cwd"');
   if (!env?.CLAUDE_CONFIG_DIR || !env.ANTHROPIC_API_KEY) throw new Error('openEngineQuery requires "env" from buildEngineEnv');
@@ -670,7 +706,7 @@ export function openEngineQuery({
   };
   const options = engineQueryOptions({
     cwd, env, tools, mcpServers, mcpTools, maxBudgetUsd, maxTurns, session, model, effort, systemPromptAppend,
-    title, includePartialMessages, abortController, pathToClaudeCodeExecutable, homeDir, context, record,
+    title, includePartialMessages, abortController, pathToClaudeCodeExecutable, homeDir, context, askPermission, record,
   });
 
   // The input stream: messages pushed by send, until endInput.

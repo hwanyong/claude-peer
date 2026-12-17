@@ -282,6 +282,44 @@ const STOP_REASONS = Object.freeze({
   replaced: 'replaced',
 });
 
+// Why a task ended, in the card's exitReason words (Executor state contract 1 v1, src/card.mjs) plus two
+// of its own (docs/04-improvement-plan.md H2): finished, budget, turns, error, rate_limited, interrupted
+// (interrupt() or a replacing prompt stopped the turn) and denied (the turn ended normally, and the path
+// guard or the user refused at least one tool call in it). `ask` prints it as finish_reason and exits
+// with its code (docs/executor-contract.md); the card folds the two of its own into its exitReason.
+export function finishReason(result) {
+  if (result.stopReason === 'budget_exceeded') return 'budget';
+  if (result.stopReason === 'max_turns') return 'turns';
+  if (result.stopReason === 'interrupted' || result.stopReason === 'replaced') return 'interrupted';
+  if (result.isError) return result.apiError === 'rate_limit' ? 'rate_limited' : 'error';
+  if (result.denials > 0) return 'denied';
+  return 'finished';
+}
+
+// The answers to a permission request of the ask mode (docs/04-improvement-plan.md 7.6): allow this
+// call, allow the same request for the rest of the thread (requestKey), deny, deny with an instruction
+// for the model.
+const PERMISSION_DECISIONS = Object.freeze(['allow_once', 'allow_session', 'deny', 'deny_with_instruction']);
+
+// What "the same request" is for allow_session: the same tool on the same target, compared exactly.
+// Measured with SDK 0.3.349 (card k77), the SDK's own ways allowed more or less than that: canUseTool's
+// suggestions were a session-wide setMode acceptEdits, so every later edit ran without asking; an
+// addRules Write(<path>) rule changed nothing; Edit(//<path>) and Bash(<command>) rules are patterns
+// (gitignore paths, Bash wildcards), so an Edit rule for x[1].txt asked again for x[1].txt and allowed
+// x1.txt, and a Bash rule for `touch a*` asked again for `touch a*` and allowed `touch abc`.
+function requestKey({ toolName, input }, cwd) {
+  if (typeof input?.file_path === 'string') return JSON.stringify([toolName, 'file', path.resolve(cwd, input.file_path)]);
+  if (typeof input?.command === 'string') return JSON.stringify([toolName, 'command', input.command]);
+  return JSON.stringify([toolName, 'input', input ?? null]);
+}
+
+// The deny message the model gets as the tool_result of a refused call (is_error: true).
+function denyMessage(toolName, decision, message) {
+  if (decision === 'deny_with_instruction') return `The user denied this ${toolName} call and said: ${message}`;
+  if (decision === 'cancelled') return `The ${toolName} call was not run: the turn was stopped before the user answered.`;
+  return `The user denied this ${toolName} call.`;
+}
+
 const ZERO_USAGE = Object.freeze({
   turns: 0,
   input_tokens: 0,
@@ -344,6 +382,8 @@ export class EngineTaskRunner {
   //                   null runs the SDK's own
   //   homeDir         the user's home: ~/.claude-peer and ~/.claude are read from it
   //   includePartialMessages   stream the answer's text to the attach screen as it arrives
+  //   askAllowed      the ask mode may be turned on (setting `ask`, updateSettings): only `tui` gives it.
+  //                   serve, card and ask have no one to answer a permission request (E3)
   constructor({
     name = null,
     apiKey = '',
@@ -365,6 +405,7 @@ export class EngineTaskRunner {
     claudeExecutable = null,
     homeDir = os.homedir(),
     includePartialMessages = true,
+    askAllowed = false,
     logger = console,
   } = {}) {
     if (!cwd) throw new Error('EngineTaskRunner requires a "cwd"');
@@ -374,6 +415,10 @@ export class EngineTaskRunner {
     this.effort = normalizeEffort(effort);
     this.cwd = cwd;
     this.readOnly = Boolean(readOnly);
+    this.askAllowed = Boolean(askAllowed);
+    // The ask mode: a task that may write runs its write tools only after the local user allows each
+    // call (permission.request, answerPermission). Off until updateSettings turns it on.
+    this.ask = false;
     this.context = Boolean(context);
     this.maxBudgetUsd = Math.max(0, Number(maxBudgetUsd) || 0);
     this.maxTurns = maxTurns;
@@ -399,6 +444,8 @@ export class EngineTaskRunner {
     this._threads = new Map();
     // resolves of tasks waiting for a free query (_acquireQuery)
     this._queryWaiters = [];
+    // requestId -> the permission request waiting for the local user's answer (_askPermission)
+    this._permissions = new Map();
   }
 
   // Ends every query now: the SDK stops their `claude` children. Resolves once they have ended, so a
@@ -437,6 +484,63 @@ export class EngineTaskRunner {
     return { interrupted: await live.interrupt() };
   }
 
+  // A tool call of thread's query in the ask mode (src/engine.mjs askingCanUseTool). A request the
+  // local user allowed for the session runs at once; any other is sent as permission.request and waits
+  // for answerPermission. signal aborts when the turn is stopped: the request is then answered as
+  // 'cancelled'. Resolves to the SDK's PermissionResult.
+  _askPermission(thread, request, signal) {
+    const key = requestKey(request, this.cwd);
+    if (thread.allowed.has(key)) return Promise.resolve({ behavior: 'allow' });
+    const requestId = crypto.randomUUID();
+    const decisions = request.oneTimeOnly ? PERMISSION_DECISIONS.filter((d) => d !== 'allow_session') : [...PERMISSION_DECISIONS];
+    const event = {
+      type: 'permission.request',
+      threadId: thread.id,
+      requestId,
+      toolName: request.toolName,
+      input: request.input,
+      title: request.title,
+      description: request.description,
+      decisionReason: request.decisionReason,
+      blockedPath: request.blockedPath,
+      decisions,
+    };
+    return new Promise((resolve) => {
+      const onAbort = () => this.answerPermission(requestId, { decision: 'cancelled' });
+      this._permissions.set(requestId, { thread, key, toolName: request.toolName, decisions, event, resolve, signal, onAbort });
+      signal?.addEventListener('abort', onAbort, { once: true });
+      this._emit(event);
+      if (signal?.aborted) onAbort();
+    });
+  }
+
+  // The local user's answer to a permission request (session.permission). decision is one of the
+  // request's decisions (PERMISSION_DECISIONS); deny_with_instruction needs a message, the instruction
+  // the model gets. Emits permission.resolved. Returns { requestId, decision }.
+  answerPermission(requestId, { decision, message } = {}) {
+    const pending = this._permissions.get(requestId);
+    if (!pending) throw Object.assign(new Error(`no permission request "${requestId}" is waiting`), { code: -32602 });
+    if (decision !== 'cancelled' && !pending.decisions.includes(decision)) {
+      throw Object.assign(new Error(`decision must be one of: ${pending.decisions.join(', ')}`), { code: -32602 });
+    }
+    const instruction = typeof message === 'string' ? message.trim() : '';
+    if (decision === 'deny_with_instruction' && !instruction) {
+      throw Object.assign(new Error('deny_with_instruction needs a "message"'), { code: -32602 });
+    }
+    this._permissions.delete(requestId);
+    pending.signal?.removeEventListener('abort', pending.onAbort);
+    if (decision === 'allow_session') pending.thread.allowed.add(pending.key);
+    const allowed = decision === 'allow_once' || decision === 'allow_session';
+    pending.resolve(allowed ? { behavior: 'allow' } : { behavior: 'deny', message: denyMessage(pending.toolName, decision, instruction) });
+    this._emit({ type: 'permission.resolved', threadId: pending.thread.id, requestId, decision });
+    return { requestId, decision };
+  }
+
+  // The permission.request events still waiting for an answer (session.snapshot).
+  pendingPermissions() {
+    return [...this._permissions.values()].map((p) => p.event);
+  }
+
   // listener gets every attach event (SessionHost.recordEvent) and config.updated (PeerBridgeWorker).
   // Returns the function that removes it.
   onEvent(listener) {
@@ -467,6 +571,7 @@ export class EngineTaskRunner {
       model: this.model,
       effort: this.effort,
       readOnly: this.readOnly,
+      ask: this.ask,
       maxBudgetUsd: this.maxBudgetUsd,
       maxTurns: this.maxTurns,
       maxTokens: this.maxTokens,
@@ -500,6 +605,11 @@ export class EngineTaskRunner {
     if (p.readOnly !== undefined) {
       this.readOnly = Boolean(p.readOnly);
       changed.push('readOnly');
+    }
+    // Without askAllowed the value is left as it was: no one would answer the requests.
+    if (p.ask !== undefined && this.askAllowed) {
+      this.ask = Boolean(p.ask);
+      changed.push('ask');
     }
     if (p.apiKey !== undefined) {
       this.apiKey = String(p.apiKey || '');
@@ -562,6 +672,10 @@ export class EngineTaskRunner {
   //   openCost    costBase when live was started: a query with a budget that has spent something is
   //               not given a new turn (Claude Code counts maxBudgetUsd over the whole query)
   //   lock        _liveQuery calls of the thread, one after another
+  //   allowed     requestKey of each request the local user allowed for the session (allow_session).
+  //               It outlives the thread's query: a query closed when idle and resumed is the same
+  //               session to the user. It ends with this process, or when the thread starts a new SDK
+  //               session because its session file was gone
   _thread(threadId) {
     let thread = this._threads.get(threadId);
     if (thread) return thread;
@@ -578,14 +692,21 @@ export class EngineTaskRunner {
       lastUsed: Date.now(),
       quietWaiters: [],
       onTranscriptPath: null,
+      allowed: new Set(),
     };
     this._threads.set(threadId, thread);
     return thread;
   }
 
+  // The permission mode of a task: 'read-only', 'ask' or 'write'.
+  _mode(readOnly) {
+    if (readOnly) return 'read-only';
+    return this.ask ? 'ask' : 'write';
+  }
+
   _queryKey(readOnly) {
     return JSON.stringify({
-      readOnly,
+      mode: this._mode(readOnly),
       model: this.model,
       effort: this.effort,
       maxTurns: this.maxTurns,
@@ -707,10 +828,12 @@ export class EngineTaskRunner {
     // query with a budget below the session's earlier total still ran (docs/03-agent-sdk-migration.md,
     // P2 section). So it is the task's budget as it is.
     const maxBudgetUsd = this.maxBudgetUsd > 0 ? this.maxBudgetUsd : undefined;
+    const ask = this._mode(readOnly) === 'ask';
     const opened = openEngineQuery({
       cwd: this.cwd,
       env: this._env(),
       tools: engineTools({ readOnly, context: this.context }),
+      ...(ask ? { askPermission: (request, signal) => this._askPermission(thread, request, signal) } : {}),
       ...(this.peerSend
         ? { mcpServers: { [PEERS_MCP_SERVER]: createPeersMcpServer(this.peerSend, thread.id) }, mcpTools: [PEER_SEND_TOOL] }
         : {}),
@@ -769,6 +892,9 @@ export class EngineTaskRunner {
     const result = {
       text: outcomeText(out, { maxBudgetUsd: this.maxBudgetUsd, maxTurns: this.maxTurns }),
       isError: out.isError,
+      // Tool calls the path guard or the user refused in this turn: Claude Code lists both in the
+      // result's permission_denials (measured with SDK 0.3.349, card k77)
+      denials: out.permissionDenials.length,
       authFailed: out.apiError === 'authentication_failed',
       apiError: out.apiError,
       turns: out.numTurns,
@@ -802,8 +928,8 @@ export class EngineTaskRunner {
   //   previousSessionCostUsd  that session's total_cost_usd before this task (the cost a resumed or
   //                           forked session carries, docs/03-agent-sdk-migration.md 2.5 item 8)
   //   onTranscriptPath        gets the SDK session file when the query starts
-  // Resolves when the turn the task went into ends, to { text, isError, authFailed, apiError, turns,
-  // stopReason, usage, costUsd (that turn), totalCostUsd (this process), sessionCostUsd (the session),
+  // Resolves when the turn the task went into ends, to { text, isError, denials (tool calls refused in
+  // the turn), authFailed, apiError, turns, stopReason, usage, costUsd (that turn), totalCostUsd (this process), sessionCostUsd (the session),
   // sessionId, transcriptPath, turnId (the uuid of the input that started the turn), background (false),
   // delivered ('started' | 'steered': the task went into a turn another task started) }. Tasks steered
   // into one turn get the same result.
@@ -826,6 +952,7 @@ export class EngineTaskRunner {
       const result = {
         text: `Error: ${MISSING_API_KEY}`,
         isError: true,
+        denials: 0,
         authFailed: false,
         apiError: null,
         turns: 0,
@@ -864,6 +991,7 @@ export class EngineTaskRunner {
         thread.sessionId = null;
         thread.known = null;
         thread.costBase = 0;
+        thread.allowed.clear();
         this.store?.forget(threadId);
         continue;
       }

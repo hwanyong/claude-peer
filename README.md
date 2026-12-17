@@ -204,6 +204,21 @@ With no turn running, steer, queue and replace all start a turn. A steer goes in
 - attach, `tui`: shown as its own turn (`turn.start` and `turn.end` with `origin: "background"`).
 - `card`: its cost is in `costUsd`; the state is written after it ends. The state file and `cards --json` fields and the exit codes are unchanged.
 
+### Ask mode (`tui` session socket)
+
+A third permission mode beside read-only and write: the write tools (`Write`, `Edit`, `Bash`) run only after the local user allows each call. Only `tui` can turn it on (`session.configure` with `{ "patch": { "ask": true } }`; it is not saved to a config file). `serve`, `card` and `ask` never use it, so nothing of theirs waits for an answer; a `session.configure` `ask` sent to `serve` is ignored. The read-only tools and `peer_send` run without asking, as in the other modes, and the path guard still refuses what it refused before; its refusal comes first and is not asked about.
+
+| Event / method | Fields | What it is |
+|---|---|---|
+| `permission.request` (event) | `threadId`, `requestId`, `toolName`, `input`, `title`, `description`, `decisionReason`, `blockedPath`, `decisions` | A tool call waits for an answer. `decisions` lists the answers it takes |
+| `session.permission` (method) | `{ requestId, decision, message }` | The answer: `allow_once`, `allow_session`, `deny`, or `deny_with_instruction` (with `message`, the instruction the model gets) |
+| `permission.resolved` (event) | `threadId`, `requestId`, `decision` | The request was answered; `decision` is `cancelled` when the turn stopped first |
+
+- `allow_session` allows the same tool on the same target (the same file path, or the same Bash command, compared exactly) for the rest of the thread, also after its query was closed and resumed. When Claude Code marks a request as one not to allow for the session (`suppressAlwaysAllowRule`), its `decisions` has no `allow_session`.
+- A refusal goes to the model as the tool's result (`The user denied this Write call.`; with an instruction, `... and said: <message>`). The task result's `denials` counts the tool calls refused in the turn, by the user or by the path guard.
+- `session.snapshot` lists the requests still waiting in `pendingPermissions`.
+- `ask` ends with an exit code for each reason; see [docs/executor-contract.md](docs/executor-contract.md).
+
 ### Network limits
 
 The engine gives these values to its `claude` child, whose requests to the API they limit. Claude Code's own defaults (300000 ms idle wait, 10 retries) held one task for about 6 minutes per unanswered request (`docs/03-agent-sdk-migration.md` 2.4 and P2).
@@ -408,6 +423,7 @@ peer-bridge (`pbridged`) is a local broker that lets multiple AI coding agents (
 - Plan: [docs/01-plan.md](docs/01-plan.md)
 - Dogfooding evaluation report: [docs/02-dogfood-report.md](docs/02-dogfood-report.md)
 - Move to the Claude Agent SDK: [docs/03-agent-sdk-migration.md](docs/03-agent-sdk-migration.md)
+- `ask` finish reasons and exit codes: [docs/executor-contract.md](docs/executor-contract.md)
 - Tests: `npm test`
 
 ### Library exports (`src/index.mjs`)
@@ -425,6 +441,7 @@ peer-bridge (`pbridged`) is a local broker that lets multiple AI coding agents (
 | `DEFAULT_MAX_THREADS` | `src/config.mjs` | Default of `--max-threads` (256) |
 | `DEFAULT_MAX_QUERIES`, `DEFAULT_QUERY_IDLE_SEC` | `src/config.mjs` | Defaults of `--max-queries` (4) and `--query-idle` (300) |
 | `TASK_DELIVERIES` | `src/engine-runner.mjs` | `['steer', 'queue', 'replace']`, the `delivery` values of `EngineTaskRunner.runTask` |
+| `finishReason` | `src/engine-runner.mjs` | The finish reason of a task result (`ask`'s `finish_reason`, the card's `exitReason`; [docs/executor-contract.md](docs/executor-contract.md)) |
 
 ## License
 
@@ -587,6 +604,21 @@ claude-peer doctor --json   # read_only, allow_write, accept_from
 - `ask`: 명령이 끝나면 작업의 답 뒤에 출력한다. `ask` 는 그때까지 기다린다. `--json` 은 객체 하나에 `background` 배열을 넣어 출력한다.
 - attach · `tui`: 따로 된 턴으로 보인다(`origin: "background"` 인 `turn.start` · `turn.end`).
 - `card`: 그 비용이 `costUsd` 에 들어가고, 상태는 그 턴이 끝난 뒤 적는다. 상태 파일 · `cards --json` 의 필드와 종료 코드는 그대로다.
+
+### 묻기 모드(`tui` 세션 소켓)
+
+읽기 전용 · 쓰기 옆의 세 번째 권한 모드다. 쓰기 도구(`Write` · `Edit` · `Bash`)는 로컬 사용자가 호출마다 허용한 뒤에만 실행된다. `tui` 만 켤 수 있다(`session.configure` 의 `{ "patch": { "ask": true } }`. 설정 파일에는 저장하지 않는다). `serve` · `card` · `ask` 는 이 모드를 쓰지 않으므로 응답을 기다리지 않는다. `serve` 에 보낸 `session.configure` 의 `ask` 는 적용하지 않는다. 읽기 전용 도구와 `peer_send` 는 다른 모드에서처럼 묻지 않고 실행하고, 경로 검사는 이전과 같은 것을 거부한다. 경로 검사의 거부가 먼저 적용되고 그 호출은 묻지 않는다.
+
+| 이벤트 · 메서드 | 필드 | 내용 |
+|---|---|---|
+| `permission.request`(이벤트) | `threadId` · `requestId` · `toolName` · `input` · `title` · `description` · `decisionReason` · `blockedPath` · `decisions` | 도구 호출 하나가 응답을 기다린다. `decisions` 는 받을 수 있는 응답 목록이다 |
+| `session.permission`(메서드) | `{ requestId, decision, message }` | 응답: `allow_once` · `allow_session` · `deny` · `deny_with_instruction`(`message` 는 모델이 받는 지시) |
+| `permission.resolved`(이벤트) | `threadId` · `requestId` · `decision` | 응답이 적용되었다. 응답 전에 턴이 멈추면 `decision` 이 `cancelled` 다 |
+
+- `allow_session` 은 같은 도구 · 같은 대상(같은 파일 경로 또는 같은 Bash 명령, 정확히 일치)을 그 스레드가 끝날 때까지 허용한다. 스레드의 query 를 닫고 resume 한 뒤에도 유지한다. Claude Code 가 세션 허용을 막은 요청(`suppressAlwaysAllowRule`)이면 `decisions` 에 `allow_session` 이 없다.
+- 거부는 모델이 그 도구의 결과로 받는다(`The user denied this Write call.`, 지시가 있으면 `... and said: <message>`). 작업 결과의 `denials` 는 그 턴에서 사용자 또는 경로 검사가 거부한 도구 호출 수다.
+- `session.snapshot` 의 `pendingPermissions` 에 응답을 기다리는 요청이 있다.
+- `ask` 의 이유별 종료 코드는 [docs/executor-contract.md](docs/executor-contract.md) 에 있다.
 
 ### 네트워크 제한
 
@@ -768,6 +800,7 @@ claude-peer stop <sessionId|shortId>
 - 기획서: [docs/01-plan.md](docs/01-plan.md)
 - 실전 도그푸딩 평가 보고서: [docs/02-dogfood-report.md](docs/02-dogfood-report.md)
 - Claude Agent SDK 로 옮긴 기록: [docs/03-agent-sdk-migration.md](docs/03-agent-sdk-migration.md)
+- `ask` 의 종료 이유와 종료 코드: [docs/executor-contract.md](docs/executor-contract.md)
 - 테스트 실행: `npm test`
 
 ### 라이브러리 export(`src/index.mjs`)
@@ -785,6 +818,7 @@ claude-peer stop <sessionId|shortId>
 | `DEFAULT_MAX_THREADS` | `src/config.mjs` | `--max-threads` 기본값(256) |
 | `DEFAULT_MAX_QUERIES` · `DEFAULT_QUERY_IDLE_SEC` | `src/config.mjs` | `--max-queries` 기본값(4) · `--query-idle` 기본값(300) |
 | `TASK_DELIVERIES` | `src/engine-runner.mjs` | `['steer', 'queue', 'replace']`. `EngineTaskRunner.runTask` 의 `delivery` 값 |
+| `finishReason` | `src/engine-runner.mjs` | 작업 결과의 종료 이유(`ask` 의 `finish_reason`, 카드의 `exitReason`. [docs/executor-contract.md](docs/executor-contract.md)) |
 
 ### 라이선스
 

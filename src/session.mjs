@@ -201,6 +201,8 @@ export class SessionHost {
           settings: this.engine.getSettings(),
           usage: this.engine.getUsageSnapshot(),
           recentEvents: this.recentEvents,
+          // permission.request events of the ask mode still waiting for session.permission
+          pendingPermissions: this.engine.pendingPermissions(),
         };
       // session.prompt is session.queue: with no turn running in the thread it starts one (the old tui
       // sends it only then). steer, queue and replace say how the prompt goes into a running turn
@@ -221,17 +223,28 @@ export class SessionHost {
         const { threadId = 'tui' } = params;
         return await this.engine.interrupt(threadId);
       }
+      // The local user's answer to a permission.request of the ask mode (EngineTaskRunner
+      // answerPermission): { requestId, decision, message }.
+      case 'session.permission': {
+        const { requestId, decision, message } = params;
+        if (typeof requestId !== 'string' || typeof decision !== 'string') {
+          throw Object.assign(new Error('requestId and decision are required'), { code: -32602 });
+        }
+        return this.engine.answerPermission(requestId, { decision, message });
+      }
       case 'session.configure': {
         const rawPatch = params.patch && typeof params.patch === 'object' ? params.patch : {};
         const persist = typeof params.persist === 'string' ? params.persist : 'none';
-        const ALLOWED_KEYS = ['model', 'effort', 'apiKey', 'baseUrl', 'readOnly', 'maxBudgetUsd', 'maxTurns', 'maxTokens'];
+        const ALLOWED_KEYS = ['model', 'effort', 'apiKey', 'baseUrl', 'readOnly', 'ask', 'maxBudgetUsd', 'maxTurns', 'maxTokens'];
         const safePatch = {};
         for (const k of ALLOWED_KEYS) {
           if (rawPatch[k] !== undefined) safePatch[k] = rawPatch[k];
         }
         this.engine.updateSettings(safePatch);
-        if (persist === 'dotenv') saveEnvConfig(safePatch);
-        else if (persist === 'user') saveUserConfig(safePatch);
+        // ask belongs to this session only: no config file reads it.
+        const { ask, ...persisted } = safePatch;
+        if (persist === 'dotenv') saveEnvConfig(persisted);
+        else if (persist === 'user') saveUserConfig(persisted);
         return { settings: this.engine.getSettings(), persisted: persist };
       }
       case 'session.models': {
