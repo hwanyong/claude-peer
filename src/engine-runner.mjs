@@ -398,6 +398,9 @@ export function createEngineRunner(cfg, overrides = {}) {
 // goes into it, queue runs after it, replace ends it and runs instead.
 export const TASK_DELIVERIES = Object.freeze(['steer', 'queue', 'replace']);
 
+// The error code of a task given with intoRunningTurn when its thread runs no turn it can go into.
+export const NO_RUNNING_TURN = 'NO_RUNNING_TURN';
+
 // The engine of one claude-peer process: `serve`, `tui`, `ask` and a card (docs/03-agent-sdk-migration.md
 // P2, P2b, and its section on card k76). It holds the settings attach and tui change (model, effort,
 // key, limits, read-only), keeps one SDK query per thread (openEngineQuery) and gives the attach screen
@@ -834,9 +837,12 @@ export class EngineTaskRunner {
     return next;
   }
 
-  async _ensureLive(thread, { readOnly, session, previousSessionCostUsd, delivery }) {
+  async _ensureLive(thread, { readOnly, session, previousSessionCostUsd, delivery, intoRunningTurn }) {
     const key = this._queryKey(readOnly);
     const live = thread.live;
+    if (intoRunningTurn && !(live && !live.inputEnded && live.busy && thread.key === key)) {
+      throw Object.assign(new Error(`thread ${thread.id} runs no turn to steer into`), { code: NO_RUNNING_TURN });
+    }
     if (live && !live.inputEnded) {
       // A steer goes into the running turn only when the query was opened with this task's settings: a
       // read-only task never runs in a query opened with the write tools.
@@ -982,12 +988,15 @@ export class EngineTaskRunner {
   //   previousSessionCostUsd  that session's total_cost_usd before this task (the cost a resumed or
   //                           forked session carries, docs/03-agent-sdk-migration.md 2.5 item 8)
   //   onTranscriptPath        gets the SDK session file when the query starts
+  //   intoRunningTurn         with delivery 'steer': the task goes only into a turn that runs now, and
+  //                           rejects with code NO_RUNNING_TURN when none runs (a card, whose own loop
+  //                           starts every turn, src/card.mjs)
   // Resolves when the turn the task went into ends, to { text, isError, denials (tool calls refused in
   // the turn), authFailed, apiError, turns, stopReason, usage, costUsd (that turn), totalCostUsd (this process), sessionCostUsd (the session),
   // sessionId, transcriptPath, turnId (the uuid of the input that started the turn), background (false),
   // delivered ('started' | 'steered': the task went into a turn another task started) }. Tasks steered
   // into one turn get the same result.
-  runTask(prompt, { threadId, readOnly = false, session = null, previousSessionCostUsd = 0, onTranscriptPath, delivery = 'queue' } = {}) {
+  runTask(prompt, { threadId, readOnly = false, session = null, previousSessionCostUsd = 0, onTranscriptPath, delivery = 'queue', intoRunningTurn = false } = {}) {
     if (!threadId) throw new Error('runTask requires a "threadId"');
     if (!TASK_DELIVERIES.includes(delivery)) throw new Error(`runTask: unknown delivery "${delivery}"`);
     return this._runTask(prompt, {
@@ -997,10 +1006,11 @@ export class EngineTaskRunner {
       previousSessionCostUsd,
       onTranscriptPath,
       delivery,
+      intoRunningTurn: delivery === 'steer' && intoRunningTurn === true,
     });
   }
 
-  async _runTask(prompt, { threadId, readOnly, session, previousSessionCostUsd, onTranscriptPath, delivery }) {
+  async _runTask(prompt, { threadId, readOnly, session, previousSessionCostUsd, onTranscriptPath, delivery, intoRunningTurn }) {
     if (!this.apiKey) {
       this._emit(makeEvent(EVENTS.TURN_START, { threadId, prompt }));
       const result = {
@@ -1027,7 +1037,7 @@ export class EngineTaskRunner {
     const thread = this._thread(threadId);
     if (onTranscriptPath) thread.onTranscriptPath = onTranscriptPath;
     for (let attempt = 0; ; attempt += 1) {
-      const live = await this._liveQuery(thread, { readOnly, session, previousSessionCostUsd, delivery });
+      const live = await this._liveQuery(thread, { readOnly, session, previousSessionCostUsd, delivery, intoRunningTurn });
       thread.lastUsed = Date.now();
       // The old attach screen shows a turn.start as a new turn: a steer into a running one is turn.input.
       const into = delivery === 'steer' && live.busy;

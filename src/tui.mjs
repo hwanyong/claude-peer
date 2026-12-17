@@ -151,6 +151,9 @@ export function parseSlashCommand(line) {
   const cmd = rawCmd.toLowerCase(), arg = rest.join(' ').trim();
   if (cmd === 'settings' || cmd === 'config') return { cmd: 'settings' };
   if (['models', 'clear', 'help', 'quit', 'exit', 'q'].includes(cmd)) return { cmd: ['exit', 'q'].includes(cmd) ? 'quit' : cmd };
+  if (cmd === 'interrupt') return { cmd: 'interrupt' };
+  // How a prompt goes into a running turn (session.steer / session.queue); Enter alone is session.prompt.
+  if (cmd === 'steer' || cmd === 'queue') return arg ? { cmd: 'send', method: `session.${cmd}`, prompt: arg } : { cmd: 'error', message: `/${cmd} <prompt>` };
   const key = ARG_CMDS[cmd];
   if (!key) return { cmd: 'unknown', name: cmd };
   if (!arg) return { cmd: 'error', message: `/${cmd} requires an argument` };
@@ -166,7 +169,7 @@ export function parseSlashCommand(line) {
   return { cmd: 'configure', patch: { [key]: arg } };
 }
 
-const HELP = '/settings /models /model <id> /effort <lvl> /key <k> /baseurl <url> /readonly <on|off> /budget <n> /turns <n> /tokens <n> /save <dotenv|user> /clear /quit';
+const HELP = '/steer <prompt> /queue <prompt> /interrupt /settings /models /model <id> /effort <lvl> /key <k> /baseurl <url> /readonly <on|off> /budget <n> /turns <n> /tokens <n> /save <dotenv|user> /clear /quit';
 
 function buildPatch(state) {
   const d = state.draftSettings, s = state.settings, patch = {};
@@ -187,10 +190,11 @@ export async function runInteractiveTui({ clientConn, stdin = process.stdin, std
   const status = (s) => { st.statusLine = s; draw(); };
   const call = async (method, params, label) => {
     const earlier = new Set(st.entries);
-    try { return await clientConn.request(method, params, method === 'session.prompt' ? 0 : 60_000); }
+    const prompting = ['session.prompt', 'session.steer', 'session.queue'].includes(method);
+    try { return await clientConn.request(method, params, prompting ? 0 : 60_000); }
     catch (err) {
       // a failed turn is already on screen through its turn.end event, which arrives before this reply
-      const shown = method === 'session.prompt' && st.entries.some((e) => !earlier.has(e) && e.kind === 'error' && e.text === `[error] ${err.message}`);
+      const shown = prompting && st.entries.some((e) => !earlier.has(e) && e.kind === 'error' && e.text === `[error] ${err.message}`);
       if (!shown) info(`[error] ${label || method}: ${err.message}`, 'error');
       return null;
     }
@@ -240,6 +244,8 @@ export async function runInteractiveTui({ clientConn, stdin = process.stdin, std
     if (!p) { st.scrollOffset = 0; status(' running…'); await call('session.prompt', { prompt: line }); return status(''); }
     switch (p.cmd) {
       case 'quit': return exit();
+      case 'send': st.scrollOffset = 0; await call(p.method, { prompt: p.prompt }); return;
+      case 'interrupt': { const r = await call('session.interrupt', {}); if (r) status(r.interrupted ? ' interrupted' : ' no turn running'); return; }
       case 'settings': st.settingsOpen = true; st.draftSettings = draftFrom(st.settings); return draw();
       case 'models': return loadModels(true);
       case 'clear': st.entries = []; st.scrollOffset = 0; return draw();

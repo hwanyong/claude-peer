@@ -1,6 +1,6 @@
 # claude-peer 실행 계약: `ask` 의 종료 이유 · 종료 코드 · `usage` 와 세션 소켓 이벤트
 
-이 문서는 claude-peer 가 원본을 갖는 명령 계약을 적는다. 카드 세션의 상태 계약(실행기 상태 계약 1 v1: `cards --json` 의 기존 필드, `state` · `exitReason`, between-turns 명령의 종료 코드)의 원본은 skill-kanban 저장소의 `docs/executor-contract.md` 이고 이 문서는 기존 필드 · 값 · 종료 코드를 바꾸지 않는다. 2026-12-16 카드 k77 이 `docs/04-improvement-plan.md` 6절 H2 로 종료 이유 · 종료 코드를 정했고, 카드 k80 이 6절 H4 로 `usage` 보고를, 카드 k78 이 6절 H1 로 세션 소켓 이벤트와 `ask --output-format stream-json` 을 더했다.
+이 문서는 claude-peer 가 원본을 갖는 명령 계약을 적는다. 카드 세션의 상태 계약(실행기 상태 계약 1 v1: `cards --json` 의 기존 필드, `state` · `exitReason`, between-turns 명령의 종료 코드)의 원본은 skill-kanban 저장소의 `docs/executor-contract.md` 이고 이 문서는 기존 필드 · 값 · 종료 코드를 바꾸지 않는다. 2026-12-16 카드 k77 이 `docs/04-improvement-plan.md` 6절 H2 로 종료 이유 · 종료 코드를 정했고, 카드 k80 이 6절 H4 로 `usage` 보고를, 카드 k78 이 6절 H1 로 세션 소켓 이벤트와 `ask --output-format stream-json` 을, 카드 k79 가 6절 H3 으로 카드의 세션 소켓(8절)을 더했다.
 
 ## 1. `finish_reason`
 
@@ -77,7 +77,7 @@ Anthropic Messages API 의 프롬프트 캐싱 문서(Prompt caching · `usage` 
 
 ## 6. 세션 소켓 이벤트
 
-세션 소켓(`serve` · `tui` 의 `SessionHost`, `src/session.mjs`)은 이벤트 하나를 JSON-RPC 알림 `session.event` 하나로 보낸다(`params` 가 이벤트). 이벤트의 이름과 필드는 `src/events.mjs` 한 곳에 정의되어 있다. 내는 쪽은 `makeEvent` 로 만들고 읽는 쪽은 `EVENTS` 의 이름과 비교한다. `makeEvent` 는 아래 표의 필드만 남긴다. 2026-12-16 카드 k78 이 `docs/04-improvement-plan.md` 6절 H1 로 정했다.
+세션 소켓(`serve` · `tui` · `card` 의 `SessionHost`, `src/session.mjs`)은 이벤트 하나를 JSON-RPC 알림 `session.event` 하나로 보낸다(`params` 가 이벤트). 이벤트의 이름과 필드는 `src/events.mjs` 한 곳에 정의되어 있다. 내는 쪽은 `makeEvent` 로 만들고 읽는 쪽은 `EVENTS` 의 이름과 비교한다. `makeEvent` 는 아래 표의 필드만 남긴다. 2026-12-16 카드 k78 이 `docs/04-improvement-plan.md` 6절 H1 로 정했다.
 
 - 모든 이벤트에 `protocol`(세션 소켓 프로토콜 판, 지금 `2`)과 `type` 이 있다. `session.snapshot` 의 결과에도 `protocol` 이 있다. 판 1 은 k76 전의 프로토콜이고(`protocol` 필드가 없다), 판 2 는 k76 · k77 이 더한 RPC(`session.steer` · `session.queue` · `session.replace` · `session.interrupt` · `session.permission`)와 이벤트(`turn.input` · `query.*` · `permission.*`), k78 의 `protocol` · `turn.end` 의 `finish_reason` 을 갖는다.
 - `ts` 는 낸 시각이다. `src/engine-runner.mjs` 가 낸 것과 `result`(`resultEvent` 가 `Date.now()` 로 채운다)는 ms 수, `src/bridge.mjs` 가 낸 것은 ISO 8601 문자열이다.
@@ -127,3 +127,39 @@ Anthropic Messages API 의 프롬프트 캐싱 문서(Prompt caching · `usage` 
 | `cost_usd` | 그 턴의 비용(USD) |
 | `session_id` | SDK 세션 id |
 | `threadId` · `origin` | `default`, 백그라운드 턴이면 `origin: "background"` |
+
+## 8. 카드의 세션 소켓
+
+2026-12-17 카드 k79 가 `docs/04-improvement-plan.md` 6절 H3 으로 정했다. 카드 worker(`claude-peer card-worker`, `src/card.mjs` `runCardWorker`)는 `serve` · `tui` 와 같은 `SessionHost` 를 띄운다. 이벤트는 6절과 같고 `threadId` 는 `card` 다.
+
+### 경로와 수명
+
+- 소켓은 세션 폴더(`CLAUDE_PEER_SESSION_DIR`, 없으면 `/tmp/claude-peer-<uid>`)의 `<카드 sessionId>.sock` 이다. 세션 메타데이터 `<카드 sessionId>.json` 의 `name` 은 카드의 `--name` 이므로 `claude-peer attach <카드 이름 또는 카드 sessionId>` 로 붙는다. `claude-peer sessions` 에도 보인다.
+- 카드 상태 파일에 `sockPath` 필드를 더했다. worker 가 소켓을 연 뒤 그 경로를 적고, 카드가 끝날 때(`done` · `failed` · `blocked` · `stopped`) 소켓 · 메타데이터 · 이벤트 로그를 지운 뒤 `null` 로 적는다. 소켓을 지우는 일은 마지막 상태를 쓰기 전에 하므로, 상태가 마지막 값이면 소켓 파일은 없다. SIGKILL 로 끝난 worker 의 파일은 다음에 `SessionHost` 를 여는 프로세스가 지운다(pid 가 없는 메타데이터).
+- `cards --json` 은 바꾸지 않았다. 필드 22개의 차례 · 값이 k79 전과 같고 `sockPath` 는 내지 않는다. 세션 목록(P4)은 세션 폴더의 메타데이터를 읽는다.
+- 소켓을 열지 못하면(세션 폴더에 쓸 수 없음 등) 카드는 소켓 없이 지금처럼 돌고, worker 로그에 `[claude-peer card] <shortId> session socket not opened: <사유>` 를 적는다. 상태 파일의 `sockPath` 는 적지 않는다.
+
+### 입력
+
+카드의 턴은 카드의 반복(`runCardWorker`)만 시작한다. 그래서 소켓의 입력은 스스로 턴을 시작하지 않는다.
+
+| RPC | 카드 작업의 턴이 진행 중일 때 | 진행 중인 턴이 없을 때(between-turns 명령 · idle) |
+|---|---|---|
+| `session.steer` | 그 턴에 들어간다(`turn.input`). 답은 그 턴의 결과다(`delivered: "steered"`, 같은 `turnId`) | 대기열에 넣는다 |
+| `session.queue` · `session.prompt` | 대기열에 넣는다 | 대기열에 넣는다. idle 이면 기다림을 바로 끝낸다 |
+| `session.replace` | 거절(-32602). `session.interrupt` 뒤 `session.queue` 를 쓴다 | 거절 |
+| `session.interrupt` | 진행 중인 턴을 멈춘다. 1절 `interrupted` 줄대로 카드는 `failed` · `error`, `detail` 은 `Stopped: interrupted.` | `{ interrupted: false }` |
+| `session.configure` | 거절(-32601). 카드의 설정 · 한도는 `card` 의 인자로 정한다 | 거절 |
+
+- 대기열의 입력은 지금 작업이 `done` 으로 끝나면 다음 작업으로 하나씩 돈다. between-turns 명령을 다시 돌리기 전에 돈다. `--between-turns` 가 없는 카드도 대기열이 빌 때까지 돈 뒤 끝난다. 그 RPC 의 답은 그 작업의 결과다.
+- 작업이 `done` 이 아니게 끝나거나 카드가 끝나면, 대기열에 남은 입력과 그 뒤의 입력은 `card session <shortId> ended: <state>` 오류로 끝난다.
+- 묻기 모드는 켜지지 않는다(4절). 카드의 엔진은 `askAllowed` 가 없다.
+
+### 턴 수 셈
+
+카드의 `maxTurns` · `maxBudgetUsd` 는 그 카드의 모든 작업을 합친 한도이고, 작업마다 남은 값을 그 작업의 query 한도로 준다(k76). 소켓의 입력은 아래처럼 센다.
+
+- steer 는 따로 세지 않는다. 진행 중인 턴에 들어가므로 그 입력이 부른 모델 호출은 그 작업의 결과 `turns`(SDK `num_turns`)에 들어가고, 그 작업의 남은 `maxTurns` 안에서 돈다.
+- 대기열의 입력은 다른 작업과 같다. 시작 전에 남은 한도를 보고, 다 썼으면 `blocked` 로 끝난다. 그 결과 `turns` 를 카드의 셈에 더한다.
+- steer 를 보낸 순간 턴이 진행 중이었지만 Claude Code 가 그 턴이 끝난 뒤에 받았으면, 그 입력은 같은 query 에서 따로 턴을 돈다(답의 `delivered: "started"`). 이 턴의 `turns` 도 카드의 셈에 더한다. 비용은 모든 턴처럼 `costUsd` 에 들어간다.
+- uk 계약(상태 파일 · `cards --json` 의 기존 필드와 값, `exitReason`, between-turns 명령의 종료 코드)은 바뀌지 않는다. 소켓으로 멈춘 턴은 SIGTERM 이 아니므로 `stopped` 가 아니라 1절 표의 `failed` · `error` 다.

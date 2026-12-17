@@ -144,7 +144,7 @@ function printHelp() {
 Usage:
   claude-peer serve --name <role> [options]      Run as a peer-bridge worker (+ attachable session)
   claude-peer tui [--name <role>] [--no-bridge]  Interactive TUI (registers on peer-bridge unless --no-bridge)
-  claude-peer attach [<name|session_id>]         Attach a TUI to a running serve/tui session
+  claude-peer attach [<name|session_id>]         Attach a TUI to a running serve/tui/card session
   claude-peer sessions [--json]                  List active local sessions
   claude-peer models [--probe] [--json]          List available models (+ pricing, optional live probe)
   claude-peer ask "<prompt>" [options]           One-shot prompt

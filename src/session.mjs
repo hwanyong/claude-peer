@@ -21,8 +21,14 @@ function rpcError(code, message) {
   return { code, message };
 }
 
-// The attachable session of `serve` and `tui`: a unix socket that attach and tui talk to, and the log
-// of the engine's events. engine is the process's EngineTaskRunner (src/engine-runner.mjs).
+// The attachable session of `serve`, `tui` and a card: a unix socket that attach and tui talk to, and
+// the log of the engine's events. engine is the process's EngineTaskRunner (src/engine-runner.mjs).
+//   threadId      the thread of an input that names none (the old tui and attach name none)
+//   inputs        { runTask(prompt, { threadId, delivery }), interrupt(threadId) }: where the inputs of
+//                 session.prompt / steer / queue / replace and session.interrupt go. The engine's own
+//                 unless given; a card gives its own, since its loop starts every turn (src/card.mjs)
+//   configurable  session.configure is taken. A card's settings and limits come from its flags, so it
+//                 gives false
 export class SessionHost {
   constructor({
     sessionId = makeSessionId(),
@@ -31,11 +37,20 @@ export class SessionHost {
     cwd = process.cwd(),
     sessionDir = resolveSessionDir(),
     maxRecentEvents = 200,
+    threadId = 'tui',
+    inputs = null,
+    configurable = true,
   } = {}) {
     if (!engine) throw new Error('SessionHost requires an "engine"');
     this.sessionId = sessionId;
     this.name = name;
     this.engine = engine;
+    this.threadId = threadId;
+    this.inputs = inputs ?? {
+      runTask: (prompt, options) => engine.runTask(prompt, options),
+      interrupt: (thread) => engine.interrupt(thread),
+    };
+    this.configurable = Boolean(configurable);
     this.cwd = cwd;
     this.sessionDir = sessionDir;
     this.maxRecentEvents = Math.max(1, Number(maxRecentEvents) || 200);
@@ -213,17 +228,17 @@ export class SessionHost {
       case 'session.steer':
       case 'session.queue':
       case 'session.replace': {
-        const { prompt, threadId = 'tui' } = params;
+        const { prompt, threadId = this.threadId } = params;
         if (typeof prompt !== 'string' || !prompt.trim()) {
           throw Object.assign(new Error('prompt is required'), { code: -32602 });
         }
         const delivery = method === 'session.prompt' ? 'queue' : method.slice('session.'.length);
         // The local user's prompt (tui, attach) runs with the local read-only setting.
-        return await this.engine.runTask(prompt, { threadId, delivery });
+        return await this.inputs.runTask(prompt, { threadId, delivery });
       }
       case 'session.interrupt': {
-        const { threadId = 'tui' } = params;
-        return await this.engine.interrupt(threadId);
+        const { threadId = this.threadId } = params;
+        return await this.inputs.interrupt(threadId);
       }
       // The local user's answer to a permission.request of the ask mode (EngineTaskRunner
       // answerPermission): { requestId, decision, message }.
@@ -235,6 +250,9 @@ export class SessionHost {
         return this.engine.answerPermission(requestId, { decision, message });
       }
       case 'session.configure': {
+        if (!this.configurable) {
+          throw Object.assign(new Error('session.configure is not taken by this session: its settings come from its command line'), { code: -32601 });
+        }
         const rawPatch = params.patch && typeof params.patch === 'object' ? params.patch : {};
         const persist = typeof params.persist === 'string' ? params.persist : 'none';
         const ALLOWED_KEYS = ['model', 'effort', 'apiKey', 'baseUrl', 'readOnly', 'ask', 'maxBudgetUsd', 'maxTurns', 'maxTokens'];
