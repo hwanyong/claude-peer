@@ -4,7 +4,6 @@
 // peeks the chosen session's recent output with an inline reply input (steer/prompt/permission), and
 // attaches to a live session in the same process via runChatTui.
 import {
-  Input,
   ProcessTerminal,
   TuiAltScreen,
   isKeyRelease,
@@ -14,21 +13,28 @@ import {
   wrapTextWithAnsi,
 } from '@earendil-works/pi-tui';
 import { resolveCardsDir } from './card.mjs';
-import { runChatTui } from './chat-tui.mjs';
-import { composedText, displayText } from './display-text.mjs';
+import {
+  ChatInput,
+  DECISION_LABELS,
+  FIRST_CHOICE,
+  PROMPT_GUARD_MS,
+  QUIT_SIGNALS,
+  runChatTui,
+} from './chat-tui.mjs';
+import { displayText } from './display-text.mjs';
 import {
   GROUP_LABELS,
   SESSION_GROUPS,
+  UNRESPONSIVE_STATE,
   applyLiveEventToPeek,
   buildPeekFromSnapshot,
   formatActivityTime,
   listAllSessions,
   loadEndedCardPeek,
-  oneLine,
   shortenCwd,
-  toolTarget,
 } from './session-peek.mjs';
 import { connectSessionClient, resolveSessionDir } from './session.mjs';
+import { oneLine, toolTarget } from './turn-state.mjs';
 
 const ESC = '\x1b[';
 const style = (code) => (s) => `${ESC}${code}m${s}${ESC}0m`;
@@ -40,25 +46,7 @@ const green = style(32);
 const red = style(31);
 const inverse = style(7);
 
-const DECISION_LABELS = Object.freeze({
-  allow_once: 'Allow once',
-  allow_session: 'Allow this same request for the rest of the session',
-  deny: 'Deny',
-  deny_with_instruction: 'Deny and tell Claude what to do instead',
-});
-
-// Same anti-accidental-approval guard as src/chat-tui.mjs (7.6).
-const PROMPT_GUARD_MS = 400;
-const FIRST_CHOICE = 'deny';
 const REFRESH_INTERVAL_MS = 2_000;
-const QUIT_SIGNALS = Object.freeze(['SIGTERM', 'SIGHUP', 'SIGINT']);
-
-// One-line input whose rendered text is composed (NFC) while the raw buffer stays untouched (7.3, 7.4).
-class ChatInput extends Input {
-  render(width) {
-    return super.render(width).map(composedText);
-  }
-}
 
 function padRightVisible(text, targetWidth) {
   const cut = truncateToWidth(text, targetWidth);
@@ -87,8 +75,9 @@ function formatSessionRow(entry, { selected, isCurrent, width }) {
   const nameRaw = displayText(oneLine(entry.name || entry.sessionId, ' '));
   const nameText = isCurrent ? `${nameRaw}*` : nameRaw;
   const kindText = displayText(entry.kind || '-');
-  const stateRaw =
-    entry.group === 'waiting' && entry.pendingPermissions?.length > 1
+  const stateRaw = entry.unresponsive
+    ? UNRESPONSIVE_STATE
+    : entry.group === 'waiting' && entry.pendingPermissions?.length > 1
       ? `waiting(${entry.pendingPermissions.length})`
       : entry.group === 'ended' && entry.card?.exitReason
         ? `${entry.state}/${entry.card.exitReason}`
@@ -126,6 +115,7 @@ function formatSessionRow(entry, { selected, isCurrent, width }) {
   }
   const fitted = truncateToWidth(raw, width);
   if (selected) return inverse(padRightVisible(fitted, width));
+  if (entry.unresponsive) return yellow(fitted);
   if (entry.group === 'ended') return dim(fitted);
   return fitted;
 }
@@ -385,15 +375,20 @@ export async function runSessionsTui({
     if (stopped || refreshing) return;
     refreshing = true;
     try {
-      const existing = view.peekConn && view.peekSessionId ? new Map([[view.peekSessionId, view.peekConn]]) : null;
-      const { entries } = await listAllSessions({ sessionDir, cardsDir, existingConnections: existing });
+      const prevEntriesById = new Map(view.allEntries.map((e) => [e.sessionId, e]));
+      if (view.peekData?.sessionId) prevEntriesById.set(view.peekData.sessionId, view.peekData);
+      const { entries } = await listAllSessions({ sessionDir, cardsDir, prevEntriesById });
       if (stopped) return;
       view.allEntries = entries;
       view.loading = false;
-      const sel = syncSelection();
+      syncSelection();
       if (view.peekOpen && view.peekSessionId) {
         const updated = entries.find((e) => e.sessionId === view.peekSessionId);
-        if (updated && updated.alive && !view.peekConn && !view.peekLoading) {
+        if (updated && updated.alive && view.peekConn && view.peekData) {
+          // Keep the live peekConn and streamed turn intact; reflect unresponsive state if probe timed out.
+          view.peekData.unresponsive = Boolean(updated.unresponsive);
+          view.peekData.state = updated.unresponsive ? UNRESPONSIVE_STATE : updated.state;
+        } else if (updated && updated.alive && !view.peekConn && !view.peekLoading) {
           view.peekData = updated;
           syncPermissionPromptState();
           syncFocus();
@@ -402,8 +397,8 @@ export async function runSessionsTui({
           view.peekData = loadEndedCardPeek(updated);
           syncPermissionPromptState();
           syncFocus();
-        } else if (!updated && sel) {
-          // Peeked session disappeared completely: close peek.
+        } else if (!updated && !view.peekConn && !view.peekLoading) {
+          // Peeked session exited and its socket is gone: close peek.
           closePeek();
         }
       }
@@ -469,7 +464,11 @@ export async function runSessionsTui({
       await view.peekConn.request('session.permission', { requestId, decision, ...(message ? { message } : {}) });
       notify(`Permission ${decision} sent to ${displayText(view.peekData?.name || '')}`);
     } catch (err) {
-      notify(`Permission error: ${displayText(err?.message || String(err))}`);
+      if (err?.code === 'CONNECTION_CLOSED') {
+        notify('session.permission: 연결 끊김 — 결과 모름 (반영되었을 수 있음)');
+      } else {
+        notify(`Permission error: ${displayText(err?.message || String(err))}`);
+      }
     }
   };
 
@@ -526,7 +525,12 @@ export async function runSessionsTui({
     notify(`Sent ${isWorking ? 'steer' : 'prompt'} to ${displayText(targetName)}`);
     // Fire without blocking the TUI; errors (e.g. card blocked/ended) surface in the status notice.
     view.peekConn.request(method, { prompt: raw, threadId }, 0).catch((err) => {
-      if (!stopped) notify(`${method} error: ${displayText(err?.message || String(err))}`);
+      if (stopped) return;
+      if (err?.code === 'CONNECTION_CLOSED') {
+        notify(`${method}: 연결 끊김 — 결과 모름 (실행되었을 수 있음)`);
+      } else {
+        notify(`${method} error: ${displayText(err?.message || String(err))}`);
+      }
     });
     render();
   };
@@ -538,9 +542,9 @@ export async function runSessionsTui({
     const headerMeta = [
       displayText(peek.name || peek.sessionId),
       displayText(peek.kind || '-'),
-      displayText(peek.state || peek.group),
+      displayText(peek.unresponsive ? UNRESPONSIVE_STATE : peek.state || peek.group),
       displayText(peek.model || '-'),
-      peek.alive ? (view.peekLoading ? 'connecting…' : 'live') : 'ended',
+      peek.alive ? (view.peekLoading ? 'connecting…' : peek.unresponsive ? UNRESPONSIVE_STATE : 'live') : 'ended',
     ].join(' · ');
     const header = truncateToWidth(`${dim('──')} ${bold('Peek:')} ${cyan(headerMeta)} ${dim('─'.repeat(width))}`, width);
     if (budget === 1) return [header];
@@ -637,7 +641,7 @@ export async function runSessionsTui({
   const root = {
     render(width) {
       const safeW = Math.max(10, width);
-      const height = Math.max(8, terminal.rows || 24);
+      const height = Math.max(1, terminal.rows || 24);
       const filtered = visibleEntries();
       const sel = syncSelection();
 
@@ -700,33 +704,41 @@ export async function runSessionsTui({
         safeW,
       );
 
-      const middleBudget = Math.max(3, height - topLines.length - 1);
+      const footerCount = height >= 2 ? 1 : 0;
+      const middleBudget = Math.max(0, height - topLines.length - footerCount);
       let listBudget = middleBudget;
       let peekBudget = 0;
-      if (view.peekOpen) {
-        const preferredList = Math.max(3, Math.min(listLines.length, Math.floor(middleBudget * 0.42)));
-        listBudget = Math.min(preferredList, Math.max(2, middleBudget - 3));
-        peekBudget = Math.max(1, middleBudget - listBudget);
+      if (view.peekOpen && middleBudget >= 2) {
+        if (middleBudget >= 4) {
+          const preferredList = Math.max(1, Math.min(listLines.length, Math.floor(middleBudget * 0.42)));
+          listBudget = Math.min(preferredList, middleBudget - 2);
+          peekBudget = middleBudget - listBudget;
+        } else {
+          listBudget = 1;
+          peekBudget = middleBudget - 1;
+        }
       }
 
-      // Window listLines around selectedLineIndex so the selected session (and its header if just above) stays visible.
+      // Window listLines around selectedLineIndex so the selected session (and its header when room) stays visible.
       let windowStart = 0;
-      if (listLines.length > listBudget) {
-        const anchor = Math.max(0, selectedLineIndex - 1);
+      if (listBudget > 0 && listLines.length > listBudget) {
+        const anchor = listBudget > 1 ? Math.max(0, selectedLineIndex - 1) : selectedLineIndex;
         windowStart = Math.max(0, Math.min(anchor, listLines.length - listBudget));
         if (selectedLineIndex >= windowStart + listBudget) {
           windowStart = selectedLineIndex - listBudget + 1;
         }
       }
-      const visibleList = listLines.slice(windowStart, windowStart + listBudget);
+      const visibleList = listBudget > 0 ? listLines.slice(windowStart, windowStart + listBudget) : [];
 
       const lines = [...topLines, ...visibleList];
-      if (view.peekOpen) {
+      if (view.peekOpen && peekBudget > 0) {
         while (lines.length < topLines.length + listBudget) lines.push('');
         lines.push(...renderPeekPane(safeW, peekBudget));
       }
-      while (lines.length < height - 1) lines.push('');
-      lines.push(footer);
+      if (footerCount) {
+        while (lines.length < height - 1) lines.push('');
+        lines.push(footer);
+      }
       return lines.slice(0, height);
     },
     invalidate() {},
@@ -942,6 +954,8 @@ export async function runSessionNavigator({
   let listNotice = '';
   let isFirstAttach = Boolean(initialTarget && !openListFirst);
 
+  const seenEventsBySession = new Map();
+
   for (;;) {
     if (mode === 'chat') {
       let clientConn;
@@ -965,7 +979,20 @@ export async function runSessionNavigator({
 
       let outcome;
       try {
-        outcome = await runChatTui({ clientConn, terminal, allowSessions: true });
+        outcome = await runChatTui({
+          clientConn,
+          terminal,
+          allowSessions: true,
+          seenEventsBySession,
+          onOpenSessions: ({ sessionId }) =>
+            runSessionsTui({
+              sessionDir,
+              cardsDir,
+              terminal,
+              currentSessionId: sessionId || attachedId,
+              canReturn: true,
+            }),
+        });
       } finally {
         try {
           clientConn.close();
@@ -974,6 +1001,11 @@ export async function runSessionNavigator({
         }
       }
 
+      if (outcome?.action === 'attach' && outcome.session?.sockPath) {
+        currentTarget = { sockPath: outcome.session.sockPath, sessionId: outcome.session.sessionId };
+        mode = 'chat';
+        continue;
+      }
       if (outcome?.action === 'sessions') {
         listNotice = '';
         mode = 'list';

@@ -75,6 +75,7 @@ The conversation screen draws in the terminal's main screen: finished answers an
 | Ctrl+R | Search the inputs sent before (Ctrl+R again: older, Enter: put it in the input, Esc: close) |
 | Ctrl+G | Edit the input in `$VISUAL` or `$EDITOR`; the file's text replaces the input when the editor exits with status 0. Ctrl+C while the editor runs goes to the editor only (the TUI ignores SIGINT until it exits) |
 | ↑/↓ | The inputs sent before, on the first or last line of the input |
+| Ctrl+T, ← (empty input) | Open the alternate-screen session list (serve · tui · card) |
 | Ctrl+L | Redraw |
 
 | Command | Action |
@@ -83,13 +84,13 @@ The conversation screen draws in the terminal's main screen: finished answers an
 | `/effort [level]` | Change the effort (`default`, `low`, `medium`, `high`, `xhigh`, `max`), the same way |
 | `/resume` | Choose an earlier session of this folder (SDK `listSessions`); the next message continues it. Not while a turn runs. A session no thread file records (one a card or `ask` made) has no known cost, so the first turn after it counts the session's earlier turns too |
 | `/config` | API key, base URL, budget per task, max turns, max tokens. Apply to the session, or apply and save to the user `.env` or `config.json` (as the classic Settings modal). The key is typed as `*` and shown only masked. A limit takes a number, and one the session does not take (below its minimum) is reported and not saved. An empty base URL clears it (the default endpoint) |
-| `/sessions` | The session list: not in this version yet |
+| `/sessions` | Open the alternate-screen session list: groups local `serve` · `tui` · `card` sessions by state (waiting for input · working · idle · ended), peeks recent output with Space (inline steer/prompt/permission reply), filters with `/`, and attaches with Enter (← on an empty input returns to the list) |
 
 `/` at the start of the input lists the commands and `@` lists the files and folders in the working folder (not outside it: `../`, `~/`, `/` and links that point outside list nothing). A paste of more than 10 lines shows as `[paste #1 +50 lines]` and the whole text is sent. What you type or paste is sent as it came: a file name in NFD (as macOS writes them) stays NFD, and only the screen shows it composed (NFC).
 
-In the ask mode a tool call that writes waits for a permission prompt with number keys: 1 allow once, 2 allow the same request (the same tool on the same file or command) for the rest of the session, 3 deny, 4 deny and type what Claude should do instead. Keys typed in the first 0.4 s after the prompt appears (numbers, ↑/↓, Enter) are ignored, and Enter answers only after ↑/↓ chose an answer, so a key typed for the editor does not answer it; the first ↑/↓ chooses deny. The Enter that answers is CR: without the Kitty protocol Ctrl+J (LF) is not an answer. A request from a thread other than your own (a peer's message) shows that thread's name first, as `[peer-x] Bash asks for permission`. Text from the model, tools and peers is drawn with its control characters (ESC and the other C0 and C1 codes, except newline and tab) and its bidirectional formatting characters (U+061C, U+200E, U+200F, U+202A ~ U+202E, U+2066 ~ U+2069) shown as `U+XXXX`; in the permission prompt the invisible characters (U+200B ~ U+200D, U+2060 ~ U+2064, U+FEFF) are shown so too, so what is shown is what will run. The status line shows the model, effort, permission mode, queued prompts, context window use, the session's cost and the per-task limit, and the peer-bridge handle.
+In the ask mode a tool call that writes waits for a permission prompt with number keys: 1 allow once, 2 allow the same request (the same tool on the same file or command) for the rest of the session, 3 deny, 4 deny and type what Claude should do instead. Keys typed in the first 0.4 s after the prompt appears (numbers, ↑/↓, Enter) are ignored, and Enter answers only after ↑/↓ chose an answer, so a key typed for the editor does not answer it; the first ↑/↓ chooses deny. The Enter that answers is CR: without the Kitty protocol Ctrl+J (LF) is not an answer. A permission request shows both the session and thread names first, as `[tui · peer-x] Bash asks for permission`. Text from the model, tools and peers is drawn with its control characters (ESC and the other C0 and C1 codes, except newline and tab) and its bidirectional formatting characters (U+061C, U+200E, U+200F, U+202A ~ U+202E, U+2066 ~ U+2069) shown as `U+XXXX`; in the permission prompt the invisible characters (U+200B ~ U+200D, U+2060 ~ U+2064, U+FEFF) are shown so too, so what is shown is what will run. The status line shows the model, effort, permission mode, queued prompts, context window use, the session's cost and the per-task limit, and the peer-bridge handle.
 
-`tui --classic` and `attach`:
+`tui --classic` and `attach --classic`:
 
 - `Ctrl+S` / `/settings` — settings modal (model, effort, API key, base URL, read-only, budgets)
 - `/models` — fetch the live model list from Anthropic `/v1/models`
@@ -102,9 +103,10 @@ In the ask mode a tool call that writes waits for a permission prompt with numbe
 claude-peer serve --name coder --model opus --effort medium --max-budget-usd 1.50 --allow-write --accept-from cc:lead
 claude-peer serve --name reviewer --model sonnet --effort high   # read-only by default
 
-# Inspect and join running sessions in real time
+# Inspect, peek, and join running sessions in real time
 claude-peer sessions
-claude-peer attach coder
+claude-peer peek coder [--json]
+claude-peer attach coder            # new TUI (--classic for the old full-screen TUI)
 ```
 
 ### 4. Diagnostics
@@ -168,13 +170,13 @@ claude-peer uses peer-bridge only through its CLI and broker protocol.
 - Socket path: `--sock`, then `sockPath` in `config.json`, then `sock_path` of `pbridge daemon status --json` (`PBRIDGE_HOME` applies). If `pbridge` is not on `PATH` or prints no `sock_path`, the command fails and asks for `--sock`. On Windows `pbridge` is a script shim that is not run without a shell, so pass `--sock` or set `sockPath`.
 - Protocol: claude-peer registers only when `daemon.ping` answers `protocol_version` 1 (a broker without the field counts as 0). Otherwise `serve` exits with code 1, `tui` continues in local-only mode, and `doctor` reports it. Restart the broker: `pbridge daemon stop && pbridge daemon start`.
 - `claude-peer doctor` shows `sock_path`, how it was found (`sock_source`) and `protocol_version`.
-- A registered peer reports its model, effort and provider (`anthropic-api`, or the `host:port` of the base URL). When `/model`, `/effort`, `/baseurl` or the settings modal (in `tui --classic` or `attach`) changes one of them, they are sent again with `peer.heartbeat`. A broker without these `peer.heartbeat` fields keeps the values from registration.
+- A registered peer reports its model, effort and provider (`anthropic-api`, or the `host:port` of the base URL). When `/model`, `/effort`, `/config` or the classic settings modal (`tui --classic`, `attach --classic`) changes one of them, they are sent again with `peer.heartbeat`. A broker without these `peer.heartbeat` fields keeps the values from registration.
 
 ### Peer access control (`serve`, `tui`)
 
 Write access is decided separately for the local user and for peers. The write tools are `Write`, `Edit` and `Bash`; a read-only task is offered only `Read`, `Glob`, `Grep`, `Skill` (with the convention context on) and `peer_send`.
 
-- Local user tasks (the TUI prompt, `attach`, `ask`) follow `--read-only`, the permission mode Shift+Tab sets in `tui` (read-only, ask, write), and `/readonly <on|off>` in `tui --classic` and `attach`. `tui` and `ask` allow writing by default. `serve` is read-only unless started with `--allow-write`.
+- Local user tasks (the TUI prompt, `attach`, `ask`) follow `--read-only`, the permission mode Shift+Tab sets in `tui` and `attach` (read-only, ask, write), and `/readonly <on|off>` in `tui --classic` and `attach --classic`. `tui` and `ask` allow writing by default. `serve` is read-only unless started with `--allow-write`.
 - Peer tasks (messages received through peer-bridge by `serve` or `tui`) get the write tools only when `--allow-write` is set **and** the sender's handle is in `--accept-from`. Every other peer task runs read-only, whatever the local setting is: `/readonly off` in an attached TUI does not give peers write access. A peer task that is allowed to write is still read-only while the local setting is read-only.
 - `serve --allow-write` requires a sender allow list. `tui` with `allowWrite` and an empty list starts, prints a warning, and runs every peer task read-only.
 
@@ -370,7 +372,7 @@ Before 0.3.0, claude-peer read these files itself and put them in a context bloc
 
 ### Real-time streaming TUI
 
-SSE token streaming, a tool-execution timeline, and incoming peer-bridge tasks render on one screen. `tui` draws in the terminal's main screen, so finished messages stay in the terminal's scrollback; `tui --classic` and `attach` use the old full-screen TUI. Background `serve` workers open a session socket automatically, so `claude-peer attach` (or `[Enter]` in `pbridge tui`) reconnects you at any time.
+SSE token streaming, a tool-execution timeline, and incoming peer-bridge tasks render on one screen. `tui` and `attach` draw in the terminal's main screen, so finished messages stay in the terminal's scrollback, and switch to an alternate-screen session list (`/sessions`, `Ctrl+T`, or `←` on empty input) with live Space peek; `tui --classic` and `attach --classic` keep the old full-screen TUI. Background `serve` and `card` workers open a session socket automatically, so `claude-peer attach` (or `[Enter]` in `pbridge tui`) reconnects you at any time, and `claude-peer peek <name|id> [--json]` inspects recent output non-interactively.
 
 ### Card sessions (`card`)
 
@@ -462,7 +464,7 @@ All models exposed by the Anthropic `/v1/models` endpoint (14 as of 2026), inclu
 Yes. In `claude-peer tui`, `/config` takes the key; running `claude-peer tui --classic` without a key opens the settings modal, where you can enter the key, pick a model, and save to `~/.config/claude-peer/.env` or `~/.config/claude-peer/config.json`.
 
 **How do I keep claude-peer from modifying files?**
-`serve` is read-only unless started with `--allow-write`. For `tui` and `ask`, start with `--read-only` (or press Shift+Tab until the status line shows `read-only` in `tui`; `/readonly on` in `tui --classic` and `attach`). Tasks from peers are read-only unless `--allow-write` is set and the sender is listed in `--accept-from`. Only `Read`, `Glob`, `Grep`, `Skill` (with the convention context on) and (when registered on peer-bridge) `peer_send` remain available.
+`serve` is read-only unless started with `--allow-write`. For `tui` and `ask`, start with `--read-only` (or press Shift+Tab until the status line shows `read-only` in `tui` / `attach`; `/readonly on` in `tui --classic` and `attach --classic`). Tasks from peers are read-only unless `--allow-write` is set and the sender is listed in `--accept-from`. Only `Read`, `Glob`, `Grep`, `Skill` (with the convention context on) and (when registered on peer-bridge) `peer_send` remain available.
 
 **How are costs controlled?**
 Set per-run limits with `--max-budget-usd`, turn and token caps, and the `effort` level (`low` … `max`). Official 2026 pricing is shown by `claude-peer models`.
@@ -511,7 +513,7 @@ peer-bridge (`pbridged`) is a local broker that lets multiple AI coding agents (
 
 Claude Agent SDK(`@anthropic-ai/claude-agent-sdk`) 위의 코딩 에이전트 런타임입니다. 태스크 하나가 SDK query 하나이고, SDK 가 설치한 Claude Code 실행 파일이 그 query 를 실행합니다(`src/engine.mjs` · `src/engine-runner.mjs`). claude-peer 는 peer-bridge 연결 · TUI · 카드 세션과, 경로 · 도구 · Claude Code 가 읽는 설정의 제한을 더합니다.
 
-- **실시간 스트리밍 TUI**: SSE 토큰 스트리밍, 도구 실행 타임라인, 작업 중 steer · queue, 묻기 모드의 승인 대화(`tui`), 설정 직접 입력(`tui` 의 `/config` · `tui --classic` · `attach`)
+- **실시간 스트리밍 TUI**: SSE 토큰 스트리밍, 도구 실행 타임라인, 작업 중 steer · queue, 묻기 모드의 승인 대화(`tui` · `attach`), 세션 목록 · live peek(`/sessions` · `Ctrl+T` · `peek`), 설정 직접 입력(`/config` · `--classic` 설정 모달)
 - **백그라운드 워커**: 로컬 peer-bridge 브로커(`pbridged`)에 `custom:<name>` 피어로 직결, 수신 태스크 자동 실행(`serve`)
 - **도구**: Claude Code 의 `Read` · `Glob` · `Grep` · `Skill` · `Write` · `Edit` · `Bash` 와 peer 메시지용 `peer_send`
 
@@ -531,10 +533,11 @@ claude-peer models
 claude-peer models --probe
 claude-peer doctor
 
-# peer-bridge 워커 실행 및 실시간 TUI 접속
+# peer-bridge 워커 실행, 비대화형 peek 및 실시간 TUI 접속
 claude-peer serve --name coder --model opus --effort medium
 claude-peer sessions
-claude-peer attach coder
+claude-peer peek coder [--json]
+claude-peer attach coder            # 새 TUI (옛 전체 화면은 --classic)
 ```
 
 ### TUI 단축키 및 슬래시 명령
@@ -558,6 +561,7 @@ claude-peer tui --classic  # 설정 모달이 있는 옛 전체 화면 TUI
 | Ctrl+R | 앞서 보낸 입력을 찾는다(다시 Ctrl+R: 더 앞의 것, Enter: 입력에 넣는다, Esc: 닫는다) |
 | Ctrl+G | 입력을 `$VISUAL` · `$EDITOR` 로 편집한다. 편집기가 종료 코드 0 으로 끝나면 파일의 글이 입력을 바꾼다. 편집기가 도는 동안의 Ctrl+C 는 편집기만 받는다(TUI 는 편집기가 끝날 때까지 SIGINT 를 무시한다) |
 | ↑/↓ | 입력의 첫 줄 · 끝 줄에서 앞서 보낸 입력 |
+| Ctrl+T, ← (빈 입력) | alternate screen 세션 목록(serve · tui · card) 열기 |
 | Ctrl+L | 다시 그린다 |
 
 | 명령 | 동작 |
@@ -566,13 +570,13 @@ claude-peer tui --classic  # 설정 모달이 있는 옛 전체 화면 TUI
 | `/effort [단계]` | effort(`default` · `low` · `medium` · `high` · `xhigh` · `max`)를 같은 방식으로 바꾼다 |
 | `/resume` | 이 폴더의 앞선 세션을 고른다(SDK `listSessions`). 다음 메시지가 그 세션을 이어 간다. 턴이 도는 동안은 받지 않는다. 스레드 파일에 없는 세션(card · `ask` 가 만든 것)은 비용을 몰라서, 이어 간 첫 턴의 비용에 그 세션의 앞선 턴 비용이 함께 잡힌다 |
 | `/config` | API 키 · base URL · 작업당 한도 · 최대 턴 · 최대 토큰. 세션에 적용하거나, 적용하고 사용자 `.env` · `config.json` 에 저장한다(옛 설정 모달과 같다). 키는 `*` 로 입력되고 가린 형태로만 보인다. 한도 칸은 숫자만 받고, 세션이 받지 않은 값(최솟값 미만)은 알리고 저장하지 않는다. base URL 을 비우면 지운다(기본 엔드포인트) |
-| `/sessions` | 세션 목록: 이 판에는 아직 없다 |
+| `/sessions` | alternate screen 세션 목록을 연다. 로컬 `serve` · `tui` · `card` 세션을 상태별(입력 대기 · 작업 중 · idle · 끝남)로 묶고, Space 로 최근 출력 live peek 및 그 자리 답(steer · prompt · 승인 대화), `/` 필터, Enter 로 attach 한다(빈 입력에서 ← 로 목록 복귀) |
 
 입력 첫머리의 `/` 는 명령을, `@` 는 작업 폴더 안의 파일 · 폴더를 목록으로 보인다(`../` · `~/` · `/` 와 밖을 가리키는 링크는 목록이 비어 있다). 10줄 넘는 붙여넣기는 `[paste #1 +50 lines]` 로 보이고 보낼 때는 전체를 보낸다. 친 글과 붙여넣은 글은 온 그대로 보낸다. NFD 파일 이름(macOS 가 쓰는 형태)은 NFD 그대로 가고, 화면에서만 NFC 로 합쳐 보인다.
 
-묻기 모드에서는 쓰기 도구 호출마다 승인 대화가 뜨고 숫자 키로 답한다. 1 이번만 허용, 2 같은 요청(같은 도구 · 같은 파일이나 명령)을 세션 끝까지 허용, 3 거부, 4 거부하고 Claude 가 대신 할 일을 입력. 대화가 뜬 뒤 0.4초 동안의 키(숫자 · ↑/↓ · Enter)는 무시하고, Enter 는 ↑/↓ 로 답을 고른 뒤에만 답한다. 처음 누른 ↑/↓ 는 거부를 고른다. 답을 정하는 Enter 는 CR 이고, Kitty 프로토콜이 없는 터미널의 Ctrl+J(LF)는 답이 아니다. 자기 스레드가 아닌 스레드(peer 메시지)의 요청은 머리 줄 앞에 그 스레드 이름을 붙인다(`[peer-x] Bash asks for permission`). 모델 · 도구 · peer 가 보낸 글의 제어 문자(줄바꿈 · 탭 밖의 C0 · C1, ESC 포함)와 양방향 서식 문자(U+061C · U+200E · U+200F · U+202A ~ U+202E · U+2066 ~ U+2069)는 `U+XXXX` 로 보인다. 승인 대화에서는 보이지 않는 문자(U+200B ~ U+200D · U+2060 ~ U+2064 · U+FEFF)도 `U+XXXX` 로 보여, 보이는 것이 실행될 것과 같다. 상태 줄은 모델 · effort · 권한 모드 · queue 수 · 컨텍스트 창 사용률 · 세션 비용과 작업당 한도 · peer-bridge handle 을 보인다.
+묻기 모드에서는 쓰기 도구 호출마다 승인 대화가 뜨고 숫자 키로 답한다. 1 이번만 허용, 2 같은 요청(같은 도구 · 같은 파일이나 명령)을 세션 끝까지 허용, 3 거부, 4 거부하고 Claude 가 대신 할 일을 입력. 대화가 뜬 뒤 0.4초 동안의 키(숫자 · ↑/↓ · Enter)는 무시하고, Enter 는 ↑/↓ 로 답을 고른 뒤에만 답한다. 처음 누른 ↑/↓ 는 거부를 고른다. 답을 정하는 Enter 는 CR 이고, Kitty 프로토콜이 없는 터미널의 Ctrl+J(LF)는 답이 아니다. 승인 대화 머리 줄은 세션 이름과 스레드 이름을 함께 보인다(`[tui · peer-x] Bash asks for permission`). 모델 · 도구 · peer 가 보낸 글의 제어 문자(줄바꿈 · 탭 밖의 C0 · C1, ESC 포함)와 양방향 서식 문자(U+061C · U+200E · U+200F · U+202A ~ U+202E · U+2066 ~ U+2069)는 `U+XXXX` 로 보인다. 승인 대화에서는 보이지 않는 문자(U+200B ~ U+200D · U+2060 ~ U+2064 · U+FEFF)도 `U+XXXX` 로 보여, 보이는 것이 실행될 것과 같다. 상태 줄은 모델 · effort · 권한 모드 · queue 수 · 컨텍스트 창 사용률 · 세션 비용과 작업당 한도 · peer-bridge handle 을 보인다.
 
-`tui --classic` 과 `attach`:
+`tui --classic` 과 `attach --classic`:
 
 - `Ctrl+S` / `/settings` : 설정 모달 열기 (`↑`/`↓` 이동, `m` 모델 순환, `e` Effort 순환, `Enter` 편집/적용/저장, `Esc` 닫기)
 - `/models` : Anthropic `/v1/models`에서 최신 모델 목록 실시간 불러오기
@@ -627,13 +631,13 @@ claude-peer 는 peer-bridge 를 CLI 와 broker 프로토콜로만 쓴다.
 - 소켓 경로: `--sock`, 그다음 `config.json` 의 `sockPath`, 그다음 `pbridge daemon status --json` 의 `sock_path` 다(`PBRIDGE_HOME` 이 적용된다). `PATH` 에 `pbridge` 가 없거나 출력에 `sock_path` 가 없으면 명령이 실패하고 `--sock` 을 달라고 알린다. Windows 의 `pbridge` 는 셸 없이 실행되지 않는 스크립트 shim 이므로 `--sock` 이나 `sockPath` 를 준다.
 - 프로토콜: `daemon.ping` 응답의 `protocol_version` 이 1 일 때만 등록한다(필드가 없는 broker 는 0 이다). 다른 값이면 `serve` 는 종료 코드 1 로 끝나고, `tui` 는 로컬 전용으로 계속 돌고, `doctor` 가 그 사실을 적는다. broker 를 다시 시작한다: `pbridge daemon stop && pbridge daemon start`.
 - `claude-peer doctor` 는 `sock_path`, 그 경로를 얻은 방법(`sock_source`), `protocol_version` 을 보여 준다.
-- 등록한 peer 는 model · effort · provider(`anthropic-api`, 아니면 base URL 의 `host:port`)를 알린다. `tui` · `attach` 의 `/model` · `/effort` · `/baseurl` 이나 설정 창이 그 값을 바꾸면 `peer.heartbeat` 로 다시 보낸다. 이 `peer.heartbeat` 필드가 없는 broker 는 등록할 때의 값을 유지한다.
+- 등록한 peer 는 model · effort · provider(`anthropic-api`, 아니면 base URL 의 `host:port`)를 알린다. `tui` · `attach` 의 `/model` · `/effort` · `/config` 나 `--classic` 설정 창이 그 값을 바꾸면 `peer.heartbeat` 로 다시 보낸다. 이 `peer.heartbeat` 필드가 없는 broker 는 등록할 때의 값을 유지한다.
 
 ### peer 접근 제어(`serve` · `tui`)
 
 쓰기 권한은 로컬 사용자와 peer 에게 따로 정한다. 쓰기 도구는 `Write` · `Edit` · `Bash` 이고, read-only 작업에서 모델에 주는 도구는 `Read` · `Glob` · `Grep` · `Skill`(규약 문맥을 켰을 때) · `peer_send` 뿐이다.
 
-- 로컬 사용자 작업(TUI 입력 · `attach` · `ask`)은 `--read-only`, `tui` 에서 Shift+Tab 으로 고르는 권한 모드(읽기 전용 · 묻기 · 쓰기), `tui --classic` · `attach` 의 `/readonly <on|off>` 를 따른다. `tui` · `ask` 는 기본으로 쓰기를 허용한다. `serve` 는 `--allow-write` 없이 시작하면 read-only 다.
+- 로컬 사용자 작업(TUI 입력 · `attach` · `ask`)은 `--read-only`, `tui` · `attach` 에서 Shift+Tab 으로 고르는 권한 모드(읽기 전용 · 묻기 · 쓰기), `tui --classic` · `attach --classic` 의 `/readonly <on|off>` 를 따른다. `tui` · `ask` 는 기본으로 쓰기를 허용한다. `serve` 는 `--allow-write` 없이 시작하면 read-only 다.
 - peer 작업(`serve` · `tui` 가 peer-bridge 로 받은 메시지)은 두 조건이 **모두** 맞을 때만 쓰기 도구를 받는다. `--allow-write` 가 켜져 있고, 보낸 쪽 handle 이 `--accept-from` 에 있다. 그 밖의 peer 작업은 로컬 설정과 무관하게 read-only 로 실행한다. attach 한 TUI 의 `/readonly off` 는 peer 에게 쓰기 권한을 주지 않는다. 쓰기를 허용받은 peer 의 작업도 로컬 설정이 read-only 이면 read-only 다.
 - `serve --allow-write` 는 보낸 쪽 허용 목록을 함께 요구한다. `allowWrite` 가 켜지고 허용 목록이 빈 `tui` 는 경고를 stderr 에 쓰고 시작하며, 모든 peer 작업을 read-only 로 실행한다.
 

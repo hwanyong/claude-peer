@@ -1,4 +1,5 @@
 import net from 'node:net';
+import { StringDecoder } from 'node:string_decoder';
 import { parseHandleList, resolveBrokerSockPath } from './config.mjs';
 import { EVENTS, makeEvent } from './events.mjs';
 
@@ -6,16 +7,28 @@ export function encodeFrame(obj) {
   return `${JSON.stringify(obj)}\n`;
 }
 
+// Splits a JSONL stream into trimmed non-empty lines in O(n) total time across arbitrarily large
+// multi-chunk lines (avoids rescanning the accumulated prefix on every chunk).
 export function createLineSplitter(onLine) {
-  let buf = '';
+  const decoder = new StringDecoder('utf8');
+  let parts = [];
   return (chunk) => {
-    buf += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
-    let nl;
-    while ((nl = buf.indexOf('\n')) !== -1) {
-      const line = buf.slice(0, nl).trim();
-      buf = buf.slice(nl + 1);
-      if (line) onLine(line);
+    const str = typeof chunk === 'string' ? chunk : decoder.write(chunk);
+    let start = 0;
+    let nl = str.indexOf('\n');
+    if (nl === -1) {
+      if (str) parts.push(str);
+      return;
     }
+    while (nl !== -1) {
+      const piece = str.slice(start, nl);
+      const line = (parts.length ? `${parts.join('')}${piece}` : piece).trim();
+      parts = [];
+      if (line) onLine(line);
+      start = nl + 1;
+      nl = str.indexOf('\n', start);
+    }
+    if (start < str.length) parts.push(str.slice(start));
   };
 }
 

@@ -30,7 +30,7 @@ import { EFFORT_LEVELS, KNOWN_MODELS } from './config.mjs';
 import { composedText, displayText } from './display-text.mjs';
 import { EVENTS } from './events.mjs';
 import { settledMarkdown } from './markdown-stream.mjs';
-import { oneLine, toolTarget } from './session-peek.mjs';
+import { oneLine, toolTarget } from './turn-state.mjs';
 
 const ESC = '\x1b[';
 const style = (code) => (s) => `${ESC}${code}m${s}${ESC}0m`;
@@ -108,7 +108,7 @@ function permissionMode(settings) {
 
 // The answers of a permission request (src/engine-runner.mjs PERMISSION_DECISIONS), in the order the
 // engine lists them; the number key of each is its place in the request's decisions.
-const DECISION_LABELS = Object.freeze({
+export const DECISION_LABELS = Object.freeze({
   allow_once: 'Allow once',
   allow_session: 'Allow this same request for the rest of the session',
   deny: 'Deny',
@@ -117,19 +117,19 @@ const DECISION_LABELS = Object.freeze({
 
 // Milliseconds after a permission prompt appears in which its keys (numbers, up, down, Enter) do
 // nothing: a key typed for the editor just as the prompt appeared must not answer it or choose for it.
-const PROMPT_GUARD_MS = 400;
+export const PROMPT_GUARD_MS = 400;
 
 // The answer the first up or down chooses: the one that lets nothing run.
-const FIRST_CHOICE = 'deny';
+export const FIRST_CHOICE = 'deny';
 
 // Lines of one tool call shown by Ctrl+O; the rest is counted.
 const TOOL_LINES_MAX = 200;
 
 // Signals that end the screen as Ctrl+C twice does. In raw mode Ctrl+C is a key, so SIGINT comes from
 // outside (kill -INT).
-const QUIT_SIGNALS = Object.freeze(['SIGTERM', 'SIGHUP', 'SIGINT']);
+export const QUIT_SIGNALS = Object.freeze(['SIGTERM', 'SIGHUP', 'SIGINT']);
 
-const KEY_HINT = 'Enter send/steer · Tab queue · Esc stop · Shift+Tab mode · Ctrl+T/← sessions · Ctrl+R history · Ctrl+G editor · Ctrl+O tools · / commands · Ctrl+C clear/exit';
+const KEY_HINT = 'Enter send/steer · Tab queue · Esc stop · Shift+Tab mode · Ctrl+T/← sessions · Ctrl+R history · Ctrl+G editor · Ctrl+O tools · / commands · @ files · Ctrl+C clear/exit';
 
 // Lines a list (a picker, the history search's matches) shows at once.
 const LIST_ROWS = 8;
@@ -162,11 +162,44 @@ class ChatEditor extends Editor {
   }
 }
 
-// A one-line input of a panel (the history search, a /config field), composed when drawn as the editor.
-class ChatInput extends Input {
+// A one-line input (history search, /config field, session list filter and peek input), composed
+// when drawn as the editor.
+export class ChatInput extends Input {
   render(width) {
     return super.render(width).map(composedText);
   }
+}
+
+function eventSignature(evt) {
+  if (!evt || typeof evt !== 'object') return '';
+  return JSON.stringify([
+    evt.ts ?? null,
+    evt.type ?? null,
+    evt.threadId ?? null,
+    evt.id ?? null,
+    evt.requestId ?? null,
+    evt.turn ?? null,
+    typeof evt.prompt === 'string' ? evt.prompt.slice(0, 64) : null,
+    typeof evt.text === 'string' ? `${evt.text.length}:${evt.text.slice(0, 32)}` : null,
+  ]);
+}
+
+// Erases the live bottom area (permission prompt, panel, editor, status) from the main screen
+// while leaving finished history intact in scrollback, positioning the cursor directly after history.
+function clearBottomLiveArea(terminal, renderState, historyRows) {
+  if (!renderState || renderState.previousLines.length === 0) return;
+  const clearFrom = Math.max(renderState.previousViewportTop, historyRows);
+  const diff = clearFrom - renderState.hardwareCursorRow;
+  const move = diff < 0 ? `\x1b[${-diff}A` : diff > 0 ? `\x1b[${diff}B` : '';
+  terminal.write(`${move}\r\x1b[J`);
+}
+
+// Moves the cursor below the last rendered line when exiting after a preserveScreen stop.
+function finishBelowScreen(terminal, renderState) {
+  if (!renderState || renderState.previousLines.length === 0) return;
+  const diff = renderState.previousLines.length - renderState.hardwareCursorRow;
+  const move = diff > 0 ? `\x1b[${diff}B` : diff < 0 ? `\x1b[${-diff}A` : '';
+  terminal.write(`${move}\r\n`);
 }
 
 // The API key field of /config: one * per character (at most 40, and no more than the line holds
@@ -324,13 +357,26 @@ class StatusLines {
   invalidate() {}
 }
 
-// Runs the conversation screen on clientConn (connectSessionClient) until the user exits, opens the
-// session list (/sessions, Ctrl+T, or ← on empty input), or the session closes.
-// Resolves to { action: 'exit' | 'sessions' | 'disconnected' }.
-export async function runChatTui({ clientConn, terminal = new ProcessTerminal(), allowSessions = true } = {}) {
+// Runs the conversation screen on clientConn (connectSessionClient) until the user exits, switches
+// to another session via onOpenSessions (or requests the session list when onOpenSessions is omitted),
+// or the session closes.
+// Resolves to { action: 'exit' | 'sessions' | 'disconnected' | 'attach', session? }.
+export async function runChatTui({
+  clientConn,
+  terminal = new ProcessTerminal(),
+  allowSessions = true,
+  onOpenSessions = null,
+  seenEventsBySession = null,
+} = {}) {
   if (!clientConn) throw new Error('clientConn is required');
   const snapshot = await clientConn.request('session.snapshot');
   const defaultThread = snapshot.threadId || THREAD;
+  const sessionKey = snapshot.sessionId || null;
+  let seenRecord = sessionKey && seenEventsBySession ? seenEventsBySession.get(sessionKey) ?? null : null;
+  if (sessionKey && seenEventsBySession && !seenRecord) {
+    seenRecord = { seenKeys: new Set() };
+    seenEventsBySession.set(sessionKey, seenRecord);
+  }
   const tui = new TuiMainScreen(terminal);
   const history = new Container();
   const editor = new ChatEditor(tui, EDITOR_THEME);
@@ -400,9 +446,11 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal(),
     rejectDone = reject;
   });
   let stopped = false;
+  let paused = false;
+  let disconnectedWhilePaused = false;
 
   const render = () => {
-    if (!stopped) tui.requestRender();
+    if (!stopped && !paused) tui.requestRender();
   };
   const notify = (text) => {
     view.notice = text;
@@ -841,14 +889,14 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal(),
   };
 
   // Stops the screen and ends runChatTui: with err, runChatTui rejects with it.
-  const quit = (err = null, result = { action: 'exit' }) => {
+  const quit = (err = null, result = { action: 'exit' }, { alreadyStopped = false } = {}) => {
     if (stopped) return;
     stopped = true;
     for (const signal of QUIT_SIGNALS) process.off(signal, onSignal);
     process.off('uncaughtException', onUncaught);
     clientConn.setOnEvent?.(null);
     clientConn.setOnDisconnect?.(null);
-    tui.stop();
+    if (!alreadyStopped) tui.stop();
     if (err) rejectDone(err);
     else resolveDone(result);
   };
@@ -857,7 +905,51 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal(),
       notify('The session list is not available here');
       return;
     }
-    quit(null, { action: 'sessions' });
+    if (typeof onOpenSessions !== 'function') {
+      quit(null, { action: 'sessions' });
+      return;
+    }
+    if (paused || stopped) return;
+    paused = true;
+    const width = Math.max(1, terminal.columns);
+    const historyRows = history.render(width).length;
+    const renderState = tui.captureRenderState();
+    for (const signal of QUIT_SIGNALS) process.off(signal, onSignal);
+    process.off('uncaughtException', onUncaught);
+    // Pause main screen in place: TuiAltScreen runs on the alternate screen buffer and exits with
+    // preserveScreen, so returning to this same session redraws 0 duplicated lines in scrollback.
+    tui.stop({ preserveScreen: true });
+    Promise.resolve(onOpenSessions({ sessionId: snapshot.sessionId }))
+      .then((outcome) => {
+        if (stopped) return;
+        const returningSame =
+          outcome?.action === 'return' ||
+          (outcome?.action === 'attach' && outcome.session?.sessionId && outcome.session.sessionId === snapshot.sessionId);
+        if (returningSame) {
+          if (disconnectedWhilePaused) {
+            clearBottomLiveArea(terminal, renderState, historyRows);
+            quit(null, { action: 'disconnected' }, { alreadyStopped: true });
+            return;
+          }
+          paused = false;
+          for (const signal of QUIT_SIGNALS) process.on(signal, onSignal);
+          process.on('uncaughtException', onUncaught);
+          tui.start();
+          refreshContext();
+          return;
+        }
+        if (outcome?.action === 'attach' && outcome.session?.sockPath) {
+          clearBottomLiveArea(terminal, renderState, historyRows);
+          quit(null, { action: 'attach', session: outcome.session }, { alreadyStopped: true });
+          return;
+        }
+        finishBelowScreen(terminal, renderState);
+        quit(null, { action: 'exit' }, { alreadyStopped: true });
+      })
+      .catch((err) => {
+        finishBelowScreen(terminal, renderState);
+        quit(err, undefined, { alreadyStopped: true });
+      });
   };
   const onSignal = () => quit();
   // An error thrown from a timer, as pi-tui's render throws for a line wider than the terminal (after
@@ -881,6 +973,11 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal(),
 
   const applyEvent = (evt, { replay = false } = {}) => {
     if (!evt || typeof evt !== 'object') return;
+    if (seenRecord) {
+      const sig = eventSignature(evt);
+      if (replay && seenRecord.seenKeys.has(sig)) return;
+      seenRecord.seenKeys.add(sig);
+    }
     const label = threadLabel(evt.threadId);
     const pushLine = (line) => {
       history.addChild(new Text(line, 1, 0));
@@ -1157,6 +1254,10 @@ export async function runChatTui({ clientConn, terminal = new ProcessTerminal(),
   clientConn.setOnEvent?.(onEvent);
   clientConn.setOnDisconnect?.(() => {
     if (stopped) return;
+    if (paused) {
+      disconnectedWhilePaused = true;
+      return;
+    }
     history.addChild(new Text(red('The session closed.'), 1, 0));
     // now: quit stops the screen before a requested render would run
     tui.renderNow();

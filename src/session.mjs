@@ -5,6 +5,7 @@ import path from 'node:path';
 import { createLineSplitter, encodeFrame } from './bridge.mjs';
 import { saveEnvConfig, saveUserConfig } from './config.mjs';
 import { EVENTS, SESSION_EVENT_METHOD, SESSION_PROTOCOL } from './events.mjs';
+import { applyEventToTurn, eventTimestampIso, snapshotTurn } from './turn-state.mjs';
 
 export function resolveSessionDir(env = process.env) {
   return env.CLAUDE_PEER_SESSION_DIR || path.join('/tmp', `claude-peer-${process.getuid?.() ?? 'user'}`);
@@ -23,11 +24,10 @@ const MAX_SOCKET_PATH_BYTES = process.platform === 'linux' ? 107 : 103;
 const SESSION_ID = /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/;
 // How long stop() waits for a client to read what was written to it before the socket is destroyed.
 const CLIENT_CLOSE_WAIT_MS = 1_000;
-// Bounds on the per-thread lastTurn record kept for session.snapshot / peek (holds > 64 KB outputs
-// without truncation while keeping memory bounded).
-const MAX_TURN_TEXT_CHARS = 2 * 1024 * 1024;
-const MAX_TURN_TOOLS = 200;
 const MAX_TRACKED_TURNS = 32;
+// Card UUID 8-char shortId (xxxxxxxx-...) vs cp_<8-char-ts><6-char-random> prefix (>= 12 chars enters random tail).
+const CARD_SHORT_ID = /^[0-9a-f]{8}$/i;
+const CP_PREFIX_MIN_LEN = 12;
 
 // Removes the files of a session: socket, event log, and the metadata last (while it exists, a failed
 // removal is retried by the next start(), removeDeadSessions).
@@ -187,37 +187,6 @@ export class SessionHost {
     this.state = state;
   }
 
-  _eventTimestamp(evt) {
-    if (typeof evt?.ts === 'number' && Number.isFinite(evt.ts)) return new Date(evt.ts).toISOString();
-    if (typeof evt?.ts === 'string' && evt.ts) return evt.ts;
-    return new Date().toISOString();
-  }
-
-  _ensureTurn(threadId, ts) {
-    let turn = this._turns.get(threadId);
-    if (!turn) {
-      turn = {
-        threadId,
-        origin: null,
-        prompt: '',
-        steers: [],
-        text: '',
-        hasTextDelta: false,
-        afterTool: false,
-        tools: [],
-        running: true,
-        finishReason: null,
-        isError: false,
-        error: null,
-        startedAt: ts,
-        endedAt: null,
-      };
-      this._turns.set(threadId, turn);
-      this._trimTurns();
-    }
-    return turn;
-  }
-
   _trimTurns() {
     if (this._turns.size <= MAX_TRACKED_TURNS) return;
     for (const [id, turn] of this._turns) {
@@ -229,98 +198,19 @@ export class SessionHost {
   _recordTurnEvent(evt, ts) {
     if (!evt || typeof evt !== 'object') return;
     const threadId = evt.threadId || this.threadId;
-    switch (evt.type) {
-      case EVENTS.TURN_START: {
-        this._activeThreads.add(threadId);
-        this._lastTurnThread = threadId;
-        this._turns.set(threadId, {
-          threadId,
-          origin: evt.origin ?? null,
-          prompt: typeof evt.prompt === 'string' ? evt.prompt : '',
-          steers: [],
-          text: '',
-          hasTextDelta: false,
-          afterTool: false,
-          tools: [],
-          running: true,
-          finishReason: null,
-          isError: false,
-          error: null,
-          startedAt: ts,
-          endedAt: null,
-        });
-        this._trimTurns();
-        return;
-      }
-      case EVENTS.TURN_INPUT: {
-        this._lastTurnThread = threadId;
-        const turn = this._ensureTurn(threadId, ts);
-        if (typeof evt.prompt === 'string') turn.steers.push(evt.prompt);
-        return;
-      }
-      case EVENTS.TEXT_DELTA: {
-        this._lastTurnThread = threadId;
-        const turn = this._ensureTurn(threadId, ts);
-        const chunk = typeof evt.text === 'string' ? evt.text : '';
-        if (chunk) {
-          if (turn.afterTool && turn.text && !turn.text.endsWith('\n')) turn.text += '\n';
-          turn.afterTool = false;
-          turn.hasTextDelta = true;
-          if (turn.text.length < MAX_TURN_TEXT_CHARS) {
-            turn.text += chunk.slice(0, MAX_TURN_TEXT_CHARS - turn.text.length);
-          }
-        }
-        return;
-      }
-      case EVENTS.TOOL_START: {
-        this._lastTurnThread = threadId;
-        const turn = this._ensureTurn(threadId, ts);
-        turn.afterTool = true;
-        turn.tools.push({
-          id: evt.id ?? null,
-          name: evt.name || '?',
-          input: evt.input ?? null,
-          state: 'running',
-          isError: false,
-        });
-        if (turn.tools.length > MAX_TURN_TOOLS) turn.tools.shift();
-        return;
-      }
-      case EVENTS.TOOL_END: {
-        const turn = this._turns.get(threadId);
-        if (!turn) return;
-        const tool = [...turn.tools]
-          .reverse()
-          .find((t) => (evt.id ? t.id === evt.id : t.name === evt.name && t.state === 'running'));
-        if (tool) {
-          tool.state = evt.isError ? 'error' : 'done';
-          tool.isError = Boolean(evt.isError);
-        }
-        return;
-      }
-      case EVENTS.TURN_END: {
-        this._activeThreads.delete(threadId);
-        this._lastTurnThread = threadId;
-        const turn = this._ensureTurn(threadId, ts);
-        for (const t of turn.tools) {
-          if (t.state === 'running') t.state = 'stopped';
-        }
-        turn.running = false;
-        turn.finishReason = evt.finish_reason ?? null;
-        turn.isError = Boolean(evt.isError);
-        turn.error = evt.error || (evt.isError && typeof evt.text === 'string' && evt.text ? evt.text : null);
-        turn.endedAt = ts;
-        if (!turn.hasTextDelta && typeof evt.text === 'string' && evt.text) {
-          turn.text = evt.text.slice(0, MAX_TURN_TEXT_CHARS);
-        }
-        return;
-      }
-      default:
+    if (evt.type === EVENTS.TURN_START) this._activeThreads.add(threadId);
+    else if (evt.type === EVENTS.TURN_END) this._activeThreads.delete(threadId);
+    const prev = this._turns.get(threadId) ?? null;
+    const next = applyEventToTurn(prev, evt, { threadId, ts });
+    if (next) {
+      this._turns.set(threadId, next);
+      if (evt.type !== EVENTS.TOOL_END) this._lastTurnThread = threadId;
+      this._trimTurns();
     }
   }
 
   recordEvent(evt) {
-    const ts = this._eventTimestamp(evt);
+    const ts = eventTimestampIso(evt?.ts) || new Date().toISOString();
     this.lastActivityAt = ts;
     this._recordTurnEvent(evt, ts);
     this.recentEvents.push(evt);
@@ -385,8 +275,8 @@ export class SessionHost {
             ? this.engine.activeThreads()
             : [...this._activeThreads];
         const busy = activeThreads.length > 0 || this.state === 'busy' || this.state === 'working';
-        const last = this._lastTurnThread ? this._turns.get(this._lastTurnThread) ?? null : null;
-        return {
+        const summaryOnly = Boolean(params?.summary);
+        const base = {
           protocol: SESSION_PROTOCOL,
           sessionId: this.sessionId,
           name: this.name,
@@ -403,31 +293,15 @@ export class SessionHost {
           lastActivityAt: this.lastActivityAt,
           settings: this.engine.getSettings(),
           usage: this.engine.getUsageSnapshot(),
-          recentEvents: this.recentEvents,
-          lastTurn: last
-            ? {
-                threadId: last.threadId,
-                origin: last.origin,
-                prompt: last.prompt,
-                steers: [...last.steers],
-                text: last.text,
-                tools: last.tools.map((t) => ({
-                  id: t.id,
-                  name: t.name,
-                  input: t.input,
-                  state: t.state,
-                  isError: t.isError,
-                })),
-                running: last.running,
-                finishReason: last.finishReason,
-                isError: last.isError,
-                error: last.error,
-                startedAt: last.startedAt,
-                endedAt: last.endedAt,
-              }
-            : null,
           // permission.request events of the ask mode still waiting for session.permission
           pendingPermissions,
+        };
+        if (summaryOnly) return base;
+        const last = this._lastTurnThread ? this._turns.get(this._lastTurnThread) ?? null : null;
+        return {
+          ...base,
+          recentEvents: this.recentEvents,
+          lastTurn: snapshotTurn(last),
         };
       }
       // session.prompt is session.queue: with no turn running in the thread it starts one (the old tui
@@ -581,6 +455,37 @@ function isOwnPath(filePath, { socket = false } = {}) {
   }
 }
 
+// Opens a regular file owned by the current user without following a trailing symlink (O_NOFOLLOW)
+// and verifies ownership and file type on the opened descriptor via fstatSync. Returns { fd, stat }
+// or null on any check failure.
+export function openOwnRegularFile(filePath) {
+  let fd;
+  try {
+    fd = fs.openSync(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+  } catch {
+    return null;
+  }
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) {
+      fs.closeSync(fd);
+      return null;
+    }
+    if (typeof process.getuid === 'function' && stat.uid !== process.getuid()) {
+      fs.closeSync(fd);
+      return null;
+    }
+    return { fd, stat };
+  } catch {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // ignore
+    }
+    return null;
+  }
+}
+
 function assertOwnSocket(sockPath) {
   let st;
   try {
@@ -618,7 +523,7 @@ function pidAlive(pid) {
 }
 
 // A live process owned by the current user: EPERM means another user's pid and is not taken.
-function isOwnPidAlive(pid) {
+export function isOwnPidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
@@ -697,6 +602,41 @@ export function listActiveSessions({ sessionDir = resolveSessionDir() } = {}) {
   return out;
 }
 
+// Matches a session in list by exact sessionId, unique name, card 8-char UUID shortId, or a cp_
+// prefix of at least CP_PREFIX_MIN_LEN chars (reaching into the random tail past the timestamp).
+// Returns the matching session, null when nothing matches, or throws when the target is ambiguous.
+export function matchSessionInList(sessions, target, { kindLabel = 'Session' } = {}) {
+  const key = String(target ?? '').trim();
+  if (!key) return null;
+  const byId = sessions.find((s) => s.sessionId === key);
+  if (byId) return byId;
+  const byName = sessions.filter((s) => s.name === key);
+  if (byName.length === 1) return byName[0];
+  if (byName.length > 1) {
+    const list = byName.map((s) => (s.shortId ? `${s.shortId} (${s.sessionId})` : s.sessionId)).join(', ');
+    throw new Error(`${kindLabel} name "${key}" is ambiguous; use a session id: ${list}`);
+  }
+  if (CARD_SHORT_ID.test(key)) {
+    const byShort = sessions.filter(
+      (s) => s.shortId === key || (typeof s.sessionId === 'string' && s.sessionId.startsWith(`${key}-`)),
+    );
+    if (byShort.length === 1) return byShort[0];
+    if (byShort.length > 1) {
+      const list = byShort.map((s) => s.sessionId).join(', ');
+      throw new Error(`${kindLabel} short id "${key}" is ambiguous; use a full session id: ${list}`);
+    }
+  }
+  if (key.startsWith('cp_') && key.length >= CP_PREFIX_MIN_LEN) {
+    const byPrefix = sessions.filter((s) => typeof s.sessionId === 'string' && s.sessionId.startsWith(key));
+    if (byPrefix.length === 1) return byPrefix[0];
+    if (byPrefix.length > 1) {
+      const list = byPrefix.map((s) => s.sessionId).join(', ');
+      throw new Error(`${kindLabel} id prefix "${key}" is ambiguous; use a full session id: ${list}`);
+    }
+  }
+  return null;
+}
+
 export function resolveActiveSession(target, { sessionDir = resolveSessionDir() } = {}) {
   const sessions = listActiveSessions({ sessionDir });
   if (!target) {
@@ -709,20 +649,8 @@ export function resolveActiveSession(target, { sessionDir = resolveSessionDir() 
     }
     return sessions[0];
   }
-  const byId = sessions.find((s) => s.sessionId === target);
-  if (byId) return byId;
-  const byName = sessions.filter((s) => s.name === target);
-  if (byName.length === 1) return byName[0];
-  if (byName.length > 1) {
-    const list = byName.map((s) => s.sessionId).join(', ');
-    throw new Error(`Session name "${target}" is ambiguous; use a session id: ${list}`);
-  }
-  const byShort = sessions.filter((s) => s.sessionId.slice(0, 8) === target);
-  if (byShort.length === 1) return byShort[0];
-  if (byShort.length > 1) {
-    const list = byShort.map((s) => s.sessionId).join(', ');
-    throw new Error(`Session id prefix "${target}" is ambiguous; use a full session id: ${list}`);
-  }
+  const matched = matchSessionInList(sessions, target, { kindLabel: 'Session' });
+  if (matched) return matched;
   const avail = sessions.map((s) => `${s.sessionId} (${s.name})`).join(', ') || 'none';
   throw new Error(`No active session matching "${target}". Active: ${avail}`);
 }
@@ -802,7 +730,7 @@ export async function connectSessionClient({
     }),
   );
   socket.on('close', () => {
-    failAll(new Error('Session connection closed'));
+    failAll(Object.assign(new Error('Session connection closed'), { code: 'CONNECTION_CLOSED' }));
     if (!closed) {
       closed = true;
       if (typeof disconnectHandler === 'function') disconnectHandler();
@@ -814,7 +742,7 @@ export async function connectSessionClient({
     request(method, params = {}, timeoutMs = 60_000) {
       return new Promise((resolve, reject) => {
         if (closed || socket.destroyed) {
-          reject(new Error('Session connection closed'));
+          reject(Object.assign(new Error('Session connection closed'), { code: 'CONNECTION_CLOSED' }));
           return;
         }
         const id = nextId++;
